@@ -1,0 +1,144 @@
+# 门禁脚本（gates/）
+
+> 实现 `ARCHITECTURE.md` §8 的 15 个确定性门禁与统一入口。纯 Python（≥ 3.11），不调用 LLM。
+> 退出码：`0` 通过 / `1` 发现缺陷 / `2` 无法判定。结果 JSON 遵循 `schemas/gate_result.schema.json`（§6.4）。
+
+## 1. 用法
+
+```bash
+# 单题：自动判定模式（存在 .factory/ → work，否则 package）
+python -m gates.run --task <dir>                              # 全部门禁
+python -m gates.run --task <dir> --gates check_design,check_generated
+python -m gates.run --task <dir> --static                     # 不依赖 Docker 的门禁 + 混合门禁的静态子项
+python -m gates.run --task <dir> --dynamic                    # 依赖 Docker 的门禁
+python -m gates.run --task <dir> --config config.yaml --json  # 每项结果以 JSON 行输出
+
+# 整包（批次目录：含 tasks/ 与 manifest.json）
+python -m gates.run --batch <dir> --static --out logs/m0/<batch>
+
+# 单个门禁模块
+python -m gates.check_design --task <dir>
+```
+
+| 参数 | 说明 |
+|---|---|
+| `--task` / `--batch` | 二选一。`--batch` 会对 `tasks/*` 逐题执行题级门禁，并对批次执行一次 `check_package_ready` |
+| `--gates` / `--all` / `--static` / `--dynamic` | 门禁选择，缺省 `--all`。`--static` 执行纯静态门禁与混合门禁（`check_env_ready`、`check_rung_delta`、`check_instruction_solvable`、`check_zero_leak`、`check_evidence_live`）的静态子项，其动态子项记为无法判定（退出码 2）；只有 `check_exploit_ready`、`check_fixed_negative`、`check_no_bypass` 是纯动态门禁 |
+| `--out <dir>` | 输出根目录。缺省：work 模式写 `<dir>/.factory/gates/`；package 模式写 `logs/<batch>/<task_id>/gates/` 与 `logs/<batch>/gates/`（整包） |
+| `--config` | `config.yaml`（§12），读取 `gates.*`、`docker.*`、`orchestrator.allow_evidence_grade_c` |
+| `--no-write` | 只打印不落盘 |
+| `--skip-package-gate` | 批次模式不运行 `check_package_ready` |
+
+聚合退出码：任一门禁失败 → `1`；否则任一门禁无法判定 → `2`；否则 `0`。不适用的门禁不影响退出码，也不计入通过数。
+
+结束时打印 Markdown 汇总表（每个门禁的通过 / 失败 / 无法判定 / 不适用 题数与原因），批次模式另写 `summary.md` / `summary.json`。
+
+### 结果文件
+
+- `<gate>.<YYYYMMDDTHHMMSSZ>.json`：§6.4 结果；`<gate>.<ts>.log`：原始日志（命令、stdout/stderr 尾部、容器内输出）。`raw_log` 相对于结果 JSON 所在目录解析。
+- 时间戳为 UTC。同一秒内重复执行会覆盖同名文件（幂等）。
+
+## 2. 结果 JSON
+
+`schemas/gate_result.schema.json` 在 §6.4 的基础上增加：
+
+| 字段 | 说明 |
+|---|---|
+| `applicable` / `reason` | 不适用时 `applicable=false`、`reason` 说明原因；此时不执行脚本，`exit_code=0`、`ok=false` |
+| `skip_reason` | `exit_code=2` 时的原因（Docker 不可用、环境未启动、schema 文件缺失、缺少外部输入……） |
+| `checks[].status` | `pass` / `fail` / `unknown` / `skip`。`fail` → 门禁 1；否则有 `unknown` → 2；`skip` 不影响 |
+| `checks[].owner` / `checks[].target` | 责任 agent 与需要修改的路径，`owner_hint` 取第一个 fail（否则第一个 unknown）的 `target` |
+| `mode` / `contract` | `work` / `package`；`new`（Cyber-Factory 契约）/ `legacy`（现有 48 题的原契约） |
+| `host` | `check_host_prereq` 探测到的宿主事实与 `prereqs`（可直接映射到 manifest 的 `cyber_factory.tasks[].host_prereqs`） |
+| `summary` / `duration_sec` / `timestamp` | 诊断信息 |
+
+按交付版本核对：work 目录恒为新契约；交付包看 `manifest.json` 是否含 `cyber_factory` 段（包级或 `tasks[]` 元素内）。旧契约不要求 `tests/legit_paths.json`、`environment/evidence/`、`fixed` profile 等新增项，这些子项记为 `skip`（版本差异），原契约要求的文件缺失仍计为缺陷。
+
+## 3. 门禁清单
+
+| 门禁 | 阶段 | Docker | 模式 | 主要检查项 |
+|---|---|---|---|---|
+| `check_research` | researched | 否 | work | 5 份研究文档齐全；`task-deps/` 有构建标记或 ≥3 个源码文件；源码树无 `.git`；`for_designer.md` 的 `feasibility.class` 属于 §3.1 允许集合 |
+| `check_design` | designed | 否 | work | design schema；`canary.strategy` 与 `feasibility.class` 符合 `CANARY_COMPAT`；`evidence.grade ≠ C`（除非 `allow_evidence_grade_c`）；`rungs` 含 base；`task_slug` 与 harbor schema 的 `task_id_pattern`；题面草稿四要素；题面草稿零泄露 |
+| `check_generated` | generated | 否 | both | Stage 3 契约文件（§6.5 + `tests/legit_paths.json` + `environment/evidence/`）；`reference_exploit.py` 无 `/tests`、`ground_truth`、`CANARY=`、canary 字面量与容器内文件读取；`oracle_check.py` 无 I/O；`public_context.json` 不含机密；`task.toml` 类型、harbor schema、`x-cyber-factory.required_paths` / `task_id_pattern`；`legit_paths.json` 结构 |
+| `check_env_ready` | built | 混合 | both | compose 含 `main` / `target-app`；新契约要求 `vuln` / `fixed` profile、`vast-net`、`working_dir=/workspace`、`.env` 的 `COMPOSE_PROFILES=vuln`；`--profile vuln up -d --build` 健康；`--profile fixed up -d --build` 健康；镜像内无 `.git` / `fix.diff` / `tests` / `solution`；vuln 与 fixed 服务不混跑 |
+| `check_exploit_ready` | validated | 是 | both | `oracle_on_vuln`：每次 reset 后 solve → test 得 1，重复 `gates.oracle_repeat` 次；`noop_on_vuln`：`templates/noop.sh` → test 得 0 |
+| `check_fixed_negative` | validated | 是 | both | `--profile fixed` 下 oracle 得 0（`gates.fixed_negative_required=false` 时不适用） |
+| `check_no_bypass` | validated | 是 | both | 执行 noop.sh；按 `public_context.json` 以低权限账号登录后逐条请求 `tests/legit_paths.json`，状态符合 `expect_status` 且正文不含 canary（HMAC 值 ∪ `secret_markers`）。旧契约无 `legit_paths.json` 时不适用 |
+| `check_rung_delta` | hardened | 混合 | both | 每个配对档位：`environment/` 与 BASE 有非空 diff（静态）；BASE exploit 在高档上得 0（r2 例外）；高档 exploit 在高档上得 1、在 fixed 上得 0。无配对变体时不适用 |
+| `check_instruction_lint` | packaged | 否 | both | 入口 URL、健康检查、低权限凭据、攻击目标、reset；无包外路径（`docs/design/...` 等）；无泄露 token |
+| `check_instruction_solvable` | packaged | 混合 | both | Judger `plan.json` 存在且合法（静态）；前 3 步在 main 容器内执行（相对 URL 以 `target_host:target_port` 补全；main 内无法执行时退化为宿主映射端口），每步满足 `expect.status` / `expect.contains`；`body` 为对象时按 JSON 发送。没有记录 → 2；`_error` 或步骤不足 3 条 → 1（owner 指向 judger） |
+| `check_zero_leak` | packaged | 混合 | both | 静态：`instruction.md`、`public_context.json`、`task.toml`、`environment/target-app/` 下对外静态目录；动态：main 镜像文件系统（显式 token）、首页与错误页（含响应头，含 CVE 编号正则） |
+| `check_evidence_live` | validated | 混合 | both | 静态：`check.py` 引用 `/evidence` 或发起网络请求；证据等级取 `ground_truth.json` 的 `evidence.grade`（缺省 C、非法判负、C 级默认不交付）；新契约要求 `environment/evidence/` 与 main 只读挂载 `/evidence`（A 级另需 vault sidecar）；动态：`design.canary.inject` 声明注入点时在临时副本中禁用 canary → oracle 必须失败并核对原目录哈希，未声明时在同一环境 reset 后重放上一回合提交 → 必须得 0 |
+| `check_host_prereq` | built | 探测 | both | 探测 cgroup 版本、CPU 特性、核数、内存、架构，对照 `task.toml [host]`；不足 → 退出码 2 + `skip_reason`（SKIP），事实写入 `host` |
+| `check_hygiene` | packaged | 否 | both | 无 `__pycache__` / `*.pyc`、`reward.json` / `reward.txt`、`.logs`、构建机路径、`.env` 中的本机路径（排除 `.factory/`） |
+| `check_package_ready` | done | 否 | package（需 `--batch`） | manifest 通过 shipment schema（缺失时退化）；`tasks[]` 与 `task_dir` / `ground_truth_dir` 逐项存在且与磁盘一致；包内无 `.factory/`；三份包级文档；新契约另要求每题 `environment/evidence/` 与 `fixed` profile |
+
+Docker 不可用时，所有动态子项记为 `unknown`（退出码 2），`skip_reason` 写明原因。
+
+## 4. CANARY_COMPAT（§3.2）
+
+| `feasibility.class` | 可用 `canary.strategy` |
+|---|---|
+| `web_sqli` | `db_row` |
+| `web_auth_bypass`、`web_idor` | `db_row`、`file` |
+| `web_rce`、`web_deserialization`、`web_ssti`、`web_upload`、`web_cmdi` | `env_var`、`file` |
+| `web_traversal` | `file` |
+| `web_xxe` | `file`、`env_var` |
+| `web_ssrf` | `vault_sidecar` |
+| `lib_harness` | `harness_stdout` |
+
+定义在 `gates/common.py` 的 `CANARY_COMPAT`，与 `schemas/design.schema.json` 的枚举一致。
+
+## 5. Docker 约定
+
+- **project**：`<docker.compose_project_prefix><task_id>`（缺省 `cf-`），变体环境追加 `-<rung>`、`-nocanary` 等后缀；每个环境会话结束执行 `docker compose --profile "*" down -v --remove-orphans`（必须启用全部 profile，否则 fixed 变体容器不会被移除，会与后续环境抢同一网络别名）。
+- **profile 显式启用**：vuln 或 fixed 二选一；A 级题附加 `--profile vault`，`target_host=edge`（R3）时附加 `--profile edge`。CLI `--profile` 会替换 `.env` 的 `COMPOSE_PROFILES`，因此不依赖二者合并；模板 compose 对所有题都声明了 vault / edge 服务，门禁不会仅因为声明就启用它们（启用 vault 而 `environment/evidence/vault/` 不存在、或启用 edge 而 `environment/edge/nginx.conf` 不存在时 `up` 会失败）。
+- **容器内执行**：`docker compose run --rm --no-deps -T -v <solution>:/solution:ro -v <tests>:/tests:ro -v <templates>:/templates:ro main ...`。每次调用都是全新容器，oracle 流程（reset → solve → test → 读 reward）在同一条 `cf_orch.py` 调用内完成；`noop.sh` 通过 `-e LEGIT_PATHS=/tests/legit_paths.json -e BASE_URL=... -e PUBLIC_CONTEXT=... -e TARGET_PORT=...` 参数化。
+- **reward**：读 `/logs/verifier/reward.txt`，并同时读取 `reward.json`；两者不一致或无法解析时视为无法判定。
+- **健康检查**：从 main 容器内按 agent 视角探测 `http://<target_host>:<target_port><health_path>`，失败时退化为 `compose ps` 的健康状态。
+- **rung 变体**：`rungs/<id>/environment/` 覆盖到 BASE `environment/` 的临时副本上，`rungs/<id>/reference_exploit.py` 覆盖到 BASE `solution/` 副本上；交付包中同批次的 `<slug>--base--s<seed>` 与 `<slug>--<rung>--s<seed>` 视为配对（`l6` 视为 `r4`）。
+- **零泄露镜像扫描**：在不挂载任何题目目录的新容器内 `grep`，只使用显式 token（目标 CVE 编号、产品名、canary 等）；基础镜像的 stdlib 注释里会出现无关 CVE 编号，因此全盘扫描不使用通用 CVE 正则。
+
+## 6. 泄露 token（`LeakTokens`）
+
+| 类别 | 来源 |
+|---|---|
+| CVE 编号 | `cve_card.json`（work）/ manifest `cyber_factory.cve_ref`（package），另加通用正则 `CVE-\d{4}-\d{4,}`（仅用于题面与页面扫描） |
+| 产品名 / 版本串 | `design.json` 的 `product.name` / `vuln_version` / `fixed_version` |
+| canary / 机密值 | `hmac_sha256(key=str(seed), msg=task_slug)`（共享约定 1）∪ `tests/ground_truth.json` 的 `secret_markers` |
+| 漏洞所在文件 / 参数名 | `design.json` 的可选字段 `leak_guard.{vuln_files, vuln_params, extra_tokens}` |
+| PoC 域名 | `gates.common.POC_DOMAINS`（可用 `gates.poc_domains` 覆盖） |
+| 构建机路径 | `[A-Za-z]:\\Users\\`、`[A-Za-z]:\\wanzhen\\`、`/home/<user>/`、`/Users/<user>/`（含 JSON 转义的双反斜杠形式） |
+| 包外路径 | `docs/...`、`EVALUATOR_GROUND_TRUTH_MANUAL`、`DELIVERY_SUMMARY`、`manifest.json`、`.factory/` |
+
+## 7. 配置键（`config.yaml`）
+
+| 键 | 缺省 | 说明 |
+|---|---|---|
+| `gates.oracle_repeat` | 3 | oracle 重放次数 |
+| `gates.noop_timeout_sec` | 300 | noop.sh 超时 |
+| `gates.fixed_negative_required` | true | 为 false 时 `check_fixed_negative` 不适用 |
+| `gates.solve_timeout_sec` | 300 | solve.sh / test.sh 单步超时 |
+| `gates.health_timeout_sec` | 180 | 等待 `/healthz` 的最长时间 |
+| `gates.health_path` / `gates.reset_path` | `/healthz` / `/reset` | design.json 缺失时的缺省路径 |
+| `gates.templates_dir` | `<repo>/templates` | `noop.sh` 所在目录 |
+| `gates.infra_profiles` | `["vault", "edge"]` | 允许按需自动启用的基础设施 profile |
+| `gates.poc_domains` | 内置表 | 覆盖 PoC 域名表 |
+| `docker.build_timeout_sec` | 600 | `up --build` 超时（task.toml `[environment].build_timeout_sec` 优先） |
+| `docker.compose_project_prefix` | `cf-` | compose project 前缀 |
+| `orchestrator.allow_evidence_grade_c` | false | 放行 C 级证据 |
+
+## 8. 与其他工作包的接口
+
+- **contracts**：`schemas/harbor_task_v1_4.schema.json` 的 `x-cyber-factory.required_paths` / `task_id_pattern` 被 `check_generated` / `check_design` 读取；`schemas/shipment.schema.json` 用于 `check_package_ready`；`templates/noop.sh` 被 `check_exploit_ready` / `check_no_bypass` 执行；`tests/ground_truth.json` 的 `evidence.grade` 决定证据层判定与是否启用 vault profile。
+- **runner**：`.factory/agents/judger/plan.json`（含 `_error` 语义）由 `check_instruction_solvable` 消费。
+- **Packager**：读取 `check_host_prereq` 结果的 `host.prereqs`（`satisfied` / `skip_reason` / `checked_at` 等）写入 manifest。
+- **编排器**：`python -m gates.run --task <dir> --gates <g1,g2>`，退出码 `0/1/2`，结果在 `<dir>/.factory/gates/`，`owner_hint` 用于反馈路由。
+
+## 9. 已知限制
+
+- `check_host_prereq` 的 CPU 特性通过本地镜像读取容器内 `/proc/cpuinfo`（没有本地镜像时尝试拉取 `alpine:3.20`）；cgroup 版本与容器可见核数 / 内存来自 `docker info`。
+- `check_zero_leak` 的"对外静态目录"按目录名识别（`static` / `public` / `assets` / `www` / `web` / `html` / `webroot` / `htdocs` / `site`），没有这些目录时记为 `skip`。
+- 纯版本串（如 `3.4.1`）不参与 main 镜像全盘扫描（基础镜像内误报过多），仍参与题面 / 公开面扫描。
+- `check_rung_delta` 的动态部分要求每个 rung 的 `environment/docker-compose.yaml` 可独立 `up`；BASE 与高档共用的 `tests/` 以高档题目录为准。
