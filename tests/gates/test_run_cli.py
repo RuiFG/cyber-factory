@@ -128,3 +128,16 @@ def test_summarize_counts() -> None:
     table, data = run_mod.summarize([("t1", a), ("t2", b), ("t3", c)])
     assert "| `check_x` | 1 | 0 | 1 | 1 |" in table
     assert data["check_x"]["counts"] == {"通过": 1, "失败": 0, "无法判定": 1, "不适用": 1}
+
+
+def test_cli_task_pointing_at_batch_dir_runs_package_gate(tmp_path: Path, config: dict, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch) -> None:
+    """编排器的调用方式：python -m gates.run --task <dist/batch> --gates check_package_ready（cwd = 仓库根）。"""
+    batch = fixtures.make_package_batch(tmp_path, batch_name="dist-batch")
+    monkeypatch.chdir(tmp_path)
+    cfg_path = tmp_path / "config.yaml"
+    cfg_path.write_text(json.dumps(config), encoding="utf-8")
+    code = run_mod.main(["--task", str(batch), "--gates", "check_package_ready", "--config", str(cfg_path)])
+    assert code == EXIT_OK
+    result = next((tmp_path / "logs" / "dist-batch" / "gates").glob("check_package_ready.*.json"))
+    data = load_json(result)
+    assert data["exit_code"] == 0 and data["task_id"] == "dist-batch"

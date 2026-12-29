@@ -1094,6 +1094,9 @@ class TaskContext:
         if not task_dir.is_dir():
             raise FileNotFoundError(f"题目目录不存在: {task_dir}")
         batch = Path(batch_dir).resolve() if batch_dir else None
+        if batch is None and ((task_dir / "tasks").is_dir() or (task_dir / "manifest.json").is_file()):
+            # 编排器以 `--task <dist/batch>` 调用 check_package_ready：把批次目录本身当作 task_dir 传入
+            batch = task_dir
         mode = "work" if (task_dir / ".factory").is_dir() else "package"
         toml = cls._read_toml(task_dir / "task.toml")
         task_id = str(dig(toml, "metadata.id") or task_dir.name)
@@ -1104,6 +1107,8 @@ class TaskContext:
             gdir = Path(out_dir).resolve() / task_id / "gates"
         elif mode == "work":
             gdir = factory_dir / "gates"
+        elif batch is not None and task_dir == batch:
+            gdir = Path.cwd() / "logs" / batch.name / "gates"  # 整包结果：logs/<batch>/gates/
         else:
             # 交付包单题：<batch>/tasks/<task_id> → logs/<batch>/<task_id>/gates/
             parent = task_dir.parent
