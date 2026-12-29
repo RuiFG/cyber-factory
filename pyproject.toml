@@ -1,0 +1,58 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "cyber-factory"
+version = "0.1.0"
+description = "真实 CVE → 黑盒攻击题（Harbor Task Format v1.4）的自动化生产线"
+readme = "README.md"
+requires-python = ">=3.11"
+license = { text = "MIT" }
+authors = [{ name = "Cyber-Factory" }]
+keywords = ["harbor", "benchmark", "cve", "security", "agent"]
+classifiers = [
+  "Development Status :: 3 - Alpha",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Topic :: Security",
+  "Topic :: Software Development :: Testing",
+]
+dependencies = [
+  "pyyaml>=6.0",
+  "jsonschema>=4.20",
+  "tomli-w>=1.0",
+]
+
+[project.optional-dependencies]
+dev = [
+  "pytest>=8.0",
+  "pytest-asyncio>=0.23",
+  "ruff>=0.5",
+]
+
+[project.scripts]
+cyber-factory = "orchestrator.run:main"
+
+[tool.setuptools]
+include-package-data = true
+
+# 只发现 orchestrator* 与 gates* 两个包；目录暂不存在时发现结果为空，pip install -e . 仍应成功
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["orchestrator*", "gates*"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+extend-exclude = ["reference/", "work/", "dist/", "templates/harbor_task/environment/target-app"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "W", "UP", "B"]
+ignore = ["E501"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+python_files = ["test_*.py"]
