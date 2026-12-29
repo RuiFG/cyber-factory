@@ -7,6 +7,10 @@
 - 需要挂载 /solution、/tests、/templates 的操作统一走 ``docker compose run --rm --no-deps -T -v ...``，
   每次都是新容器；oracle 流程（reset → solve → test → reward）在同一条 cf_orch.py 调用内完成。
 - 零泄露的镜像文件系统扫描不挂载任何题目目录，避免把 ground_truth 带进 main。
+
+归属说明：compose 的启动 / 清理 / 容器内执行 / oracle 与 noop 原语**全部由 gates 包实现**（本模块与
+``gates/common.py``）；编排器的 ``orchestrator/script_executor.py`` 只保留异步子进程执行与题结束后的清理，
+清理命令行同样委托 ``gates.common.teardown_command`` 生成，不再维护第二套实现。
 """
 
 from __future__ import annotations
@@ -21,12 +25,15 @@ from gates.common import (
     Check,
     CmdResult,
     TaskContext,
+    build_args_from_config,
     docker_available,
     mount_spec,
 )
 
 PREFIX = "__CF_"
 REWARD_FILES = ("/logs/verifier/reward.txt", "/logs/verifier/reward.json")
+#: image_leak_scan 输出中"文件列表"与"命中 token 统计"之间的分隔行
+TOKENS_MARKER = "__CF_TOKENS__"
 
 
 def docker_check(name: str = "docker_available", owner: str = "builder") -> Check:
@@ -117,10 +124,22 @@ class EnvSession:
 
 def compose_up(ctx: TaskContext, profiles: Sequence[str], *, compose_file: Path | None = None, suffix: str = "",
                timeout: float | None = None) -> CmdResult:
-    """``compose --profile ... up -d --build``，超时按 build_timeout_sec。"""
+    """``compose --profile ... up -d --build``，超时按 build_timeout_sec。
+
+    ``config.yaml`` 配置了 ``docker.mirrors`` / ``docker.proxy``（§12：构建时注入 ``PIP_INDEX_URL`` / ``npm_config_registry`` /
+    代理）时，改为先 ``build --build-arg ...`` 再 ``up -d --no-build``（compose 的 ``up --build`` 不接受 ``--build-arg``）。
+    """
+    budget = timeout or ctx.build_timeout() + 120
+    build_args = build_args_from_config(ctx.config)
+    if build_args:
+        built = ctx.compose(["build", *build_args], timeout=budget, profile=list(profiles), compose_file=compose_file, project_suffix=suffix)
+        if not built.ok:
+            return built
+        return ctx.compose(["up", "-d", "--no-build", "--remove-orphans"], timeout=budget, profile=list(profiles),
+                           compose_file=compose_file, project_suffix=suffix)
     return ctx.compose(
         ["up", "-d", "--build", "--remove-orphans"],
-        timeout=timeout or ctx.build_timeout() + 120,
+        timeout=budget,
         profile=list(profiles),
         compose_file=compose_file,
         project_suffix=suffix,
@@ -232,6 +251,7 @@ def oracle_steps(ctx: TaskContext, step_timeout: float | None = None) -> list[di
 
 
 def noop_steps(ctx: TaskContext) -> list[dict[str, Any]]:
+    """空操作步骤：``/templates/noop.sh`` 来自仓库原始 ``templates/``（``ctx.templates_dir()`` 只读挂载，见 solution_mounts）。"""
     t = float(ctx.cfg("gates.noop_timeout_sec", 300))
     return [
         {"name": "noop", "cmd": ["bash", "/templates/noop.sh"], "timeout": t},
@@ -280,6 +300,9 @@ def image_leak_scan(ctx: TaskContext, session: EnvSession, service: str, literal
         mounts.append(ctx.data_mount("cf_tokens.txt", tokens + "\n"))
         script += ("grep -rIlF -f /cf_tokens.txt / --exclude-dir=proc --exclude-dir=sys --exclude-dir=dev "
                    "--exclude-dir=run --exclude=cf_tokens.txt 2>/dev/null | head -50; ")
+        # 文件列表之后输出 TOKENS_MARKER，再输出命中的 token 统计（每行一个 token，最多 20 行），供结果 JSON 说明是哪个 token
+        script += (f"echo '{TOKENS_MARKER}'; grep -rIhoF -f /cf_tokens.txt / --exclude-dir=proc --exclude-dir=sys "
+                   "--exclude-dir=dev --exclude-dir=run --exclude=cf_tokens.txt 2>/dev/null | sort | uniq -c | sort -rn | head -20 | awk '{print $2}'; ")
     for rx in regexes:
         script += f"grep -rIlE -- '{rx}' / --exclude-dir=proc --exclude-dir=sys --exclude-dir=dev --exclude-dir=run --exclude=cf_tokens.txt 2>/dev/null | head -20; "
     if not script:
@@ -287,7 +310,7 @@ def image_leak_scan(ctx: TaskContext, session: EnvSession, service: str, literal
     script += "exit 0"
     res = ctx.in_container(service, ["sh", "-c", script], timeout=timeout, mounts=mounts,
                            compose_file=session.compose_file, project_suffix=session.suffix, profile=session.profiles)
-    files = sorted({ln.strip() for ln in res.stdout.splitlines() if ln.strip()})
+    files = sorted({ln.strip() for ln in res.stdout.split(TOKENS_MARKER)[0].splitlines() if ln.strip()})
     return res, files
 
 

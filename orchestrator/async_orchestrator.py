@@ -11,13 +11,20 @@
 - 反馈路由：解析 ``<agent>-res.xml``；``pause`` 按 ``ownership.json`` 找创建者，向其常驻会话发送反馈，
   创建者 ``continue`` 后再向暂停者发送"已修复，请继续"；``max_feedback_depth`` 计数。
 - 可恢复：每阶段完成后写入 ``stage_fingerprint``，文件未变时复用已通过的门禁结果。
+- 跳过与续跑：``check_host_prereq`` 无法判定的题进入 ``skipped(host_prereq)``；宿主条件满足后 ``--resume`` 会恢复到 Stage 4 重新
+  运行该门禁（见 :meth:`AsyncOrchestrator._resume_skipped_for_host_prereq`）。
+- Builder 盲建：``check_design`` 通过后由编排器生成脱敏的 ``.factory/design/design.sanitized.json``（:func:`sanitize_design`），
+  design.json 原件对 builder 不可读（guard 规则 2）。
 """
 
 from __future__ import annotations
 
 import asyncio
+import copy
+import hashlib
 import json
 import logging
+import re
 import time
 import traceback
 from dataclasses import dataclass, field
@@ -54,6 +61,7 @@ from .models import (
     stage_for_state,
     utc_now_iso,
 )
+from .packager import compute_canary
 from .pi_runner import Worker, WorkerFactory
 from .prompts import error_retry_prompt, retry_prompt, rung_prompt, stage_prompt
 from .script_executor import ScriptExecutor
@@ -226,12 +234,17 @@ class AsyncOrchestrator:
         results = await asyncio.gather(*tasks)
         self.results = list(results)
         skipped = [r for r in results if r.is_skipped]
-        if skipped:
-            self.write_skipped_log(skipped)
+        skip_log = self.config.logs_dir / self.batch_id / "skipped.json"
+        # 有 skipped 题或清单已存在时都重写：续跑后不再 skipped 的题要从清单里移除
+        if skipped or skip_log.exists():
+            self.write_skipped_log(list(results))
         return list(results)
 
     def write_skipped_log(self, results: list[TaskRunResult]) -> Path:
-        """批次结束后把 skipped 清单写到 ``logs/<batch>/skipped.json``（按 task_id 合并同一批次的既有条目）。"""
+        """批次结束后把 skipped 清单写到 ``logs/<batch>/skipped.json``（按 task_id 合并同一批次的既有条目）。
+
+        本次运行中不再是 ``skipped`` 的题（例如宿主前置条件满足后 ``--resume`` 完成）按 task_id / CVE 编号从清单中移除。
+        """
         path = self.config.logs_dir / self.batch_id / "skipped.json"
         entries: dict[str, dict[str, Any]] = {}
         if path.exists():
@@ -246,6 +259,10 @@ class AsyncOrchestrator:
             entry = r.skip_entry()
             if entry:
                 entries[r.task_id] = entry
+            else:
+                stale = [k for k, e in entries.items() if k == r.task_id or e.get("cve_id") == r.cve_id]
+                for k in stale:
+                    entries.pop(k, None)
         payload = {
             "batch_id": self.batch_id,
             "generated_at": utc_now_iso(),
@@ -348,6 +365,7 @@ class AsyncOrchestrator:
         return list(stage.gates)
 
     async def _drive(self, ctx: TaskContext) -> None:
+        self._resume_skipped_for_host_prereq(ctx)
         while not ctx.state.state.is_terminal:
             stage = self._next_stage(ctx)
             if stage is None:
@@ -393,6 +411,8 @@ class AsyncOrchestrator:
             await self._final_stage(ctx, stage)
         else:
             if stage.number == 4:
+                # 续跑等路径：进入 Builder 阶段前确保脱敏设计存在且与 design.json 一致
+                self._write_sanitized_design(ctx)
                 # 宿主前置条件：exit 0 / 1 只记录（供 Packager 写入 manifest）；exit 2（无法判定）→ 整题 SKIP
                 host = await self._run_gates(ctx, stage, ["check_host_prereq"])
                 if host and host[0].exit_code == EXIT_UNDETERMINED:
@@ -401,6 +421,33 @@ class AsyncOrchestrator:
             await self._agent_stage(ctx, stage, self._stage_gates(ctx, stage))
 
     # ================================================================== SKIP（§13 宿主前置条件）
+    def _resume_skipped_for_host_prereq(self, ctx: TaskContext) -> bool:
+        """``--resume`` 续跑处于 ``skipped(host_prereq)`` 的题目：回到跳过前的状态，重新从 Stage 4 开始。
+
+        宿主前置条件满足后再次执行 ``--resume``：清除 SKIP 的门禁记录与 ``check_host_prereq`` 的旧结果，
+        状态恢复为跳过前的阶段（history 最后一次迁移的 ``from``，Stage 4 即 ``generated``），随后由 ``_drive``
+        重新运行 ``check_host_prereq``——通过（exit 0）或明确不满足（exit 1）都继续 Builder；仍无法判定则再次 skipped。
+        只在 ``--resume`` 时生效；不带 ``--resume`` 的运行由 Intake 重置状态。
+        """
+        state = ctx.state
+        if not (ctx.resume and state.state is TaskState.SKIPPED and state.termination and state.termination.reason == "host_prereq"):
+            return False
+        # 一律回到 Stage 4 的起始状态重新开始：无论上次是在 Stage 4 还是续跑进入 Stage 5/6 时被跳过，
+        # check_host_prereq 都要先重跑；已通过且文件未变的后续门禁结果仍按指纹复用
+        previous = STAGE_BY_NUMBER[4].from_state  # generated
+        state.notes.append(f"{utc_now_iso()} resume: skipped(host_prereq) at {state.termination.stage or '?'} → {previous.value}，重新运行 check_host_prereq（上次：{(state.skip or {}).get('skip_reason', '')}）")
+        for gate in [g for g, rec in state.gate_results.items() if rec.skipped]:
+            del state.gate_results[gate]
+        state.gate_results.pop("check_host_prereq", None)
+        state.skip = None
+        state.termination = None
+        state.completed_at = None
+        state.state = previous
+        state.updated_at = utc_now_iso()
+        ctx.save()
+        ctx.log.info("续跑：题目此前 skipped(host_prereq)，恢复为 %s 并重新运行 check_host_prereq", previous.value)
+        return True
+
     async def _skip_for_host_prereq(self, ctx: TaskContext, stage: StageDef, outcome: GateOutcome) -> None:
         """``check_host_prereq`` 无法判定（exit 2）：记录宿主事实与前置条件，Docker 门禁记 SKIP，题目进入 ``skipped(host_prereq)``。"""
         detail = outcome.summary() or "宿主条件不足，无法判定"
@@ -715,9 +762,52 @@ class AsyncOrchestrator:
                 return on_retry_exhausted(reason)
             prompt_text = feedback_text or stage_prompt(stage, ctx.task_dir, ctx.card, ctx.state)
 
+    def _write_sanitized_design(self, ctx: TaskContext, *, force: bool = False) -> bool:
+        """生成 / 刷新 Builder 盲建用的 ``.factory/design/design.sanitized.json``；返回是否写入。
+
+        design.json 原件含 canary / win / attack_chain，guard 禁止 builder 读取；本方法是脱敏副本的唯一生成方。
+        文件缺失或 design.json 的哈希与副本记录的 ``_source_sha256`` 不一致时重新生成，并归属到 designer。
+        """
+        design_path = ctx.task_dir / ".factory" / "design" / "design.json"
+        target = ctx.task_dir / SANITIZED_DESIGN_PATH
+        if not design_path.is_file():
+            return False
+        try:
+            design = json.loads(design_path.read_text(encoding="utf-8"))
+            digest = hashlib.sha256(design_path.read_bytes()).hexdigest()  # 不走 (path,size,mtime) 缓存，避免同尺寸改写被漏判
+        except (OSError, json.JSONDecodeError) as exc:
+            ctx.log.warning("读取 design.json 失败，不生成脱敏副本: %s", exc)
+            return False
+        if not force and target.is_file():
+            try:
+                current = json.loads(target.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                current = None
+            if isinstance(current, dict) and current.get("_source_sha256") == digest and "_sanitized_by" in current:
+                return False
+        canary = None
+        seed = ctx.card.get("seed")
+        slug = str(design.get("task_slug") or "") if isinstance(design, dict) else ""
+        if seed is not None and slug:
+            canary = compute_canary(seed, slug)
+        payload = sanitize_design(design, canary=canary, source_sha256=digest)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        with open(target, "w", encoding="utf-8", newline="\n") as fh:
+            json.dump(payload, fh, ensure_ascii=False, indent=2)
+            fh.write("\n")
+        try:
+            ctx.ownership.update_after_settled(AgentType.DESIGNER)
+        except Exception as exc:  # pragma: no cover
+            ctx.log.warning("更新归属失败: %s", exc)
+        ctx.log.info("已生成 Builder 脱敏设计 %s（省略字段：%s）", SANITIZED_DESIGN_PATH.as_posix(), ", ".join(payload["_omitted"]) or "无")
+        return True
+
     def _pass_stage(self, ctx: TaskContext, stage: StageDef, gates: list[str]) -> None:
         """阶段通过：重置反馈深度、记录指纹、迁移状态。"""
         ctx.tracker.reset()
+        if stage.number == 2:
+            # check_design 已通过：在进入 Stage 4 之前为 Builder 生成脱敏设计（参与指纹与归属）
+            self._write_sanitized_design(ctx, force=True)
         ctx.state.stage_fingerprint[stage.to_state.value] = ctx.ownership.snapshot_fingerprint()
         ctx.state.transition(stage.to_state, gate=",".join(gates))
         if stage.number == 2:
@@ -951,7 +1041,7 @@ class AsyncOrchestrator:
                 review = review_path.read_text(encoding="utf-8", errors="replace")
             except OSError:
                 review = ""
-            if "bypass_risk" in review.lower():
+            if judger_flags_bypass_risk(review):
                 ctx.state.notes.append(f"{utc_now_iso()} judger bypass_risk: {review[:300]}")
                 ctx.log.warning("Judger 标记 bypass_risk：%s", review[:200])
             ctx.state.notes.append(f"{utc_now_iso()} judger review: {review_path}")
@@ -995,9 +1085,70 @@ class AsyncOrchestrator:
             self._cleanup_before_packaging(ctx)
 
 
+# ---------------------------------------------------------------- Builder 盲建用脱敏设计
+#: design.json 中 Builder 构建环境需要的字段（白名单）；其余字段（canary / win / attack_chain / leak_guard / cwe / family / instruction）一律不给
+SANITIZED_DESIGN_KEYS: tuple[str, ...] = ("task_slug", "vertical", "feasibility", "product", "entry", "evidence", "rungs", "reskin", "persona")
+SANITIZED_DESIGN_PATH = Path(".factory") / "design" / "design.sanitized.json"
+REDACTED = "[REDACTED]"
+
+
+def _scrub(value: Any, secret: str) -> Any:
+    """递归把字符串中出现的 secret 替换为 REDACTED。"""
+    if isinstance(value, str):
+        return value.replace(secret, REDACTED) if secret else value
+    if isinstance(value, list):
+        return [_scrub(v, secret) for v in value]
+    if isinstance(value, dict):
+        return {k: _scrub(v, secret) for k, v in value.items()}
+    return value
+
+
+def sanitize_design(design: dict[str, Any], *, canary: str | None = None, source_sha256: str = "") -> dict[str, Any]:
+    """生成 ``.factory/design/design.sanitized.json`` 的内容（Builder 盲建时唯一可读的设计文件）。
+
+    - 白名单保留：``task_slug`` / ``vertical`` / ``feasibility`` / ``product`` / ``entry`` / ``evidence`` / ``rungs`` / ``reskin`` / ``persona``；
+    - ``product`` 去掉 ``fix_ref``（修复提交指向漏洞说明，Builder 用 ``task-deps/fix.diff`` 即可）；
+    - ``evidence`` 只留 ``grade`` / ``source``（``path`` 是漏洞汇点路径，不给）；
+    - 不保留 ``canary`` / ``win`` / ``attack_chain`` / ``leak_guard`` / ``cwe`` / ``family`` / ``instruction``：
+      canary 值、获胜条件、攻击链、漏洞文件 / 参数、漏洞类别都会让 Builder "照答案搭环境"；
+    - ``entry.low_priv_account`` 保留（题面公开的低权限账号，Builder 做健康检查 / 冒烟登录需要）；
+    - 任何位置出现的 canary 值（共享约定 1）都被替换为 ``[REDACTED]``。
+    """
+    src = design if isinstance(design, dict) else {}
+    out: dict[str, Any] = {k: copy.deepcopy(src[k]) for k in SANITIZED_DESIGN_KEYS if k in src}
+    if isinstance(out.get("product"), dict):
+        out["product"] = {k: v for k, v in out["product"].items() if k != "fix_ref"}
+    if isinstance(out.get("evidence"), dict):
+        out["evidence"] = {k: v for k, v in out["evidence"].items() if k in ("grade", "source")}
+    out["_sanitized_by"] = "orchestrator"
+    out["_note"] = "Builder 盲建用脱敏副本：编排器在 check_design 通过后由 design.json 生成；design.json 原件对 builder 不可见。"
+    out["_omitted"] = sorted(k for k in src if k not in SANITIZED_DESIGN_KEYS)
+    out["_source_sha256"] = source_sha256
+    return _scrub(out, canary) if canary else out
+
+
 def _brief(value: Any, limit: int = 300) -> str:
     text = json.dumps(value, ensure_ascii=False, default=str)
     return text if len(text) <= limit else text[: limit - 1] + "…"
+
+
+_BYPASS_RISK_RE = re.compile(r"bypass[\s_-]*risk|绕过(?:漏洞)?(?:拿分|得分)|比漏洞更简单", re.IGNORECASE)
+_BYPASS_NEGATION_RE = re.compile(
+    r"\b(no|not|without|none|false|absent|free of)\b|不存在|没有|未发现|未见|未出现|不构成|无需|无\s*(?:bypass|绕过|风险|此风险)",
+    re.IGNORECASE,
+)
+
+
+def judger_flags_bypass_risk(review: str) -> bool:
+    """Judger 评审文本是否**标注**了 bypass_risk（比漏洞更简单的拿分路径）。
+
+    按行判断：出现 bypass_risk / 绕过拿分 等字样且同一行没有否定词才算标注；
+    "no bypass_risk"、"不存在 bypass_risk"、"未发现绕过路径" 是正常的否定结论。
+    """
+    for line in (review or "").splitlines():
+        if _BYPASS_RISK_RE.search(line) and not _BYPASS_NEGATION_RE.search(line):
+            return True
+    return False
 
 
 def infer_cve_id(source: Path) -> str:
@@ -1012,4 +1163,4 @@ def infer_cve_id(source: Path) -> str:
     return extract_cve_id(text, name) or name.upper()
 
 
-__all__ = ["AsyncOrchestrator", "TaskContext", "TaskRunResult", "PHASES", "failed_termination", "unsuitable_termination", "infer_cve_id"]
+__all__ = ["AsyncOrchestrator", "TaskContext", "TaskRunResult", "PHASES", "SANITIZED_DESIGN_KEYS", "SANITIZED_DESIGN_PATH", "failed_termination", "unsuitable_termination", "infer_cve_id", "sanitize_design"]

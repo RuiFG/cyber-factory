@@ -184,13 +184,31 @@ class PiWorker:
             "node_flags": " ".join(self.node_flags(node)),
         }
         cmd = []
+        flags = self.node_flags(node)
         for part in template:
+            if "{node_flags}" in part:
+                # {node_flags} 可能是多个 argv 元素（["--import", "tsx"]）或空：不能塞进同一个参数里
+                before, _, after = part.partition("{node_flags}")
+                for key, val in values.items():
+                    if key != "node_flags":
+                        before = before.replace("{" + key + "}", val)
+                        after = after.replace("{" + key + "}", val)
+                cmd.extend(p for p in (before, *flags, after) if p != "")
+                continue
             rendered = part
             for key, val in values.items():
                 rendered = rendered.replace("{" + key + "}", val)
+            if rendered == "":
+                continue  # 空占位符不产生空参数
             cmd.append(rendered)
         if not cmd:
             cmd = [node, *self.node_flags(node), str(script), "--agent", self.agent.value, "--task-dir", str(self.task_dir), "--config", str(self.worker_config_path)]
+        if not any("{node_flags}" in part for part in template) and template:
+            # 模板没有 {node_flags} 占位符（用户自定义模板）：为旧版 Node 补上 --import tsx，放在脚本路径之前
+            if flags:
+                script_index = next((i for i, part in enumerate(cmd) if part == str(script)), None)
+                if script_index is not None:
+                    cmd[script_index:script_index] = flags
         return cmd
 
     _NODE_FLAGS_CACHE: dict[str, list[str]] = {}

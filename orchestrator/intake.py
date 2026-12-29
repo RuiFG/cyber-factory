@@ -58,10 +58,18 @@ def default_batch_id(now: datetime | None = None) -> str:
     return f"CAL-{now.strftime('%Y-%m')}"
 
 
+#: seed 固定为 8 位十进制（contracts：``task_id_pattern = ^cf-[0-9]+-[a-z0-9]+--(base|r2|r3|r4)--s[0-9]{8}$``）
+SEED_MIN, SEED_SPAN = 10_000_000, 90_000_000
+
+
 def derive_seed(batch_id: str, cve_id: str) -> int:
-    """由 (batch_id, cve_id) 确定性地导出 7 位以内的 seed，保证 ``--resume`` 时不变。"""
+    """由 (batch_id, cve_id) 确定性地导出 **8 位** seed（``10_000_000 ≤ seed ≤ 99_999_999``），保证 ``--resume`` 时不变。
+
+    contracts 的 harbor schema 要求 ``task_id`` 以 ``s<8 位数字>`` 结尾（如 ``cf-89-quill--base--s20260101``）；
+    早期实现导出 7 位以内的 seed，会让所有编排器产出的 task_id 都过不了 ``check_design`` / ``check_generated``。
+    """
     digest = hashlib.sha256(f"{batch_id}|{cve_id}".encode()).hexdigest()
-    return int(digest[:7], 16) % 10_000_000
+    return SEED_MIN + int(digest[:7], 16) % SEED_SPAN
 
 
 def extract_cve_id(text: str, fallback: str = "") -> str:
@@ -273,6 +281,11 @@ def run_intake(
     """
     bid = batch_id or config.batch_id or default_batch_id()
     rel = _relative_to_repo(source_md)
+    if seed is None and not reset_state:
+        # --resume：沿用上次记录的 seed（task_id 与 canary 都由它导出，中途改变会让已有产物全部失效）
+        previous = load_cve_card(Path(work_dir) if work_dir else work_dir_for(config, extract_cve_id(Path(source_md).read_text(encoding="utf-8", errors="replace"), Path(source_md).stem) or ""))
+        if previous and previous.get("seed") is not None:
+            seed = int(previous["seed"])
     card = build_cve_card(source_md, batch_id=bid, seed=seed, source_rel=rel)
     if not card["cve_id"]:
         raise ValueError(f"无法从 {source_md} 中识别 CVE 编号")

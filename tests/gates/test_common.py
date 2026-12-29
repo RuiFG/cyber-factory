@@ -129,6 +129,164 @@ def test_profile_args() -> None:
     assert _profile_args(["vuln", "vault"]) == ["--profile", "vuln", "--profile", "vault"]
 
 
+def test_normalize_profiles_rejects_vuln_and_fixed_together() -> None:
+    from gates.common import normalize_profiles, profile_args
+
+    assert normalize_profiles(None) == []
+    assert normalize_profiles("fixed") == ["fixed"]
+    assert normalize_profiles(["fixed", "fixed", " vault "]) == ["fixed", "vault"]
+    assert normalize_profiles(["*"]) == ["*"]
+    with pytest.raises(ValueError, match="不得同时启用"):
+        normalize_profiles(["vuln", "fixed"])
+    with pytest.raises(ValueError, match="不得同时启用"):
+        normalize_profiles(["fixed", "vault", "vuln"])
+    with pytest.raises(ValueError):
+        profile_args(["vuln", "fixed"])
+
+
+def test_docker_project_name_matches_contract() -> None:
+    from gates.common import docker_project_name
+
+    # 共享约定 7：prefix + task_id；小写化并把非法字符替换为 -（Stage 2 之前 task_id 为 CVE 编号）
+    assert docker_project_name("cf-", "cf-89-quill--base--s20260101") == "cf-cf-89-quill--base--s20260101"
+    assert docker_project_name("cf-", "CVE-2025-3248") == "cf-cve-2025-3248"
+    assert docker_project_name("", "1abc") == "cf-1abc"  # 首字符不能是数字
+    assert docker_project_name("cf-", "a.b/c") == "cf-a-b-c"
+    assert len(docker_project_name("cf-", "x" * 300)) == 120
+    assert docker_project_name("cf-", "cf-89-quill--base--s20260101").count("cf-89-quill--base--s20260101") == 1  # guard：包含 task_id
+
+
+def test_compose_command_and_teardown_command() -> None:
+    from gates.common import ALL_PROFILES, compose_command, teardown_command
+
+    cf = Path("/t/environment/docker-compose.yaml")
+    assert compose_command("p", ["ps", "-q"], compose_file=cf) == ["docker", "compose", "-p", "p", "-f", str(cf), "ps", "-q"]
+    assert compose_command("p", ["up"], profile=["vuln", "vault"]) == ["docker", "compose", "-p", "p", "--profile", "vuln", "--profile", "vault", "up"]
+    down = teardown_command("cf-x", cf)
+    assert down == ["docker", "compose", "-p", "cf-x", "-f", str(cf), "--profile", ALL_PROFILES, "down", "--remove-orphans", "-v", "--timeout", "5"]
+    assert teardown_command("cf-x", cf, remove_images=True)[8:] == ["down", "--remove-orphans", "-v", "--timeout", "5", "--rmi", "local"]
+    assert teardown_command("cf-x", cf, remove_volumes=False)[8:] == ["down", "--remove-orphans", "--timeout", "5"]
+
+
+def test_find_compose_file_prefers_environment_dir(tmp_path: Path) -> None:
+    from gates.common import find_compose_file
+
+    task = tmp_path / "t"
+    assert find_compose_file(task) is None
+    task.mkdir()
+    (task / "docker-compose.yml").write_text("services: {}\n", encoding="utf-8")
+    assert find_compose_file(task) == task / "docker-compose.yml"
+    (task / "environment").mkdir()
+    (task / "environment" / "compose.yaml").write_text("services: {}\n", encoding="utf-8")
+    assert find_compose_file(task) == task / "environment" / "compose.yaml"
+    (task / "environment" / "docker-compose.yaml").write_text("services: {}\n", encoding="utf-8")
+    assert find_compose_file(task) == task / "environment" / "docker-compose.yaml"
+
+
+def test_build_args_from_config_follows_section_12() -> None:
+    from gates.common import build_args_from_config, proxy_from_config
+
+    assert build_args_from_config({}) == []
+    cfg = {"docker": {"mirrors": {"pip": "https://pypi.tuna.tsinghua.edu.cn/simple", "npm": "https://registry.npmmirror.com", "apt": "..."},
+                        "proxy": "http://127.0.0.1:7890"}}
+    args = build_args_from_config(cfg)
+    assert "PIP_INDEX_URL=https://pypi.tuna.tsinghua.edu.cn/simple" in args
+    assert "npm_config_registry=https://registry.npmmirror.com" in args
+    assert not any(a.startswith("APT_MIRROR=") for a in args)  # "..." 占位符视为未配置
+    assert "HTTP_PROXY=http://127.0.0.1:7890" in args and "https_proxy=http://127.0.0.1:7890" in args
+    assert proxy_from_config({"docker": {"proxy": "..."}}) == ""
+    # 非字典的 mirrors 不崩
+    assert build_args_from_config({"docker": {"mirrors": "oops"}}) == []
+
+
+def test_task_context_teardown_runs_down_with_all_profiles(work_task: Path, ctx_for, monkeypatch: pytest.MonkeyPatch) -> None:
+    """teardown 必须是 compose --profile '*' down -v --remove-orphans（否则 fixed 变体容器不会被移除）。"""
+    from gates.common import CmdResult, teardown_command
+
+    ctx = ctx_for(work_task)
+    seen: list[list[str]] = []
+
+    def fake_compose(self, args, timeout, profile=None, compose_file=None, project_suffix="", env=None, stdin=None):
+        seen.append(["docker", "compose", "-p", self.project(project_suffix), "--profile", *(profile if isinstance(profile, str) else list(profile or [])), *args])
+        return CmdResult(seen[-1], 0, "", "", 0.1)
+
+    monkeypatch.setattr(TaskContext, "compose", fake_compose)
+    ctx.teardown()
+    assert seen == [["docker", "compose", "-p", ctx.project(), "--profile", "*", "down", "--remove-orphans", "-v", "--timeout", "5"]]
+    assert teardown_command(ctx.project(), ctx.compose_file())[6:8] == ["--profile", "*"]
+    ctx.teardown(project_suffix="-r3")
+    assert seen[-1][3] == ctx.project("-r3")
+
+
+def test_task_context_compose_profiles_follow_contract_rules(work_task: Path, ctx_for, config: dict) -> None:
+    """profile 推导（唯一实现）：vuln / fixed 显式互斥；vault 仅 A 级且 compose 已声明；edge 仅 target_host=edge 且已声明；受 gates.infra_profiles 限制。"""
+    ctx = ctx_for(work_task)
+    assert ctx.compose_profiles(base="vuln") == ["vuln"]
+    assert ctx.compose_profiles(base="fixed") == ["fixed"]
+    gt = work_task / "tests" / "ground_truth.json"
+    gt.write_text(gt.read_text(encoding="utf-8").replace('"grade": "B"', '"grade": "A"'), encoding="utf-8")
+    ctx = ctx_for(work_task)
+    assert ctx.compose_profiles(base="vuln") == ["vuln", "vault"]
+    assert ctx.compose_profiles(base="fixed") == ["fixed", "vault"]
+    config["gates"]["infra_profiles"] = ["edge"]  # 不允许自动启用 vault
+    ctx = ctx_for(work_task)
+    assert ctx.compose_profiles(base="vuln") == ["vuln"]
+    config["gates"]["infra_profiles"] = ["vault", "edge"]
+    design = work_task / ".factory" / "design" / "design.json"
+    d = json.loads(design.read_text(encoding="utf-8"))
+    d["entry"]["target_host"] = "edge"
+    design.write_text(json.dumps(d), encoding="utf-8")
+    ctx = ctx_for(work_task)
+    assert ctx.compose_profiles(base="fixed") == ["fixed", "vault", "edge"]
+    # compose 未声明的 profile 不会被启用（模板对所有题都声明了 vault / edge，这里删掉声明验证）
+    compose = work_task / "environment" / "docker-compose.yaml"
+    text = compose.read_text(encoding="utf-8").replace('profiles: ["vault"]', '')
+    compose.write_text(text, encoding="utf-8")
+    assert ctx_for(work_task).compose_profiles(base="vuln") == ["vuln", "edge"]
+
+
+def test_compose_up_uses_build_args_when_mirrors_configured(work_task: Path, ctx_for, config: dict, monkeypatch: pytest.MonkeyPatch) -> None:
+    """配置 docker.mirrors / docker.proxy 时：先 build --build-arg 再 up -d --no-build；否则 up -d --build。"""
+    from gates import runtime
+    from gates.common import CmdResult
+
+    ctx = ctx_for(work_task)
+    seen: list[list[str]] = []
+
+    def fake_compose(self, args, timeout, profile=None, compose_file=None, project_suffix="", env=None, stdin=None):
+        seen.append(list(args))
+        return CmdResult([], 0, "", "", 0.1)
+
+    monkeypatch.setattr(TaskContext, "compose", fake_compose)
+    runtime.compose_up(ctx, ["vuln"])
+    assert seen == [["up", "-d", "--build", "--remove-orphans"]]
+    config["docker"]["mirrors"] = {"pip": "https://pypi.tuna.tsinghua.edu.cn/simple"}
+    config["docker"]["proxy"] = "http://127.0.0.1:7890"
+    seen.clear()
+    runtime.compose_up(ctx, ["vuln"])
+    assert seen[0][:1] == ["build"] and "PIP_INDEX_URL=https://pypi.tuna.tsinghua.edu.cn/simple" in seen[0]
+    assert seen[1] == ["up", "-d", "--no-build", "--remove-orphans"]
+
+
+def test_noop_script_is_the_repo_template_not_task_copy(work_task: Path, ctx_for, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """noop.sh 固定取 gates.templates_dir（缺省仓库 templates/），即使题内副本 .factory/templates/noop.sh 被篡改。"""
+    ctx = ctx_for(work_task)
+    assert ctx.noop_script() == ctx.templates_dir() / "noop.sh"
+    assert ctx.noop_script().is_file()
+    tampered = work_task / ".factory" / "templates" / "noop.sh"
+    tampered.parent.mkdir(parents=True, exist_ok=True)
+    tampered.write_text("#!/bin/bash\nexit 0\n", encoding="utf-8")
+    assert ctx.noop_script() != tampered and ctx.noop_script().read_text(encoding="utf-8").startswith("#!/bin/bash\n# Cyber-Factory")
+    # /templates 挂载的也是仓库目录
+    mounts = ctx.solution_mounts()
+    assert any(m.endswith(":/templates:ro") and Path(m.rsplit(":", 2)[0]).resolve() == ctx.templates_dir() for m in mounts)
+    custom = tmp_path / "my-templates"
+    custom.mkdir()
+    (custom / "noop.sh").write_text("exit 0\n", encoding="utf-8")
+    ctx2 = TaskContext.build(work_task, config={"gates": {"templates_dir": str(custom)}}, gates_dir=tmp_path / "g")
+    assert ctx2.noop_script() == custom.resolve() / "noop.sh"
+
+
 def test_validate_schema_missing_file_is_unknown() -> None:
     with pytest.raises(SchemaMissing):
         validate_schema({}, "does_not_exist")

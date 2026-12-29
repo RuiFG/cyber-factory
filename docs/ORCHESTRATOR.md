@@ -14,13 +14,13 @@
 | `file_state_manager.py` | `ownership.json`（文件 → 创建者 agent）；每轮 `settled` 后按内容哈希更新新增 / 修改；提供阶段指纹 `snapshot_fingerprint()` | 适配上游（MIT） |
 | `feedback_processor.py` | 解析 `<agent>-res.xml`（`xml.etree`，支持 CDATA，兼容 §7 与上游两种格式）；`pause` 路由 `RouteAction`；`FeedbackTracker` 维护 `max_feedback_depth` | 适配上游（MIT） |
 | `pi_runner.py` | `Worker` 协议、`PiWorker`（真实子进程）、`FakeWorker` / `FakeWorkerFactory`（测试 / 演示） | 替代上游 `agent_runner.py` |
-| `script_executor.py` | 所有 Docker 调用集中于此：`docker compose -p <prefix><task_id>`、main 容器内执行、`reward.txt`、reset、oracle / noop 原语 | 改造上游（MIT） |
-| `gates.py` | `GateRunner` 协议、`SubprocessGateRunner`（`python -m gates.run --task <dir> --gates <gate>`）、`FakeGateRunner` | 新写 |
+| `script_executor.py` | 编排器侧的异步宿主命令执行（代理环境、超时）与题目结束后的环境清理；compose 的启动 / profile / 容器内执行 / oracle 与 noop 原语**归 `gates` 包所有**，清理命令行也委托 `gates.common.teardown_command` 生成（`--profile "*" down --remove-orphans -v`），不再维护第二套实现 | 改造上游（MIT） |
+| `gates.py` | `GateRunner` 协议、`SubprocessGateRunner`（`python -m gates.run --task <dir> --gates <gate> --config <config.yaml>`，子进程强制 UTF-8，结果目录候选含 `logs/<batch>/<task_id>/gates/`，同一秒内重写的同名结果按内容签名识别）、`FakeGateRunner`、共享约定 4 的时间戳解析 | 新写 |
 | `prompts.py` | 各阶段发给会话的第一条用户消息 | 新写 |
 | `async_orchestrator.py` | 状态机、并发 / 限流 / 超时、重试、反馈路由、断点续跑、成本统计 | 新写（参考上游并发框架思路） |
 | `packager.py` | Stage 7 打包脚本（无 LLM） | 新写 |
 | `report.py` | `logs/orchestrator_<ts>.{log,md}`、`--list`、`--export-transcripts` | 新写 |
-| `demo.py` | `--fake-workers` 演示脚本 | 新写 |
+| `demo.py` | `--fake-workers` 演示脚本（假 agent 渲染仓库原始 `templates/harbor_task/` 并写一个最小被测服务，产物可以通过真实门禁）；`--fake-workers --real-gates` 用真实 `python -m gates.run` 子进程跑门禁 | 新写 |
 | `run.py` | CLI | 新写 |
 
 危险命令拦截、工作目录边界与盲建由 `runner/factory_guard.ts` 在 worker 内强制（§9.3），编排器不重复实现（上游 `tool_controller.py` 的职责）。
@@ -49,6 +49,10 @@
 - **Stage 7**：Judger 只读评审（`plan.json` + 评审意见）→ `check_instruction_lint` / `check_instruction_solvable` / `check_zero_leak` / `check_hygiene` → Packager（自动清理 §13 残留）→ `check_package_ready` → `done`。
 - **终止态**：`unsuitable(reason)`（仅 Analyzer `error`）、`failed(stage, reason)`（stage 为该阶段的目标状态名，如 `failed(validated, ...)`），人工复核队列即 `state.json` 中 `termination.kind == "failed"` 的题。
 - **跳过（§13）**：`skipped(host_prereq)`，与 `unsuitable` / `failed` 并列但**不计入失败**。Stage 4 的 `check_host_prereq` 返回退出码 2（无法判定）时，记录 `skip_reason`、宿主事实（cgroup 版本、CPU 数、内存、`docker info`）与 task.toml `[host]` 的要求及未满足项；Stage 4–6 依赖 Docker 的门禁（`check_env_ready`、`check_exploit_ready`、`check_fixed_negative`、`check_no_bypass`、`check_evidence_live`、`check_rung_delta`）直接记为 SKIP（`attempts=0`，不重试），不启动 Builder / Validator；题目不进入 `dist/`。批次结束后清单写入 `logs/<batch>/skipped.json`（task_id、CVE、skip_reason、宿主事实、所需前置条件、未满足项），报告 md 中单列。
+- **续跑 `skipped(host_prereq)`**：宿主前置条件满足后执行 `--resume`，编排器清除 SKIP 的门禁记录与 `check_host_prereq` 的旧结果，
+  状态恢复为跳过前的阶段（history 中最后一次迁移的 `from`，Stage 4 即 `generated`），重新从 Stage 4 开始：先重跑 `check_host_prereq`——
+  通过（exit 0）或宿主明确不满足（exit 1，只记录）都继续 Builder；仍无法判定则再次 `skipped(host_prereq)`。续跑后不再 skipped 的题会从
+  `skipped.json` 中移除。不带 `--resume` 的运行由 Intake 重置状态，按全新题目处理；`--gates-only` 不会改变 skipped 状态。
 
 `state.json`（`work/<CVE-ID>/.factory/state.json`）主要字段：`task_id`、`state`、`rung`、`retries`、`feedback_depth`、`history`、`stage_fingerprint`、`gate_results`（每条含 `skipped` / `detail`）、`models`（每个会话的 provider/model）、`usage`（每 agent token 与耗时）、`rungs`、`termination`、`skip`（跳过原因、宿主事实、前置条件）。
 
@@ -66,7 +70,7 @@
 | 重试 | `orchestrator.max_retries` | 失败（门禁未过 / error / 超时）计一次；超过上限 → `failed(stage, reason)` |
 | 反馈深度 | `orchestrator.max_feedback_depth` | `pause` 路由次数；超过 → `failed(stage, feedback depth exceeded)` |
 
-发给 builder / validator / hardener 的**每一轮** prompt 都以 `compose 项目名：<docker.compose_project_prefix><task_id>` 开头（task_id 取 `state.json` 当前值：Stage 2 之前为 CVE 编号，之后为 `cf-...`），并提示 `docker compose -p`、`docker run --name <task_id>-*` 的作用域要求——`worker-config.json` 位于 `.factory/agents/` 下，agent 读不到，只能在提示文本中给出。
+发给 builder / validator / hardener 的**每一轮** prompt 都以 `compose 项目名：<project>` 开头，其中 `<project>` = `gates.common.docker_project_name(docker.compose_project_prefix, task_id)`（唯一实现：小写化、非法字符替换为 `-`、首字符为数字时补 `cf-`、≤ 120 字符；task_id 取 `state.json` 当前值：Stage 2 之前为 CVE 编号，如 `cf-cve-2025-3248`，之后为 `cf-cf-89-quill--base--s20260101`），并提示 `docker compose -p`、`docker run --name <task_id>-*` 的作用域要求——`worker-config.json` 位于 `.factory/agents/` 下，agent 读不到，只能在提示文本中给出。门禁（`TaskContext.project`）与编排器清理（`ScriptExecutor.compose_down`）使用同一个项目名；runner 的 factory_guard 只校验项目名包含 task_id（大小写不敏感），因此三者一致。
 
 ## 4. 反馈路由
 
@@ -81,14 +85,15 @@
 
 | 接口 | 约定 | 编排器侧 |
 |---|---|---|
-| 门禁入口 | `python -m gates.run --task <dir> --gates <g1,g2>`；退出码 `0/1/2`；结果写 `<dir>/.factory/gates/<gate>.<ts>.json`（整包检查写 `logs/<batch>/gates/`） | `SubprocessGateRunner`（带超时；子进程崩溃 / 模块缺失按无法判定处理） |
+| 门禁入口 | `python -m gates.run --task <dir> --gates <g1,g2> --config <config.yaml>`；退出码 `0/1/2`；结果写 `<dir>/.factory/gates/<gate>.<ts>.json`（时间戳 `YYYYMMDDTHHMMSSZ`；整包检查写 `logs/<batch>/gates/`，package 模式单题写 `logs/<batch>/<task_id>/gates/`） | `SubprocessGateRunner`（带超时；把编排器使用的 `config.yaml` 原样传给子进程；子进程环境强制 UTF-8；结果目录按 `result_dirs_for` 的候选查找；同一秒内重写的同名文件按内容签名识别；子进程崩溃 / 模块缺失按无法判定处理） |
 | Worker | `node runner/agent_worker.ts --agent <a> --task-dir <d> --config <json>`（`runner/protocol.ts`、`docs/RUNNER.md`）：入站 `prompt` / `abort` / `shutdown`；出站 `ready` / `log` / `event`（`tool_call`、`tool_result`、`text_delta`、`agent_settled`、`usage`、`guard_block`、`guard_terminate`）/ `settled`（`status`、`res_xml`、`last_text`、`usage`、`turn_usage`、`turn`、`aborted`、`target_file`） | `PiWorker`；`--config` 内容为 `{provider, model, thinking, prompts_dir(绝对路径), proxy?, web_search_url?, task_id, api_key?}`；模型凭据不写入工作目录，经子进程环境变量 `CYBER_FACTORY_API_KEY`（取 `models.api_key` 或同名环境变量）传递；Node < 22.18 自动加 `--import tsx`；成本统计优先读 `turn_usage`；`guard_terminate` → 本轮作废并计一次失败 |
 | canary | `hmac_sha256(key=utf8(str(seed)), msg=utf8(task_slug))` | `packager.compute_canary`，写入真值 `cve_mapping.json` |
 | Rung 变体 | `rungs/<rung_id>/{environment/,reference_exploit.py}`；交付目录 `<task_slug>--<rung>--s<seed>` | `Packager._build_variant` |
 | Judger 记录 | `.factory/agents/judger/plan.json`、`review.md` | 由 runner 从 `<plan>` / `<message>` 落盘，编排器**不生成**；`plan.json` 的 `steps` 为空或带 `_error` 时视为需要重跑 Judger（计入重试）；`review.md` 作为质量评审记录，含 `bypass_risk` 时写入 `state.json.notes` |
-| 阶段 → 门禁 | 见 `models.STAGES` | Stage 4 先跑 `check_host_prereq`（只记录，结果进 manifest 的 `host_prereqs`：exit 0 → `satisfied: true`，exit 1 → `false`，exit 2 → 省略 `satisfied` 并给 `skip_reason`） |
+| 阶段 → 门禁 | 见 `models.STAGES` | Stage 4 先跑 `check_host_prereq`（只记录，结果进 manifest 的 `host_prereqs`：exit 0 → `satisfied: true`，exit 1 → `false`，exit 2 → 省略 `satisfied` 并给 `skip_reason`；`checked_at` 取结果文件名的时间戳）；seed 固定为 8 位十进制（`intake.derive_seed`），以满足 harbor schema 的 `task_id_pattern` |
+| Builder 盲建的脱敏设计 | `.factory/design/design.sanitized.json`（`agents/builder.md` 要求 Builder 必读；guard 只放行它、拦截 `design.json` 原件） | **由编排器生成**（唯一生成方）：`check_design` 通过后（`_pass_stage`，Stage 2 → 3）立即从 `design.json` 生成，进入 Stage 4 前若缺失或与 `design.json` 的哈希不一致则重新生成。内容为白名单字段 `task_slug` / `vertical` / `feasibility` / `product`（去掉 `fix_ref`）/ `entry`（含题面公开的低权限账号）/ `evidence`（只留 `grade` / `source`，不给汇点 `path`）/ `rungs` / `reskin` / `persona`；**不包含** `canary`、`win`、`attack_chain`、`leak_guard`、`cwe`、`family`、`instruction`，任何位置出现的 canary 值替换为 `[REDACTED]`；附 `_sanitized_by` / `_omitted` / `_source_sha256`。文件归属 designer，参与阶段指纹 |
 | manifest | `schemas/shipment.schema.json` | `Packager.validate_manifest` 写出前用 jsonschema 校验；`tasks[].cyber_factory` 只含 `cve_ref` / `evidence_grade` / `harness` / `product_visible` / `host_prereqs` / `rung`（可选 `upstream_license`），包级 `cyber_factory` 为 `factory_version` / `batch_id` / `canary_scheme` / `tasks` |
-| compose profile | 调用一律显式 `--profile vuln` 或 `--profile fixed`（`fixed` 为独立服务 `target-app-fixed`），二者互斥；`--profile vault` 仅 A 级证据且 `environment/evidence/vault/` 存在；`--profile edge` 仅 `target_host == edge` 且 `environment/edge/nginx.conf` 存在 | `ScriptExecutor.compose_profiles` 推导，`normalize_profiles` 拒绝 vuln+fixed；`compose_down` 用 `--profile '*'` 清理；`reward.txt` 为准并与 `reward.json` 交叉核对 |
+| compose profile | 调用一律显式 `--profile vuln` 或 `--profile fixed`（`fixed` 为独立服务 `target-app-fixed`），二者互斥；`--profile vault` 仅 A 级证据且 compose 已声明；`--profile edge` 仅 `target_host == edge` 且已声明 | **归 `gates`**：`TaskContext.compose_profiles` 推导，`gates.common.normalize_profiles` 拒绝 vuln+fixed；编排器只在题目结束时用 `gates.common.teardown_command`（`--profile "*" down --remove-orphans -v`）清理；`reward.txt` 为准并与 `reward.json` 交叉核对（`gates.runtime.reward_of`） |
 
 ## 6. CLI
 
@@ -104,6 +109,7 @@ python -m orchestrator.run --dry-run --batch original_cves_md/      # 不启动 
 python -m orchestrator.run --cve CVE-2025-3248 --resume              # 从 state.json 恢复
 python -m orchestrator.run --cve CVE-2025-3248 --export-transcripts logs/transcripts
 python -m orchestrator.run --cve CVE-2025-3248 --fake-workers        # 本地演示（见 §8）
+python -m orchestrator.run --cve CVE-2025-3248 --fake-workers --real-gates  # 假 agent + 真实门禁子进程（动态门禁需要 Docker）
 ```
 
 其它参数：`--config <yaml>`、`--batch-id <id>`（默认 `orchestrator.batch_id` 或 `CAL-YYYY-MM`）、`--no-docker-cleanup`、`--verbose`。
@@ -141,7 +147,7 @@ python -m orchestrator.run --cve CVE-2025-3248 --fake-workers        # 本地演
 | `orchestrator.batch_id` | `CAL-YYYY-MM` | 批次号，决定 `dist/<batch>/` |
 | `orchestrator.gate_timeout_sec` | `1800` | 单个门禁子进程超时 |
 | `orchestrator.abort_grace_sec` | `10` | 超时 `abort` 后等待 `settled` 的秒数，之后 `kill` |
-| `runner.command` | `node {node_flags} {script} --agent {agent} --task-dir {task_dir} --config {config}` | worker 启动命令模板（`{node_flags}` 为 Node < 22.18 时的 `--import tsx`） |
+| `runner.command` | `node {node_flags} {script} --agent {agent} --task-dir {task_dir} --config {config}` | worker 启动命令模板。`{node_flags}` 在 Node < 22.18 时展开为两个参数 `--import tsx`，否则被去掉（不会留下空参数）；用户自定义模板若没有 `{node_flags}`，编排器仍会为旧版 Node 在脚本路径前补上 `--import tsx` |
 | `runner.script` | `runner/agent_worker.ts` | worker 脚本（相对仓库根） |
 | `runner.python` | `sys.executable` | 门禁子进程使用的解释器 |
 | `runner.web_search_url` | — | 透传给 worker 的 `web_search_url`（analyzer 的检索提供方模板） |
@@ -149,14 +155,22 @@ python -m orchestrator.run --cve CVE-2025-3248 --fake-workers        # 本地演
 
 ## 8. 本地演示：`FakeWorker`
 
-不调用模型、不依赖 Docker，走完整条流水线（Intake → … → Packager → `done`）：
+不调用模型，走完整条流水线（Intake → … → Packager → `done`）。两种门禁模式：
 
 ```bash
+# ① FakeGateRunner：门禁按脚本返回，不依赖 Docker
 python -m orchestrator.run --cve CVE-2025-3248 --fake-workers --export-transcripts logs/transcripts
+# ② 真实门禁：python -m gates.run 子进程；静态门禁不需要 Docker，动态门禁（check_env_ready / check_exploit_ready / …）在 Docker 可用时真实执行
+python -m orchestrator.run --cve CVE-2025-3248 --fake-workers --real-gates
 ```
 
-- `orchestrator.demo.demo_worker_factory()`：每个假 agent 被提示时写出该阶段应有的最小文件（研究文档、`design.json`、`solution/`、`tests/`、`environment/`、`plan.json`…），并故意留下 `__pycache__` / `reward.json` / `.env` 中的构建机路径供 Packager 清理。
-- `orchestrator.demo.demo_gate_runner()`：门禁默认通过，但 `check_exploit_ready` 第一次失败，用于演示 Stage 5「门禁先行 → 启动 Validator → 修复 → 通过」。
+- `orchestrator.demo.demo_worker_factory()`：每个假 agent 被提示时写出该阶段应有的文件。为了让产物能通过**真实**门禁，
+  Designer / Generator / Builder 与真实 agent 一样渲染仓库原始 `templates/harbor_task/`（只替换 `__CF_*__` 占位符，`demo_values()`），
+  Builder 另写一个仅用标准库的最小被测服务（登录 → 记录检索的 SQL 注入 → 写 B 级证据日志）与实现了攻击链的 `reference_exploit.py`，
+  Judger 写出能真实执行的 3 步冷读计划；同时故意留下 `__pycache__` / `reward.json` / `environment/.env` 中的构建机路径供编排器在打包前清理。
+- `orchestrator.demo.demo_gate_runner()`：模式 ① 的门禁默认通过，但 `check_exploit_ready` 第一次失败，用于演示 Stage 5「门禁先行 → 启动 Validator → 修复 → 通过」。
+- 模式 ② 验证的是「编排器 → `python -m gates.run` 子进程 → 结果文件读取 → 状态推进 / 反馈路由」这条链路本身；
+  假 agent 不会响应门禁反馈，因此若某门禁失败，重试耗尽后以 `failed(...)` 结束属预期。
 - 产物：`work/CVE-2025-3248/`（含 `.factory/state.json`、`ownership.json`、各 agent 的 `res.xml` 与 `transcript.jsonl`）、`dist/CAL-<YYYY-MM>/`（题目录、`manifest.json`、真值目录、三份包级文档）、`logs/orchestrator_<ts>.{log,md}`。
 
 在测试 / 自己的代码中使用：
@@ -178,12 +192,13 @@ results = await orch.run([Path("original_cves_md/CVE-2025-3248.md")], resume=Fal
 
 ```
 dist/<batch>/
-├── manifest.json                 # harbor-shipment-v1.4；每个任务附 cyber_factory 段（cve_ref / evidence_grade / harness /
-│                                 #   product_visible / host_prereqs / fix_ref / rung / canary / zero_leak_verified）
+├── manifest.json                 # harbor-shipment-v1.4；tasks[] 每项附 cyber_factory 段（cve_ref / evidence_grade / harness /
+│                                 #   product_visible / host_prereqs / rung，可选 upstream_license）；包级 cyber_factory 为
+│                                 #   factory_version / batch_id / canary_scheme / tasks；顶层另有 zero_leak_verified / leak_violations
 ├── README.md · DELIVERY_SUMMARY.md · EVALUATOR_GROUND_TRUTH_MANUAL.md
 ├── ground_truth/
 │   ├── index.json                # harbor-shipment-ground-truth-v1.4
-│   └── <task_id>/                # cve_mapping.json（CVE ↔ task_id、canary 映射、修复提交）+ ground_truth.json 等
+│   └── <task_id>/                # cve_mapping.json（CVE ↔ task_id、canary 值与方案、fix_ref 修复提交、rung / seed）+ ground_truth.json 等
 └── tasks/
     ├── <task_slug>--base--s<seed>/
     └── <task_slug>--r3--s<seed>/  # rung 变体：BASE 复制 + rungs/r3/environment 覆盖 + reference_exploit.py 替换，task.toml 元数据改写
@@ -197,4 +212,4 @@ Packager 自动清理（§13）：`__pycache__/`、`*.pyc`、`reward.json|txt`�
 python -m pytest tests/orchestrator -q
 ```
 
-82 个用例（pytest + pytest-asyncio，strict 模式；`ruff check orchestrator tests/orchestrator` 通过），覆盖 Intake 规范化、主路径到 `done`、Stage 5 门禁先行、`pause` 经 ownership 路由并回到暂停者、`owner_hint` 路由、反馈深度超限、重试耗尽 → `failed`、超时计失败、`guard_terminate` 计失败、Analyzer `error` → `unsuitable`、Hardener `error` → rung `not_applicable`、rung 变体构建、每类 agent 并发上限、`--resume` 复用门禁结果、Judger 计划非法重跑、`PiWorker` 协议 / 超时 → abort → kill / worker 配置字段、`SubprocessGateRunner` 退出码映射、`ScriptExecutor` profile 互斥与 reward 读取、Packager 输出结构（含真实 `shipment.schema.json` 校验）、Intake 复制 templates / schemas、compose 项目名提示、宿主前置条件不足 → `skipped(host_prereq)`（不启动 Validator、不消耗重试、`skipped.json` 与报告）、报告生成与 CLI 端到端。
+110 个用例（pytest + pytest-asyncio，strict 模式；`ruff check orchestrator tests/orchestrator` 通过；全仓库测试可在 `python:3.11-slim` 容器内以只读挂载运行，Docker 用例在容器内 skip）。覆盖 Intake 规范化、主路径到 `done`、Stage 5 门禁先行、`pause` 经 ownership 路由并回到暂停者、`owner_hint` 路由、反馈深度超限、重试耗尽 → `failed`、超时计失败、`guard_terminate` 计失败、Analyzer `error` → `unsuitable`、Hardener `error` → rung `not_applicable`、rung 变体构建、每类 agent 并发上限、`--resume` 复用门禁结果、Judger 计划非法重跑、`PiWorker` 协议 / 超时 → abort → kill / worker 配置字段、`SubprocessGateRunner` 退出码映射、`ScriptExecutor` 清理命令委托 gates（`--profile "*"` / `-v` / 项目名同源）、Packager 输出结构（含真实 `shipment.schema.json` 校验）、Intake 复制 templates / schemas、compose 项目名提示、宿主前置条件不足 → `skipped(host_prereq)`（不启动 Validator、不消耗重试、`skipped.json` 与报告）、`skipped(host_prereq)` 续跑后从 Stage 4 重跑 `check_host_prereq` 并继续 Builder / 仍不满足则再次 skipped / `skipped.json` 移除已完成题、`design.sanitized.json` 的生成与刷新、门禁子进程 `--config` / UTF-8 / 交付包单题结果目录 / 同一秒重写结果文件的识别、`runner.command` 模板的 `{node_flags}`、`read_host_prereqs` 解析真实文件名时间戳、报告生成与 CLI 端到端。

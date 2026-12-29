@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import os
+import shutil
 from pathlib import Path
 
 import pytest
@@ -64,7 +66,7 @@ def make_work_dir(root: Path, *, with_r3: bool = True, rung_status: str = "built
         "reskin": {"product_visible": False},
         "rungs": [{"id": "base", "delta": "none"}, {"id": "r3", "delta": "edge filter", "optional": True}],
     })
-    _wj(task / ".factory" / "gates" / "check_host_prereq.20260101T000000000Z.json", {"gate": "check_host_prereq", "stage": "built", "exit_code": 2, "ok": False, "checks": [{"name": "cgroup", "ok": False, "detail": "cgroup v1"}], "owner_hint": None, "raw_log": None})
+    _wj(task / ".factory" / "gates" / "check_host_prereq.20260101T000000Z.json", {"gate": "check_host_prereq", "stage": "built", "exit_code": 2, "ok": False, "checks": [{"name": "cgroup", "ok": False, "detail": "cgroup v1"}], "owner_hint": None, "raw_log": None})
     _wj(task / ".factory" / "gates" / "check_zero_leak.20260101T000001000Z.json", {"gate": "check_zero_leak", "stage": "packaged", "exit_code": 0, "ok": True, "checks": [], "owner_hint": None, "raw_log": None})
     if with_r3:
         _w(task / "rungs" / "r3" / "environment" / "docker-compose.yaml", "services:\n  main: {}\n  target-app: {}\n  edge: {image: nginx}\n")
@@ -198,18 +200,64 @@ def test_clean_work_dir_removes_residue_and_sanitizes_env(tmp_path: Path):
     assert (task / "rungs" / "r3" / "reference_exploit.py").exists()  # 不触碰 rungs
 
 
-def test_canary_scheme_and_toml_patch():
+def test_canary_scheme_and_toml_patch(tmp_path: Path):
     import hashlib
     import hmac
 
     expected = hmac.new(key=b"20260101", msg=b"cf-89-quill", digestmod=hashlib.sha256).hexdigest()
     assert compute_canary(SEED, SLUG) == expected
     assert compute_canary("20260101", SLUG) == expected
-    p = Path(__file__).parent / "_tmp_task.toml"
-    p.write_text('[metadata]\nid = "a--base--s1"\nhardening_level = "BASE"\nname = "keep me"\n', encoding="utf-8")
-    try:
-        patch_task_toml(p, {"id": "a--r3--s1", "hardening_level": "R3", "missing": "x"})
-        text = p.read_text(encoding="utf-8")
-        assert 'id = "a--r3--s1"' in text and 'hardening_level = "R3"' in text and 'name = "keep me"' in text
-    finally:
-        p.unlink()
+    # 临时文件只写 tmp_path（仓库树可能被只读挂载，例如在容器里跑测试）
+    p = tmp_path / "_tmp_task.toml"
+    p.write_text('[metadata]\nid = "a--base--s1"\nhardening_level = "BASE"\nname = "keep me"\n', encoding="utf-8", newline="\n")
+    patch_task_toml(p, {"id": "a--r3--s1", "hardening_level": "R3", "missing": "x"})
+    text = p.read_text(encoding="utf-8")
+    assert 'id = "a--r3--s1"' in text and 'hardening_level = "R3"' in text and 'name = "keep me"' in text
+
+
+def test_read_host_prereqs_parses_real_gate_filename_timestamp(tmp_path: Path):
+    """共享约定 4：门禁结果文件名时间戳为 YYYYMMDDTHHMMSSZ；checked_at 必须等于该时间（旧实现用 %f 解析会得到错误时间）。"""
+    from datetime import UTC, datetime
+
+    from orchestrator.packager import read_host_prereqs
+
+    task = tmp_path / "CVE-2025-3248"
+    gdir = task / ".factory" / "gates"
+    gdir.mkdir(parents=True)
+    host = {"arch": ["x86_64"], "min_memory_mb": 2048}
+
+    def write(name: str, exit_code: int, checks: list[dict] | None = None, prereqs: dict | None = None) -> None:
+        doc = {"gate": "check_host_prereq", "stage": "built", "exit_code": exit_code, "ok": exit_code == 0,
+               "checks": checks or [], "owner_hint": None, "raw_log": None}
+        if prereqs is not None:
+            doc["host"] = {"prereqs": prereqs}
+        _wj(gdir / name, doc)
+
+    # 真实门禁写出的文件名（gates.common.utc_timestamp）
+    write("check_host_prereq.20251229T172609Z.json", 0)
+    out = read_host_prereqs(task, host)
+    assert out["checked_at"] == datetime(2025, 12, 29, 17, 26, 9, tzinfo=UTC).isoformat() == "2025-12-29T17:26:09+00:00"
+    assert out["satisfied"] is True and out["arch"] == ["x86_64"] and out["min_memory_mb"] == 2048
+    # 同一秒内多次运行：取时间戳最新者（不是字典序最后的任意文件）
+    write("check_host_prereq.20251229T172610Z.json", 1, checks=[{"name": "cgroup_version", "ok": False, "detail": "cgroup v1"}])
+    out = read_host_prereqs(task, host)
+    assert out["satisfied"] is False and out["skip_reason"] == "cgroup v1" and out["checked_at"] == "2025-12-29T17:26:10+00:00"
+    # exit 2：省略 satisfied，skip_reason 取 checks，其次门禁写的 host.prereqs.skip_reason
+    write("check_host_prereq.20251229T172611Z.json", 2, prereqs={"skip_reason": "cpu_features: avx512vbmi missing"})
+    out = read_host_prereqs(task, host)
+    assert "satisfied" not in out and out["skip_reason"] == "cpu_features: avx512vbmi missing" and out["checked_at"] == "2025-12-29T17:26:11+00:00"
+    write("check_host_prereq.20251229T172612Z.json", 2, checks=[{"name": "cpu_features", "ok": False, "detail": "avx512vbmi missing"}])
+    out = read_host_prereqs(task, host)
+    assert out["skip_reason"] == "avx512vbmi missing"
+    # 兼容带微秒的旧格式；无法解析时退化为文件 mtime
+    for stale in gdir.glob("*.json"):
+        stale.unlink()
+    write("check_host_prereq.20260101T000000123456Z.json", 0)
+    assert read_host_prereqs(task, host)["checked_at"] == "2026-01-01T00:00:00.123456+00:00"
+    (gdir / "check_host_prereq.20260101T000000123456Z.json").unlink()
+    write("check_host_prereq.bogus.json", 0)
+    os.utime(gdir / "check_host_prereq.bogus.json", (1767225600, 1767225600))
+    assert read_host_prereqs(task, host)["checked_at"] == datetime.fromtimestamp(1767225600, tz=UTC).isoformat()
+    # 从未运行
+    shutil.rmtree(gdir)
+    assert read_host_prereqs(task, host) == {"arch": ["x86_64"], "min_memory_mb": 2048, "skip_reason": "check_host_prereq not run"}

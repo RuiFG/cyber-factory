@@ -42,7 +42,8 @@ def run(task_dir: Path, ctx: TaskContext) -> GateResult:
         res.add(Check.unknown("legit_paths_no_canary", "Docker 不可用", owner="generator", target=OWNER_DEFAULT))
         return res.finalize(OWNER_DEFAULT)
 
-    noop_script = ctx.templates_dir() / "noop.sh"
+    # 与 check_exploit_ready 相同：仓库原始模板，不足题内副本
+    noop_script = ctx.noop_script()
     session = start_env(ctx, "vuln")
     try:
         if not session.up_result or not session.up_result.ok or not session.healthy:

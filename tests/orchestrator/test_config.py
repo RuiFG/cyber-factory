@@ -92,3 +92,9 @@ def test_invalid_rung_rejected():
 def test_compose_project_name():
     cfg = Config(data=deep_merge(DEFAULT_CONFIG, {}))
     assert cfg.compose_project("cf-89-quill--base--s1") == "cf-cf-89-quill--base--s1"
+    # 与门禁、runner guard 同源：gates.common.docker_project_name（小写化、非法字符替换、≤120）
+    from gates.common import docker_project_name
+
+    assert cfg.compose_project("CVE-2025-3248") == docker_project_name("cf-", "CVE-2025-3248") == "cf-cve-2025-3248"
+    cfg.data["docker"]["compose_project_prefix"] = "cft-"
+    assert cfg.compose_project("cf-89-quill--base--s1") == "cft-cf-89-quill--base--s1"

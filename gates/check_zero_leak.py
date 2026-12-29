@@ -18,7 +18,7 @@ from gates.common import (
     docker_available,
     leak_check,
 )
-from gates.runtime import docker_check, fetch_pages, image_leak_scan, start_env
+from gates.runtime import TOKENS_MARKER, docker_check, fetch_pages, image_leak_scan, start_env
 
 NAME = "check_zero_leak"
 STAGE = "packaged"
@@ -42,12 +42,31 @@ def static_dirs(task_dir: Path) -> list[Path]:
 
 
 def _literal_tokens(ctx: TaskContext) -> list[str]:
-    """镜像文件系统扫描用的字面 token：纯版本号（如 3.4.1）在基础镜像里太容易误报，不参与全盘扫描。"""
+    """镜像文件系统扫描用的字面 token。
+
+    不参与 main 镜像全盘扫描的两类（基础镜像 / 工具链里天然大量出现，只会误报）：
+    - 纯版本号（如 ``3.4.1``）；
+    - ``leak_guard.vuln_params``（漏洞参数名多为 ``keyword`` / ``file`` / ``id`` 这类通用标识符，Python 标准库里就有）。
+    漏洞参数仍由静态扫描（题面 / public_context / task.toml / 对外静态目录）与首页 / 错误页扫描覆盖。
+    """
     tk = ctx.tokens()
     vals: set[str] = set()
-    for bucket in (tk.cve_ids, tk.product_names, tk.versions, tk.secret_values, tk.vuln_files, tk.vuln_params):
+    for bucket in (tk.cve_ids, tk.product_names, tk.versions, tk.secret_values, tk.vuln_files):
         vals.update(bucket)
     return sorted(v for v in vals if len(v) >= 4 and not re.fullmatch(r"\d+(\.\d+)*", v))
+
+
+def matched_tokens(ctx: TaskContext, output: str) -> list[str]:
+    """镜像扫描输出中 ``TOKENS_MARKER`` 之后各行即命中的 token（按出现次数降序）。"""
+    literals = set(_literal_tokens(ctx))
+    found: list[str] = []
+    if TOKENS_MARKER not in output:
+        return found
+    for line in output.split(TOKENS_MARKER, 1)[1].splitlines():
+        tok = line.strip()
+        if tok in literals and tok not in found:
+            found.append(tok)
+    return found[:5]
 
 
 def run(task_dir: Path, ctx: TaskContext) -> GateResult:
@@ -100,7 +119,7 @@ def run(task_dir: Path, ctx: TaskContext) -> GateResult:
         if result.returncode != 0 and not files:
             res.add(Check.unknown("dynamic:main_image_fs", f"扫描命令失败（rc={result.returncode}）：{result.stderr.strip()[:200]}", owner="builder", target="environment/"))
         elif files:
-            res.add(Check.fail("dynamic:main_image_fs", f"main 镜像内发现泄露 token 的文件：{files[:5]}", owner="builder", target="environment/Dockerfile"))
+            res.add(Check.fail("dynamic:main_image_fs", f"main 镜像内发现泄露 token {matched_tokens(ctx, result.stdout)} 的文件：{files[:5]}", owner="builder", target="environment/Dockerfile"))
         else:
             res.add(Check.pass_("dynamic:main_image_fs", f"main 镜像文件系统未发现 {len(literals)} 个 token 与 CVE 编号", owner="builder", target="environment/"))
         # 首页与错误页（含响应头）

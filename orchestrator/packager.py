@@ -6,7 +6,8 @@
   ``evidence_grade``、``harness``、``product_visible``、``host_prereqs``）、``README.md``、
   ``DELIVERY_SUMMARY.md``、``EVALUATOR_GROUND_TRUTH_MANUAL.md``、``ground_truth/<task_id>/``
   （CVE ↔ task_id 映射、canary 映射、修复提交、参考步骤）；
-- 自动清理 §13 列出的残留（``__pycache__``、``*.pyc``、``reward.*``、``.logs``、构建机路径等）。
+- 自动清理 §13 列出的残留（``__pycache__``、``*.pyc``、``reward.*``、``.logs``、构建机路径等；``.env`` 的本机路径行按
+  Harbor v1.4 布局 ``environment/.env`` 与旧题包顶层 ``.env`` 两处清理）。
   打包后的 ``check_package_ready`` 复核由编排器调用门禁完成。
 
 共享约定 1：``canary = hmac_sha256(key=utf8(str(seed)), msg=utf8(task_slug)).hexdigest()``。
@@ -27,6 +28,7 @@ from pathlib import Path
 from typing import Any
 
 from .config import Config
+from .gates import result_timestamp
 from .intake import default_batch_id
 from .models import TaskState, TaskStateData, normalize_rung
 
@@ -171,9 +173,12 @@ def clean_work_dir(task_dir: Path) -> list[str]:
                 removed.append(path.relative_to(task_dir).as_posix())
         except OSError as exc:  # pragma: no cover
             logger.warning("清理失败 %s: %s", path, exc)
-    env = task_dir / ".env"
-    if env.exists() and _sanitize_env(env):
-        removed.append(".env (本机路径行已删除)")
+    # .env：Harbor v1.4 布局在 environment/.env，旧题包在顶层；两处都清理（check_hygiene 会扫描全部 .env*）
+    for env in sorted(task_dir.rglob(".env*")):
+        if ".factory" in env.parts or "rungs" in env.parts or not env.is_file():
+            continue
+        if _sanitize_env(env):
+            removed.append(f"{env.relative_to(task_dir).as_posix()} (本机路径行已删除)")
     return removed
 
 
@@ -585,40 +590,47 @@ class Packager:
         _write_json(batch_dir / "ground_truth" / "index.json", index)
 
 
+def _latest_gate_result(work_dir: Path, gate: str) -> tuple[Path | None, dict[str, Any]]:
+    """工作目录内某门禁最新的结果文件与内容（共享约定 4 的文件名格式；按解析出的时间戳排序）。"""
+    gdir = Path(work_dir) / ".factory" / "gates"
+    if not gdir.exists():
+        return None, {}
+    candidates = [p for p in gdir.glob(f"{gate}.*.json") if p.name.startswith(f"{gate}.")]
+    if not candidates:
+        return None, {}
+    latest = max(candidates, key=lambda p: (result_timestamp(p) or datetime.min.replace(tzinfo=UTC), p.name))
+    return latest, (_read_json(latest) or {})
+
+
 def gate_ok(work_dir: Path, gate: str) -> bool | None:
     """读取某门禁最新结果是否通过；无结果返回 ``None``。"""
-    gdir = Path(work_dir) / ".factory" / "gates"
-    candidates = sorted(gdir.glob(f"{gate}.*.json")) if gdir.exists() else []
-    if not candidates:
+    _, result = _latest_gate_result(work_dir, gate)
+    if not result:
         return None
-    result = _read_json(candidates[-1]) or {}
     return result.get("exit_code") == 0
 
 
 def read_host_prereqs(work_dir: Path, host: dict[str, Any] | None = None) -> dict[str, Any]:
     """按 contracts 的 ``host_prereqs`` 形状汇总 ``check_host_prereq`` 结果。
 
-    ``arch / cpu_features / cgroup_version / min_*`` 取自 task.toml ``[host]``；
+    ``arch / cpu_features / min_*`` 取自 task.toml ``[host]``；
     ``satisfied``：exit 0 → true，exit 1 → false，exit 2（条件不足）→ 省略并给出 ``skip_reason``；
     门禁未运行 → ``skip_reason="check_host_prereq not run"``。
+    ``checked_at`` 取结果文件名的时间戳（共享约定 4 ``YYYYMMDDTHHMMSSZ``，UTC），解析不了时退化为文件 mtime。
     """
     out: dict[str, Any] = {}
     for key in ("arch", "cpu_features", "min_cpus", "min_memory_mb", "min_disk_mb", "cgroup_version"):
         val = (host or {}).get(key)
         if val is not None:
             out[key] = val
-    gdir = Path(work_dir) / ".factory" / "gates"
-    candidates = sorted(gdir.glob("check_host_prereq.*.json")) if gdir.exists() else []
-    if not candidates:
+    path, result = _latest_gate_result(work_dir, "check_host_prereq")
+    if path is None:
         out["skip_reason"] = "check_host_prereq not run"
         return out
-    result = _read_json(candidates[-1]) or {}
     exit_code = result.get("exit_code")
-    checked_at = None
-    try:
-        checked_at = datetime.strptime(candidates[-1].stem.split(".", 1)[1], "%Y%m%dT%H%M%S%fZ").replace(tzinfo=UTC).isoformat()
-    except (ValueError, IndexError):
-        checked_at = _utc_now()
+    checked_at = result_timestamp(path)
+    host_section = result.get("host") if isinstance(result.get("host"), dict) else {}
+    prereqs = host_section.get("prereqs") if isinstance(host_section.get("prereqs"), dict) else {}
     if exit_code == 0:
         out["satisfied"] = True
     elif exit_code == 1:
@@ -627,9 +639,9 @@ def read_host_prereqs(work_dir: Path, host: dict[str, Any] | None = None) -> dic
         out["skip_reason"] = "; ".join(str(x) for x in failed)[:500]
     else:
         failed = [c.get("detail", "") for c in result.get("checks") or [] if not c.get("ok")]
-        out["skip_reason"] = "; ".join(str(x) for x in failed)[:500] or "宿主条件不足，无法判定（exit=2）"
-    if checked_at:
-        out["checked_at"] = checked_at
+        out["skip_reason"] = "; ".join(str(x) for x in failed)[:500] or str(prereqs.get("skip_reason") or "") or "宿主条件不足，无法判定（exit=2）"
+    if checked_at is not None:
+        out["checked_at"] = checked_at.isoformat()
     return out
 
 

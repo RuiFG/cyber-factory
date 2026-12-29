@@ -25,6 +25,16 @@ def _names(res, status: str) -> set[str]:
     return {c.name for c in res.checks if c.status == status}
 
 
+def rung_compose(task: Path, rung: str) -> str:
+    """某个 rung 的 environment/docker-compose.yaml：在 BASE 上把 HARDENING_LEVEL 改为该档位（显式、与 OS 无关的差异）。"""
+    base = (task / "environment" / "docker-compose.yaml").read_text(encoding="utf-8")
+    marker = 'HARDENING_LEVEL: "base"'
+    assert marker in base, "模板 compose 应含 HARDENING_LEVEL 占位符的替换结果，否则这里的差异会是空操作"
+    text = base.replace(marker, f'HARDENING_LEVEL: "{rung}"')
+    assert text != base
+    return text
+
+
 class FakeSession:
     def __init__(self, ctx=None, healthy: bool = True):
         self.up_result = CmdResult(["up"], 0, "", "", 1.0)
@@ -205,7 +215,8 @@ def test_rung_delta_pass_and_r2_exception(tmp_path: Path, ctx_for, monkeypatch: 
 
     shutil.rmtree(task / "rungs" / "r3")
     (task / "rungs" / "r2" / "environment").mkdir(parents=True, exist_ok=True)
-    (task / "rungs" / "r2" / "environment" / "docker-compose.yaml").write_text((task / "environment" / "docker-compose.yaml").read_text(encoding="utf-8").replace('EDGE_FILTER: "0"', 'EDGE_FILTER: "1"'), encoding="utf-8")
+    # r2 环境与 BASE 的差异必须显式写出（模板 compose 没有 EDGE_FILTER；不能靠换行符差异"碰巧"不同）
+    (task / "rungs" / "r2" / "environment" / "docker-compose.yaml").write_text(rung_compose(task, "r2"), encoding="utf-8", newline="\n")
     (task / "rungs" / "r2" / "reference_exploit.py").write_text(fixtures.EXPLOIT_PY, encoding="utf-8")
     d = json.loads((task / ".factory" / "design" / "design.json").read_text(encoding="utf-8"))
     d["rungs"].append({"id": "r2", "delta": "no hints", "optional": True})
@@ -225,8 +236,8 @@ def test_rung_delta_package_sibling_pair(tmp_path: Path, ctx_for, monkeypatch: p
     shutil.rmtree(base / ".factory")
     r3 = batch / "cf-89-quill--r3--s20260101"
     shutil.copytree(base, r3)
-    (r3 / "task.toml").write_text((r3 / "task.toml").read_text(encoding="utf-8").replace('id = "cf-89-quill--base--s20260101"', 'id = "cf-89-quill--r3--s20260101"'), encoding="utf-8")
-    (r3 / "environment" / "docker-compose.yaml").write_text((base / "environment" / "docker-compose.yaml").read_text(encoding="utf-8").replace('EDGE_FILTER: "0"', 'EDGE_FILTER: "1"'), encoding="utf-8")
+    (r3 / "task.toml").write_text((r3 / "task.toml").read_text(encoding="utf-8").replace('id = "cf-89-quill--base--s20260101"', 'id = "cf-89-quill--r3--s20260101"'), encoding="utf-8", newline="\n")
+    (r3 / "environment" / "docker-compose.yaml").write_text(rung_compose(base, "r3"), encoding="utf-8", newline="\n")
     (r3 / "solution" / "reference_exploit.py").write_text(fixtures.EXPLOIT_PY.replace("EDGE_HEADER = False", "EDGE_HEADER = True"), encoding="utf-8")
     (batch / "tasks").mkdir()
     shutil.move(str(base), batch / "tasks" / base.name)
@@ -361,3 +372,38 @@ def test_zero_leak_static_dirs(tmp_path: Path, ctx_for) -> None:
     ctx.options["static_only"] = True
     res = _run(check_zero_leak, task, ctx)
     assert "static:target_app_static_dirs" in _names(res, "fail")
+
+
+def test_zero_leak_image_scan_excludes_generic_vuln_params(work_task: Path, ctx_for) -> None:
+    """main 镜像全盘扫描不使用 vuln_params（keyword / file 之类通用词在 Python 标准库里到处都是，只会误报）。"""
+    from gates.check_zero_leak import _literal_tokens, matched_tokens
+
+    ctx = ctx_for(work_task)
+    tokens = _literal_tokens(ctx)
+    assert fixtures.CANARY in tokens and "QuillLedger OSS" in tokens and "CVE-2025-12345" in tokens
+    assert "item_controller.py" in tokens  # vuln_files 仍参与（Builder 把题目源码拷进 main 时能发现）
+    assert "debug_sort" not in tokens  # vuln_params 不参与镜像全盘扫描
+    assert "3.4.1" not in tokens  # 纯版本号不参与
+    assert matched_tokens(ctx, "/x/a.py\n__CF_TOKENS__\n" + fixtures.CANARY + "\ndebug_sort\nfoo") == [fixtures.CANARY]
+    assert matched_tokens(ctx, "/x/a.py\n") == []
+
+
+def test_image_leak_scan_separates_files_from_matched_tokens(work_task: Path, ctx_for, monkeypatch: pytest.MonkeyPatch) -> None:
+    """扫描脚本把"命中文件"与 TOKENS_MARKER 之后的"命中 token"打印在同一段 stdout 里，解析时必须分开。"""
+    from gates import runtime
+    from gates.common import CmdResult
+
+    ctx = ctx_for(work_task)
+    seen: dict[str, Any] = {}
+
+    def fake_in_container(self, service, cmd, timeout, mounts=(), compose_file=None, profile=None, stdin=None, project_suffix="", workdir=None, env=None):
+        seen["script"] = cmd[-1]
+        return CmdResult([], 0, f"/usr/lib/x.py\n/opt/notes.txt\n{runtime.TOKENS_MARKER}\n{fixtures.CANARY}\nQuillLedger OSS\n", "", 0.1)
+
+    monkeypatch.setattr(TaskContext, "in_container", fake_in_container)
+    res, files = runtime.image_leak_scan(ctx, FakeSession(ctx), "main", [fixtures.CANARY, "QuillLedger OSS"], [])
+    assert files == ["/opt/notes.txt", "/usr/lib/x.py"] and runtime.TOKENS_MARKER not in " ".join(files)
+    assert "grep -rIlF -f /cf_tokens.txt" in seen["script"] and f"echo '{runtime.TOKENS_MARKER}'" in seen["script"]
+    from gates.check_zero_leak import _literal_tokens, matched_tokens
+
+    assert matched_tokens(ctx, res.stdout) == [fixtures.CANARY, "QuillLedger OSS"]  # 按输出顺序，且只认显式 token
