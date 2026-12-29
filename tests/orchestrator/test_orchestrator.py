@@ -198,7 +198,9 @@ async def test_hardener_builds_rung_variant(config, cve_md):
     result = await run_one(orch, cve_md)
     assert result.ok and result.state.rungs == {"r3": "built"}
     assert (result.dist_dir.parent / f"cf-89-quill--r3--s{result.task_id.split('--s')[-1]}").exists()
-    assert workers_of(orch.worker_factory, "hardener")[0].prompts[0].startswith("【Cyber-Factory · stage6:hardener · rung=r3】")
+    hardener_prompt = workers_of(orch.worker_factory, "hardener")[0].prompts[0]
+    assert hardener_prompt.startswith("compose 项目名：cf-cf-89-quill--base--s")
+    assert "【Cyber-Factory · stage6:hardener · rung=r3】" in hardener_prompt
 
 
 async def test_per_agent_concurrency_limit(config):
@@ -351,3 +353,41 @@ async def test_worker_config_and_runner_command_follow_runner_contract(config, c
     assert "--agent" in w.command and "agent_worker.ts" in " ".join(w.command).replace("\\", "/")
     assert w.command[w.command.index("--agent") + 1] == "judger"
     assert w.command[w.command.index("--config") + 1] == str(w.worker_config_path)
+
+
+async def test_docker_agents_get_compose_project_name_in_every_prompt(config, cve_md):
+    """builder / validator / hardener 的每轮 prompt 开头写 compose 项目名：<prefix><task_id>（Stage 2 前为 CVE 编号）。"""
+    gates = FakeGateRunner()
+    gates.fail_next("check_env_ready")  # 让 builder 多轮
+    gates.fail_next("check_exploit_ready")  # 让 validator 启动
+    config.data["docker"]["compose_project_prefix"] = "cf-"
+    orch = make_orchestrator(config, gate_runner=gates)
+    result = await run_one(orch, cve_md)
+    assert result.ok, result.status
+    seed = result.task_id.split("--s")[-1]
+    builder = workers_of(orch.worker_factory, "builder")[0]
+    assert len(builder.prompts) == 2
+    # Stage 4 时 task_id 已由 design.json 确定（cf-89-quill--base--s<seed>）
+    assert all(p.startswith(f"compose 项目名：cf-cf-89-quill--base--s{seed}\n") for p in builder.prompts)
+    validator = workers_of(orch.worker_factory, "validator")[0]
+    assert validator.prompts[0].startswith(f"compose 项目名：cf-cf-89-quill--base--s{seed}\n")
+    assert f"-p cf-cf-89-quill--base--s{seed}" in validator.prompts[0]
+    for name in ("analyzer", "designer", "generator", "judger"):
+        for w in workers_of(orch.worker_factory, name):
+            assert not any(p.startswith("compose 项目名") for p in w.prompts)
+
+
+async def test_compose_project_header_uses_cve_id_before_design(config, cve_md):
+    orch = make_orchestrator(config)
+    result = await run_one(orch, cve_md)
+    ctx_task = result.task_dir
+    from orchestrator.async_orchestrator import TaskContext
+    from orchestrator.feedback_processor import FeedbackProcessor
+    from orchestrator.file_state_manager import FileStateManager
+
+    state = result.state
+    state.task_id = ""
+    ctx = TaskContext(ctx_task, {}, state, config, FileStateManager(ctx_task), FeedbackProcessor(ctx_task))
+    assert orch.compose_project_header(ctx).startswith("compose 项目名：cf-CVE-2025-3248\n")
+    state.task_id = "cf-89-quill--base--s1"
+    assert orch.compose_project_header(ctx).startswith("compose 项目名：cf-cf-89-quill--base--s1\n")

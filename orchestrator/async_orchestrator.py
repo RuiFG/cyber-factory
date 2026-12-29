@@ -39,6 +39,7 @@ from .file_state_manager import FileStateManager
 from .gates import GateRunner, SubprocessGateRunner, load_result
 from .intake import default_batch_id, extract_cve_id, run_intake, work_dir_for
 from .models import (
+    DOCKER_AGENTS,
     STAGE_BY_NUMBER,
     STATIC_GATES,
     AgentType,
@@ -369,8 +370,24 @@ class AsyncOrchestrator:
         except Exception as exc:  # pragma: no cover
             ctx.log.debug("清理 Docker 资源失败: %s", exc)
 
+    def compose_project_header(self, ctx: TaskContext) -> str:
+        """发给 builder / validator / hardener 的每轮 prompt 开头：compose 项目名（factory_guard 的 Docker 作用域校验用）。
+
+        项目名 = ``docker.compose_project_prefix`` + ``state.json`` 当前的 task_id（Stage 2 之前为 CVE 编号，之后为 ``cf-...``）。
+        ``worker-config.json`` 位于 ``.factory/agents/`` 下，agent 读不到，所以必须在提示文本里给出。
+        """
+        task_id = ctx.task_id
+        project = self.config.compose_project(task_id)
+        return (
+            f"compose 项目名：{project}\n"
+            f"（所有 docker compose 命令必须带 -p {project}；docker run 必须带 --name {task_id}-<用途>；"
+            "vuln 与 fixed profile 不得同时启用。）\n\n"
+        )
+
     async def _prompt(self, ctx: TaskContext, agent: AgentType, text: str, timeout: float | None = None) -> Settled:
         """在每类 agent 的信号量内发送一轮 prompt；异常（会话无法启动等）视为 crashed。"""
+        if agent in DOCKER_AGENTS:
+            text = self.compose_project_header(ctx) + text
         ctx.log.info("→ %s（%.0f 字）", agent.value, len(text))
         try:
             worker = await self._get_worker(ctx, agent)
