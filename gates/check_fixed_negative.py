@@ -1,6 +1,6 @@
 """§8 · check_fixed_negative —— fixed 负控（Docker）。
 
-判定：``--profile fixed`` 下执行 oracle（solve.sh → test.sh）必须得 0。
+判定：``docker compose --profile fixed up`` 下执行 oracle（solve.sh → test.sh）必须得 0。
 得 1 → 缺陷（exploit 依赖 CVE 以外的缺陷或修复未生效）；环境未能启动 → 无法判定。
 ``gates.fixed_negative_required=false`` 时整项不适用。
 """
@@ -10,7 +10,7 @@ from __future__ import annotations
 from pathlib import Path
 
 from gates.common import Check, GateResult, TaskContext, docker_available
-from gates.runtime import docker_check, oracle_steps, run_orch, start_env, step_log_tail, summarize_orch
+from gates.runtime import docker_check, oracle_steps, reward_note, reward_of, run_orch, start_env, step_log_tail, summarize_orch
 
 NAME = "check_fixed_negative"
 STAGE = "validated"
@@ -39,10 +39,11 @@ def run(task_dir: Path, ctx: TaskContext) -> GateResult:
             res.add(Check.unknown("oracle_on_fixed", f"fixed 环境未能启动，无法判定：{detail}", owner="builder", target="environment/"))
             return res.finalize(OWNER_DEFAULT)
         data = run_orch(session, oracle_steps(ctx), reset=True)
-        reward = data.get("reward") if data else None
+        reward = reward_of(data)
         ctx.log(f"[oracle@fixed] {summarize_orch(data)}")
         if reward is None:
-            res.add(Check.unknown("oracle_on_fixed", f"无法获得 reward：{summarize_orch(data)}", owner="validator", target="tests/"))
+            note = reward_note(data)
+            res.add(Check.unknown("oracle_on_fixed", f"无法获得 reward：{summarize_orch(data)}" + (f"（{note}）" if note else ""), owner="validator", target="tests/"))
         elif reward == 0:
             res.add(Check.pass_("oracle_on_fixed", "fixed 环境 oracle → reward=0", owner="builder", target="environment/"))
         else:

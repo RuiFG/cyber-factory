@@ -25,7 +25,7 @@ import urllib.error
 import urllib.request
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Iterable, Sequence
+from typing import Any, Callable, Iterable, Sequence, Union
 
 try:  # PyYAML 在本机已安装；缺失时 --config 退化为默认值
     import yaml  # type: ignore
@@ -813,21 +813,38 @@ def mount_spec(host: Path, container: str, readonly: bool = True) -> str:
     return f"{Path(host).resolve().as_posix()}:{container}:{'ro' if readonly else 'rw'}"
 
 
+Profiles = Union[str, Sequence[str], None]
+
+
+def _profile_args(profile: Profiles) -> list[str]:
+    """把 "vuln" / ["vuln", "vault"] / None 展开为 compose 的 --profile 参数。
+
+    compose 的 CLI ``--profile`` 会**替换** ``.env`` 里的 ``COMPOSE_PROFILES``（不是合并），因此每个需要容器的
+    调用都显式写出全部要启用的 profile；vuln 与 fixed 不得同时启用（网络别名与宿主端口冲突）。
+    """
+    if not profile:
+        return []
+    names = [profile] if isinstance(profile, str) else [str(p) for p in profile if p]
+    out: list[str] = []
+    for name in names:
+        out += ["--profile", name]
+    return out
+
+
 def compose(
     project: str,
     args: Sequence[str],
     timeout: float,
-    profile: str | None = None,
+    profile: Profiles = None,
     compose_file: Path | None = None,
     env: dict[str, str] | None = None,
     stdin: str | bytes | None = None,
 ) -> CmdResult:
-    """``docker compose -p <project> [-f file] [--profile p] <args>``。"""
+    """``docker compose -p <project> [-f file] [--profile p ...] <args>``。"""
     cmd: list[str] = [DOCKER_BIN, "compose", "-p", project]
     if compose_file is not None:
         cmd += ["-f", str(compose_file)]
-    if profile:
-        cmd += ["--profile", profile]
+    cmd += _profile_args(profile)
     cmd += list(args)
     return run_cmd(cmd, timeout=timeout, env=env, stdin=stdin)
 
@@ -839,18 +856,21 @@ def run_in_container(
     timeout: float,
     mounts: Sequence[str] = (),
     compose_file: Path | None = None,
-    profile: str | None = None,
+    profile: Profiles = None,
     stdin: str | bytes | None = None,
     env: dict[str, str] | None = None,
     workdir: str | None = None,
 ) -> CmdResult:
-    """``docker compose run --rm --no-deps -T [-v ...] <service> [bash -c cmd]``。
+    """``docker compose run --rm --no-deps -T [-v ...] [-e K=V ...] <service> [bash -c cmd]``。
 
     每次调用都是一个全新容器（/workspace、/logs 不保留），需要保留状态的流程应放在同一条 cmd 内完成。
+    ``env`` 以 ``-e`` 注入容器环境变量（例如 noop.sh 的 LEGIT_PATHS / BASE_URL）。
     """
     args: list[str] = ["run", "--rm", "--no-deps", "-T"]
     for m in mounts:
         args += ["-v", m]
+    for k, v in (env or {}).items():
+        args += ["-e", f"{k}={v}"]
     if workdir:
         args += ["-w", workdir]
     args.append(service)
@@ -858,7 +878,7 @@ def run_in_container(
         args += ["bash", "-c", cmd]
     else:
         args += list(cmd)
-    return compose(project, args, timeout=timeout, profile=profile, compose_file=compose_file, env=env, stdin=stdin)
+    return compose(project, args, timeout=timeout, profile=profile, compose_file=compose_file, stdin=stdin)
 
 
 def read_reward(output: str) -> int | None:
@@ -1387,7 +1407,7 @@ class TaskContext:
 
     # -- Docker -----------------------------------------------------------------------
 
-    def compose(self, args: Sequence[str], timeout: float, profile: str | None = None, compose_file: Path | None = None,
+    def compose(self, args: Sequence[str], timeout: float, profile: Profiles = None, compose_file: Path | None = None,
                 project_suffix: str = "", env: dict[str, str] | None = None, stdin: str | bytes | None = None) -> CmdResult:
         res = compose(
             self.project(project_suffix),
@@ -1408,10 +1428,11 @@ class TaskContext:
         timeout: float,
         mounts: Sequence[str] = (),
         compose_file: Path | None = None,
-        profile: str | None = None,
+        profile: Profiles = None,
         stdin: str | bytes | None = None,
         project_suffix: str = "",
         workdir: str | None = None,
+        env: dict[str, str] | None = None,
     ) -> CmdResult:
         res = run_in_container(
             self.project(project_suffix),
@@ -1423,11 +1444,79 @@ class TaskContext:
             profile=profile,
             stdin=stdin,
             workdir=workdir,
+            env=env,
         )
         self.log_cmd(res)
         return res
 
-    def teardown(self, profile: str | None = None, compose_file: Path | None = None, project_suffix: str = "") -> None:
+    def compose_profiles(self, compose_file: Path | None = None, base: str = "vuln") -> list[str]:
+        """某个基础 profile（vuln / fixed）下应显式启用的 profile 列表。
+
+        除基础 profile 外，按需附加 compose 中已声明的基础设施 profile：A 级证据题启用 ``vault``，
+        target_host=edge（R3 经反向代理）时启用 ``edge``；可用 ``gates.infra_profiles`` 限制允许自动启用的集合。
+        这些 profile 与 vuln / fixed 可以共存，但 CLI ``--profile`` 不会与 .env 的 COMPOSE_PROFILES 合并，必须显式写出；
+        不能因为 compose 声明了某个 profile 就启用它（模板 compose 对所有题都声明了 vault / edge）。
+        """
+        declared = self.declared_profiles(compose_file)
+        allow = self.cfg("gates.infra_profiles", ["vault", "edge"])
+        allow = set(allow if isinstance(allow, list) else [allow])
+        extra: list[str] = []
+        if "vault" in allow and "vault" in declared and self.evidence_grade() == "A":
+            extra.append("vault")
+        if "edge" in allow and "edge" in declared and self.target_host() == "edge":
+            extra.append("edge")
+        return [base] + extra
+
+    def evidence_grade(self) -> str | None:
+        """证据等级（A/B/C）：tests/ground_truth.json 的 evidence.grade 优先，其次 design.json，再次 manifest 的 cyber_factory 段。"""
+        def _load() -> str | None:
+            gt = self.ground_truth() or {}
+            ev = gt.get("evidence") if isinstance(gt.get("evidence"), dict) else {}
+            if ev.get("grade") not in (None, ""):
+                return str(ev["grade"]).strip().upper()
+            d = self.design()
+            g = dig(d, "evidence.grade") if d else None
+            if g:
+                return str(g).strip().upper()
+            entry = self.manifest_entry()
+            if entry:
+                cf = entry.get("cyber_factory") or {}
+                if isinstance(cf, dict) and cf.get("evidence_grade"):
+                    return str(cf["evidence_grade"]).strip().upper()
+                if entry.get("evidence_grade"):
+                    return str(entry["evidence_grade"]).strip().upper()
+            if self.batch_dir and (self.batch_dir / "manifest.json").is_file():
+                try:
+                    per_task = dig(load_json(self.batch_dir / "manifest.json"), "cyber_factory.tasks", {}) or {}
+                    if isinstance(per_task, dict) and isinstance(per_task.get(self.task_id), dict):
+                        g = per_task[self.task_id].get("evidence_grade")
+                        if g:
+                            return str(g).strip().upper()
+                except (OSError, json.JSONDecodeError):
+                    return None
+            md = self.metadata()
+            return str(md["evidence_grade"]).strip().upper() if md.get("evidence_grade") else None
+        return self._cached("evidence_grade", _load)
+
+    def declared_profiles(self, compose_file: Path | None = None) -> set[str]:
+        """解析 compose 文件，返回所有服务声明的 profile 名（解析失败返回空集）。"""
+        path = compose_file or self.compose_file()
+        try:
+            import yaml
+
+            data = yaml.safe_load(path.read_text(encoding="utf-8", errors="replace")) or {}
+        except Exception:  # noqa: BLE001 - yaml 缺失 / 语法错误：视为没有 profile
+            return set()
+        services = data.get("services") if isinstance(data, dict) else None
+        out: set[str] = set()
+        for spec in (services or {}).values():
+            profs = (spec or {}).get("profiles") or []
+            if isinstance(profs, str):
+                profs = [profs]
+            out.update(str(p) for p in profs)
+        return out
+
+    def teardown(self, profile: Profiles = None, compose_file: Path | None = None, project_suffix: str = "") -> None:
         """compose --profile '*' down -v --remove-orphans；失败只记日志。
 
         必须启用全部 profile：否则处于非激活 profile 的容器（例如 fixed 变体）不会被 down 移除，

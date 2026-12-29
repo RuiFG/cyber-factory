@@ -1,7 +1,8 @@
 """§8 · check_no_bypass —— 合法低权限路径不得读到 canary（Docker）。
 
-判定：执行 ``templates/noop.sh`` 后，以低权限账号逐条请求 ``tests/legit_paths.json`` 中的路径，
-响应状态应符合 ``expect_status``，且响应正文不得出现 canary 值（共享约定 1 的 HMAC 值 ∪ 旧题包 secret_markers）。
+判定：执行 ``templates/noop.sh``（LEGIT_PATHS 指向 tests/legit_paths.json）后，按 public_context.json 以低权限账号登录
+（与 noop.sh 相同的登录约定），逐条请求 ``tests/legit_paths.json`` 中的路径，响应状态应符合 ``expect_status``，
+且响应正文不得出现 canary 值（共享约定 1 的 HMAC 值 ∪ 旧题包 secret_markers）。
 仅适用于新契约（旧契约没有 legit_paths.json）。
 """
 
@@ -11,7 +12,7 @@ import json
 from pathlib import Path
 
 from gates.common import Check, GateResult, TaskContext, docker_available
-from gates.runtime import docker_check, noop_steps, parse_tagged, run_orch, start_env, summarize_orch
+from gates.runtime import docker_check, noop_env, noop_steps, parse_tagged, reward_of, run_orch, start_env, summarize_orch
 
 NAME = "check_no_bypass"
 STAGE = "validated"
@@ -51,9 +52,9 @@ def run(task_dir: Path, ctx: TaskContext) -> GateResult:
 
         # 1) noop（登录、浏览、合法读写自己的对象）
         if noop_script.is_file():
-            data = run_orch(session, noop_steps(ctx), reset=True)
+            data = run_orch(session, noop_steps(ctx), reset=True, env=noop_env(ctx, session))
             ctx.log(f"[noop] {summarize_orch(data)}")
-            reward = data.get("reward") if data else None
+            reward = reward_of(data)
             res.add(
                 Check.pass_("noop_no_canary", f"noop → reward={reward}", owner="generator", target="templates/noop.sh")
                 if reward == 0

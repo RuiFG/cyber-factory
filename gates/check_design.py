@@ -10,6 +10,7 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
+from gates.check_generated import harbor_extension
 from gates.common import (
     CANARY_COMPAT,
     Check,
@@ -87,10 +88,18 @@ def run(task_dir: Path, ctx: TaskContext) -> GateResult:
         else Check.fail("rungs_has_base", "design.rungs 必须包含 base 档位", owner="designer", target=OWNER_DEFAULT)
     )
 
-    # task_slug 格式（§3.4：cf-<cwe>-<codename>）
+    # task_slug 格式（§3.4：cf-<cwe>-<codename>）；完整 task_id 还要满足 harbor schema 的 x-cyber-factory.task_id_pattern
     slug = str(design.get("task_slug") or "")
     cwe_num = re.sub(r"\D", "", str(design.get("cwe") or ""))
     m = RE_SLUG.match(slug)
+    pattern = str(harbor_extension().get("task_id_pattern") or "")
+    if pattern:
+        seed, _ = ctx.seed_and_slug()
+        probe = f"{slug}--base--s{seed if seed is not None else '20260101'}"
+        if not re.match(pattern, probe):
+            res.add(Check.fail("task_id_pattern", f"<task_slug>--base--s<seed> = {probe!r} 不符合 harbor schema 的 task_id_pattern", owner="designer", target=OWNER_DEFAULT))
+        else:
+            res.add(Check.pass_("task_id_pattern", f"{probe} 符合 task_id_pattern", owner="designer", target=OWNER_DEFAULT))
     if not m:
         res.add(Check.fail("task_slug_format", f"task_slug={slug!r} 不符合 cf-<cwe>-<codename>", owner="designer", target=OWNER_DEFAULT))
     elif cwe_num and m.group("cwe") != cwe_num:

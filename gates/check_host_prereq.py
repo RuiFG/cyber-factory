@@ -8,6 +8,7 @@ min_disk_mb / 可选 cgroup_version）。条件不足时退出码 2 + skip_reaso
 from __future__ import annotations
 
 import shutil
+import time
 from pathlib import Path
 from typing import Any
 
@@ -131,7 +132,25 @@ def run(task_dir: Path, ctx: TaskContext) -> GateResult:
 
     misc = {k: host.get(k) for k in ("isolation", "devices", "warmup_seconds", "reset_warmup_seconds") if k in host}
     res.add(Check.pass_("host_misc", f"记录：{misc}" if misc else "task.toml 未声明 isolation / devices", owner="packager", target=OWNER_DEFAULT))
-    return res.finalize(OWNER_DEFAULT)
+
+    # 供 Packager 写入 manifest 的 cyber_factory.tasks[].host_prereqs（schemas/shipment.schema.json）
+    res.finalize(OWNER_DEFAULT)
+    unmet = [c.detail for c in res.checks if c.status == "unknown"]
+    res.host = {
+        **facts,
+        "prereqs": {
+            "arch": host.get("arch", []),
+            "cpu_features": host.get("cpu_features", []),
+            "cgroup_version": _norm_cgroup(host.get("cgroup_version")) or host.get("cgroup_version"),
+            "min_cpus": int(min_cpus),
+            "min_memory_mb": int(min_mem),
+            "min_disk_mb": int(min_disk),
+            "satisfied": not unmet,
+            "skip_reason": "; ".join(unmet) if unmet else None,
+            "checked_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        },
+    }
+    return res
 
 
 def main(argv: list[str] | None = None) -> int:

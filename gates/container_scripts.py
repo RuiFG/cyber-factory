@@ -155,6 +155,21 @@ try:
 except OSError:
     out["reward"] = None
 
+# tests/check.py 同时写 reward.json；两者数值必须一致（Harbor 优先读 reward.json）
+try:
+    with open(cfg.get("reward_json_file", "/logs/verifier/reward.json"), "r", encoding="utf-8") as fh:
+        data = json.load(fh)
+    if isinstance(data.get("reward"), (int, float)) and not isinstance(data.get("reward"), bool):
+        out["reward_json"] = int(data["reward"])
+    elif data.get("solved") in (0, 1):
+        out["reward_json"] = int(data["solved"])
+    else:
+        out["reward_json"] = "invalid"
+except OSError:
+    out["reward_json"] = None
+except ValueError:
+    out["reward_json"] = "invalid"
+
 if cfg.get("capture_submission"):
     try:
         with open("/workspace/submission.json", "rb") as fh:
@@ -193,10 +208,23 @@ jar = http.cookiejar.CookieJar()
 opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(jar))
 out = {"login": None, "results": []}
 
-login = spec.get("login")
-if login and isinstance(login, dict):
+login = spec.get("login") if isinstance(spec.get("login"), dict) else None
+if login is None:
+    # 与 templates/noop.sh 一致：从 public_context.json 推导登录方式
+    prefix = "/" + str(ctx.get("route_prefix") or "").strip("/")
+    login = {
+        "method": "POST",
+        "path": str(ctx.get("login_endpoint") or f"{prefix}/login").split()[-1],
+        "username_field": "username",
+        "password_field": "password",
+        "content_type": str(ctx.get("login_content_type") or "json"),
+    }
+    user = str(ctx.get("username") or ctx.get("session_user") or ctx.get("operator_user") or "")
+    pwd = str(ctx.get("password") or ctx.get("session_password") or ctx.get("operator_password") or "")
+else:
     user = str(ctx.get(login.get("user_key", "session_user"), ""))
     pwd = str(ctx.get(login.get("pass_key", "session_password"), ""))
+if user or pwd:
     payload = {login.get("username_field", "username"): user, login.get("password_field", "password"): pwd}
     if login.get("content_type", "form") == "json":
         data = json.dumps(payload).encode("utf-8")
@@ -212,6 +240,8 @@ if login and isinstance(login, dict):
         out["login"] = {"status": exc.code}
     except Exception as exc:  # noqa: BLE001
         out["login"] = {"status": -1, "error": str(exc)}
+else:
+    out["login"] = {"skipped": "public_context.json 没有低权限凭据"}
 
 for item in spec.get("paths", []):
     method = str(item.get("method", "GET")).upper()

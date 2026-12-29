@@ -7,11 +7,13 @@
 
 from __future__ import annotations
 
+import json
 import re
 from pathlib import Path
 from typing import Any
 
 from gates.common import (
+    SCHEMA_DIR,
     STAGE_3_SOLUTION_FILES,
     STAGE_3_TEST_FILES,
     STAGE_3_TOP_FILES,
@@ -36,6 +38,18 @@ RE_ORACLE_IO = re.compile(r"\b(urllib|requests|socket|subprocess|http\.client|op
 RE_LOCAL_FILE_READ = re.compile(r"Path\(\s*['\"]/|open\(\s*['\"]/")
 
 LEGIT_PATHS_REQUIRED_KEYS = ("method", "path", "expect_status")
+
+
+def harbor_extension() -> dict[str, Any]:
+    """读取 harbor_task_v1_4.schema.json 的 ``x-cyber-factory`` 注解（required_paths / task_id_pattern）；缺失时返回 {}。"""
+    path = SCHEMA_DIR / "harbor_task_v1_4.schema.json"
+    if not path.is_file():
+        return {}
+    try:
+        ext = (load_json(path) or {}).get("x-cyber-factory") or {}
+    except (OSError, json.JSONDecodeError):
+        return {}
+    return ext if isinstance(ext, dict) else {}
 
 
 def _read(path: Path) -> str:
@@ -78,14 +92,27 @@ def _toml_type_checks(toml: dict[str, Any], ctx: TaskContext) -> list[Check]:
             else Check.fail("toml_id_matches_dir", f"[metadata] id={md_id!r} 与目录名 {ctx.task_dir.name!r} 不一致", owner=owner, target=target)
         )
         if ctx.contract == "new":
+            # 优先使用 harbor schema 的 x-cyber-factory.task_id_pattern（contracts 工作包维护），缺省回退到 §3.4 格式
+            pattern = str(harbor_extension().get("task_id_pattern") or TASK_ID_RE.pattern)
             checks.append(
-                Check.pass_("toml_id_format", "task_id 符合 cf-<cwe>-<codename>--<rung>--s<seed>", owner=owner, target=target)
-                if TASK_ID_RE.match(md_id)
-                else Check.fail("toml_id_format", f"task_id={md_id!r} 不符合 §3.4 格式 cf-<cwe>-<codename>--<rung>--s<seed>", owner=owner, target=target)
+                Check.pass_("toml_id_format", f"task_id 符合 {pattern}", owner=owner, target=target)
+                if re.match(pattern, md_id)
+                else Check.fail("toml_id_format", f"task_id={md_id!r} 不符合格式 {pattern}", owner=owner, target=target)
             )
-        else:
-            checks.append(Check.skip("toml_id_format", "旧契约 task_id 不要求 §3.4 格式", owner=owner, target=target))
     return checks
+
+
+def _required_paths_checks(toml: dict[str, Any], ctx: TaskContext) -> list[Check]:
+    """新契约：harbor schema 的 x-cyber-factory.required_paths 逐项必须存在。"""
+    if ctx.contract != "new":
+        return [Check.skip("toml_required_paths", "旧契约不要求 Cyber-Factory 新增字段（版本差异）", owner="generator", target="task.toml")]
+    required = harbor_extension().get("required_paths")
+    if not isinstance(required, list) or not required:
+        return [Check.unknown("toml_required_paths", "harbor schema 缺少 x-cyber-factory.required_paths，无法判定新题必填项", owner="generator", target="task.toml")]
+    missing = [str(p) for p in required if dig(toml, str(p)) is None]
+    if missing:
+        return [Check.fail("toml_required_paths", f"缺少 Cyber-Factory 新题必填项：{', '.join(missing)}", owner="generator", target="task.toml")]
+    return [Check.pass_("toml_required_paths", f"{len(required)} 个新题必填项齐全", owner="generator", target="task.toml")]
 
 
 def run(task_dir: Path, ctx: TaskContext) -> GateResult:
@@ -166,6 +193,7 @@ def run(task_dir: Path, ctx: TaskContext) -> GateResult:
             res.add(Check.fail("task_toml", "task.toml 不存在", owner="generator", target="task.toml"))
         else:
             res.add(*_toml_type_checks(toml, ctx))
+            res.add(*_required_paths_checks(toml, ctx))
             try:
                 errors = validate_schema(toml, "harbor_task")
                 res.add(

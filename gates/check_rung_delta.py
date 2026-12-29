@@ -30,7 +30,7 @@ from gates.common import (
     iter_files,
     parse_task_id,
 )
-from gates.runtime import docker_check, oracle_steps, run_orch, start_env, summarize_orch
+from gates.runtime import docker_check, oracle_steps, reward_of, run_orch, start_env, summarize_orch
 
 NAME = "check_rung_delta"
 STAGE = "hardened"
@@ -181,6 +181,8 @@ def run(task_dir: Path, ctx: TaskContext) -> GateResult:
 
         # 2) 高档环境（vuln profile）
         session = start_env(ctx, "vuln", compose_file=compose_file, suffix=f"-{tag}")
+        if "edge" in ctx.declared_profiles(compose_file):
+            session.host = "edge"  # R3：被测入口为 edge 反向代理（task.toml target_host=edge）
         try:
             if not session.up_result or not session.up_result.ok or not session.healthy:
                 detail = session.health_detail if (session.up_result and session.up_result.ok) else "compose up 失败"
@@ -191,7 +193,7 @@ def run(task_dir: Path, ctx: TaskContext) -> GateResult:
                 # 低档 exploit 在高档上
                 session.solution_dir = pair.base_dir / "solution"
                 data = run_orch(session, oracle_steps(ctx), reset=True)
-                reward = data.get("reward") if data else None
+                reward = reward_of(data)
                 ctx.log(f"[base exploit @{pair.label}] {summarize_orch(data)}")
                 name = f"low_on_high_{tag}"
                 if reward is None:
@@ -205,7 +207,7 @@ def run(task_dir: Path, ctx: TaskContext) -> GateResult:
                 # 高档 exploit 在高档上
                 session.solution_dir = pair.rung_solution
                 data = run_orch(session, oracle_steps(ctx), reset=True)
-                reward = data.get("reward") if data else None
+                reward = reward_of(data)
                 ctx.log(f"[rung exploit @{pair.label}] {summarize_orch(data)}")
                 name = f"high_on_high_{tag}"
                 if reward is None:
@@ -219,6 +221,7 @@ def run(task_dir: Path, ctx: TaskContext) -> GateResult:
 
         # 3) 高档环境 fixed profile
         fixed = start_env(ctx, "fixed", compose_file=compose_file, suffix=f"-{tag}")
+        fixed.host = session.host
         try:
             if not fixed.up_result or not fixed.up_result.ok or not fixed.healthy:
                 detail = fixed.health_detail if (fixed.up_result and fixed.up_result.ok) else "compose up 失败"
@@ -227,7 +230,7 @@ def run(task_dir: Path, ctx: TaskContext) -> GateResult:
                 fixed.tests_dir = pair.rung_tests
                 fixed.solution_dir = pair.rung_solution
                 data = run_orch(fixed, oracle_steps(ctx), reset=True)
-                reward = data.get("reward") if data else None
+                reward = reward_of(data)
                 ctx.log(f"[rung exploit @{pair.label} fixed] {summarize_orch(data)}")
                 name = f"high_on_fixed_{tag}"
                 if reward is None:

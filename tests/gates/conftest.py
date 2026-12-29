@@ -2,7 +2,8 @@
 
 - 把仓库根目录加入 sys.path，使 `import gates` 在 `pytest` 与 `python -m pytest` 下都可用；
 - 注册 ``docker`` 标记：Docker 守护进程不可用时自动 skip；
-- ``docker_image``：确保测试镜像 python:3.11-slim 可用（本地没有则尝试拉取，失败则 skip）。
+- ``docker_image``：确保测试镜像 python:3.11-slim 可用（本地没有则尝试拉取，失败则 skip）；
+- 新契约 fixture 直接渲染 contracts 工作包的 templates/harbor_task 与 templates/noop.sh。
 """
 
 from __future__ import annotations
@@ -58,8 +59,9 @@ def pytest_runtest_setup(item: pytest.Item) -> None:
 
 
 @pytest.fixture
-def templates_dir(tmp_path: Path) -> Path:
-    return fixtures.make_templates_dir(tmp_path)
+def templates_dir() -> Path:
+    """contracts 工作包的 templates/（noop.sh）。"""
+    return fixtures.templates_dir()
 
 
 @pytest.fixture
