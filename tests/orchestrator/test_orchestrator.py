@@ -8,7 +8,7 @@ from pathlib import Path
 import pytest
 
 from orchestrator.gates import FakeGateRunner
-from orchestrator.models import STAGE_BY_NUMBER, TaskState
+from orchestrator.models import STAGE_BY_NUMBER, AgentType, TaskState
 from tests.orchestrator.conftest import (
     load_state,
     make_orchestrator,
@@ -343,6 +343,11 @@ async def test_worker_config_and_runner_command_follow_runner_contract(config, c
     cfg = json.loads(w.write_worker_config().read_text(encoding="utf-8"))
     assert cfg["provider"] == "magpie" and cfg["model"] == "auto/glm-5.4" and cfg["thinking"] == "low"
     assert cfg["prompts_dir"] == str(config.agents_dir.resolve()) and cfg["task_id"] == "CVE-X" and cfg["proxy"] == "http://127.0.0.1:7890"
+    # allowed_outside_paths：仓库 templates/ 的绝对路径（宿主模式下的只读补充）
+    (config.repo_root / "templates").mkdir(exist_ok=True)
+    assert cfg["allowed_outside_paths"] == []
+    cfg2 = json.loads(factory.create(AgentType.JUDGER, config.work_dir / "CVE-X", None).write_worker_config().read_text(encoding="utf-8"))
+    assert cfg2["allowed_outside_paths"] == [str((config.repo_root / "templates").resolve())]
     assert "--agent" in w.command and "agent_worker.ts" in " ".join(w.command).replace("\\", "/")
     assert w.command[w.command.index("--agent") + 1] == "judger"
     assert w.command[w.command.index("--config") + 1] == str(w.worker_config_path)

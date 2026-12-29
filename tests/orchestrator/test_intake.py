@@ -6,8 +6,10 @@ import json
 from pathlib import Path
 
 from orchestrator.config import Config
+from orchestrator.file_state_manager import FileStateManager
 from orchestrator.intake import (
     build_cve_card,
+    copy_templates,
     default_batch_id,
     derive_seed,
     extract_cve_id,
@@ -114,3 +116,59 @@ def _write(tmp: Path, text: str) -> Path:
     p = tmp / "CVE-2025-0009.md"
     p.write_text(text, encoding="utf-8")
     return p
+
+
+def test_copy_templates_into_task_dir(tmp_path: Path, config: Config):
+    """Intake 把仓库 templates/ 复制到 <task_dir>/.factory/templates/；--resume 缺失补齐；不参与归属与指纹。"""
+    src = config.input_dir / "CVE-2025-3248.md"
+    src.parent.mkdir(parents=True)
+    src.write_text("# CVE-2025-3248\n\nSQL injection.\n", encoding="utf-8")
+    templates = config.repo_root / "templates"
+    (templates / "harbor_task").mkdir(parents=True)
+    (templates / "harbor_task" / "task.toml").write_text('version = "1.0"\n', encoding="utf-8")
+    (templates / "noop.sh").write_text("#!/bin/bash\n", encoding="utf-8")
+    (templates / "__pycache__").mkdir()
+    (templates / "__pycache__" / "x.pyc").write_bytes(b"junk")
+
+    state, _ = run_intake(src, config, batch_id="CAL-T")
+    dst = state and config.work_dir / "CVE-2025-3248" / ".factory" / "templates"
+    assert (dst / "harbor_task" / "task.toml").read_text(encoding="utf-8") == 'version = "1.0"\n'
+    assert (dst / "noop.sh").exists()
+    assert not (dst / "__pycache__").exists()
+    # --resume：缺失时补齐
+    import shutil
+
+    shutil.rmtree(dst)
+    run_intake(src, config, batch_id="CAL-T", reset_state=False)
+    assert (dst / "noop.sh").exists()
+    # --resume：已存在时不覆盖（agent 可能做过本地修改）
+    (dst / "noop.sh").write_text("modified\n", encoding="utf-8")
+    run_intake(src, config, batch_id="CAL-T", reset_state=False)
+    assert (dst / "noop.sh").read_text(encoding="utf-8") == "modified\n"
+    # 非 resume（重新 Intake）：覆盖刷新
+    run_intake(src, config, batch_id="CAL-T", reset_state=True)
+    assert (dst / "noop.sh").read_text(encoding="utf-8") == "#!/bin/bash\n"
+    # 不参与归属表与指纹
+    mgr = FileStateManager(config.work_dir / "CVE-2025-3248")
+    mgr.update_after_settled("intake")
+    assert not any(".factory/templates/" in p for p in mgr.file_states)
+    fp = mgr.snapshot_fingerprint()
+    (dst / "noop.sh").write_text("changed again\n", encoding="utf-8")
+    assert mgr.snapshot_fingerprint() == fp
+    # 仓库没有 templates/ 时返回 None
+    shutil.rmtree(templates)
+    assert copy_templates(config, config.work_dir / "CVE-2025-3248", force=True) is None
+
+
+def test_copy_templates_helper_force_and_missing(tmp_path: Path, config: Config):
+    assert copy_templates(config, tmp_path / "t", force=True) is None
+    (config.repo_root / "templates").mkdir()
+    (config.repo_root / "templates" / "a.txt").write_text("1", encoding="utf-8")
+    task = tmp_path / "t"
+    task.mkdir()
+    assert copy_templates(config, task) == task / ".factory" / "templates"
+    (config.repo_root / "templates" / "a.txt").write_text("2", encoding="utf-8")
+    copy_templates(config, task)
+    assert (task / ".factory" / "templates" / "a.txt").read_text(encoding="utf-8") == "1"  # 未 force 不覆盖
+    copy_templates(config, task, force=True)
+    assert (task / ".factory" / "templates" / "a.txt").read_text(encoding="utf-8") == "2"

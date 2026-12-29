@@ -73,7 +73,8 @@ async def test_prompt_returns_settled_and_accumulates_usage(config: Config, tmp_
     assert w.worker_config_path.exists()
     cfg = json.loads(w.worker_config_path.read_text(encoding="utf-8"))
     # 字段与 runner/agent_worker.ts loadConfig() 一致；不含任何机密
-    assert set(cfg) == {"provider", "model", "thinking", "prompts_dir", "task_id"}
+    assert set(cfg) == {"provider", "model", "thinking", "prompts_dir", "task_id", "allowed_outside_paths"}
+    assert cfg["allowed_outside_paths"] == []  # 临时仓库无 templates/
     assert cfg["provider"] == "magpie" and cfg["model"] == "glm-5.4" and cfg["thinking"] == "medium"
     assert Path(cfg["prompts_dir"]).is_absolute() and cfg["task_id"] == "task"
     s = await w.prompt("do the thing")

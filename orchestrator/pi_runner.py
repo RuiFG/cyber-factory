@@ -18,7 +18,8 @@
 - 成本统计：优先累计每轮 ``settled.turn_usage``（``{input, output, cacheRead, cacheWrite, total, cost}``）。
 - ``guard_terminate``（危险命令触发 terminate）：runner 仍输出本轮 ``settled``，编排器按"终止本轮并计入一次失败"处理。
 - Judger 的 ``plan.json`` / ``review.md`` 由 runner 落盘，本模块不生成。
-- 启动配置 ``--config``：``{provider, model, thinking, prompts_dir(绝对路径), proxy?, web_search_url?, task_id}``，
+- 启动配置 ``--config``：``{provider, model, thinking, prompts_dir(绝对路径), proxy?, web_search_url?, task_id,
+  allowed_outside_paths: [仓库 templates/ 绝对路径]}``，
   只含非机密字段；模型凭据**不写入**工作目录（§11），而是通过子进程环境变量 ``CYBER_FACTORY_API_KEY`` 传递。
 
 危险命令拦截、路径边界与盲建由 ``runner/factory_guard.ts`` 在 worker 内强制（§9.3），本模块不重复实现。
@@ -245,6 +246,9 @@ class PiWorker:
         web_search_url = self.config.get("runner.web_search_url")
         if web_search_url:
             payload["web_search_url"] = str(web_search_url)
+        # 宿主模式下的只读补充：bash 路径规则 3 额外放行仓库 templates/（DinD 内不可达时 agent 用 .factory/templates/）
+        templates_dir = self.config.templates_dir
+        payload["allowed_outside_paths"] = [str(templates_dir.resolve())] if templates_dir.is_dir() else []
         self.worker_config_path.parent.mkdir(parents=True, exist_ok=True)
         with open(self.worker_config_path, "w", encoding="utf-8", newline="\n") as fh:
             json.dump(payload, fh, ensure_ascii=False, indent=2)
