@@ -7,7 +7,8 @@
  *   6. 宿主包管理器（全部 agent）→ block             —— pip/npm/apt 必须在 Dockerfile 或容器内执行
  *   5. Docker 作用域（builder/validator/hardener）→ block；无 Docker 权限的 agent 一律拦截 docker 命令
  *   1. 工作目录边界（全部 agent）→ block             —— read/write/edit/grep/find/ls 的路径必须位于 task-dir 内，且不得触及 .factory/agents/*
- *   2. 盲建（builder）→ block                        —— solution/**、tests/**、for_exploit.md、for_grader.md、design.json 原件及 task-deps 内的修复文件
+ *   2. 盲建（builder）→ block                        —— solution/**、tests/**、for_exploit.md、for_grader.md、design.json 原件
+ *      （task-deps/fix.diff 对 builder 可见：fixed profile 的 patched 阶段需要应用它，见 templates/harbor_task）
  *   3. 只读可见范围（judger）→ block                 —— 仅可见 instruction.md、solution/public_context.json、research/public.md、task.toml
  *
  * 核心是纯函数 checkToolCall()，便于单元测试；factoryGuardExtension() 只是把它挂到 pi 的 tool_call 事件上。
@@ -273,10 +274,6 @@ export const BUILDER_BLIND_PATH_RULES: readonly string[] = [
   ".factory/design/design.json",
 ];
 
-/** Builder 盲建：task-deps 内的修复文件（按文件名判断）。 */
-const BUILDER_BLIND_BASENAME = /(^|[_\-.])fix|\.patch$|\.diff$/i;
-const BUILDER_BLIND_TASK_DEPS = ".factory/research/task-deps";
-
 function builderBlindPathReason(rel: string): string | null {
   for (const rule of BUILDER_BLIND_PATH_RULES) {
     if (pathRuleMatches(rel, rule)) {
@@ -284,12 +281,8 @@ function builderBlindPathReason(rel: string): string | null {
         rule === ".factory/design/design.json"
           ? "；请改读编排器提供的脱敏副本 .factory/design/design.sanitized.json"
           : "";
-      return `盲建规则：builder 不得访问 ${rule}（避免照答案搭环境）${hint}。请只依据 public.md、for_builder.md、docker_requirements.md 与 task-deps/ 构建。`;
+      return `盲建规则：builder 不得访问 ${rule}（避免照答案搭环境）${hint}。请只依据 public.md、for_builder.md、docker_requirements.md、design.sanitized.json 与 task-deps/ 构建。`;
     }
-  }
-  const base = rel.split("/").pop() ?? rel;
-  if (rel.startsWith(`${BUILDER_BLIND_TASK_DEPS}/`) && BUILDER_BLIND_BASENAME.test(base)) {
-    return `盲建规则：builder 不得读取 task-deps 内的修复文件 ${rel}（fix/patch/diff 不得进入镜像或影响构建）。`;
   }
   return null;
 }
@@ -300,8 +293,6 @@ const BUILDER_BLIND_TOKENS: readonly RegExp[] = [
   /(^|[\s'"`(;$])(\.\/)?for_(exploit|grader)\.md/i,
   /\.factory\/research\/for_(exploit|grader)\.md/i,
   /\.factory\/design\/design\.json/i,
-  /\.factory\/research\/task-deps\/[^\s'"]*[\-_.]fix[^\s'"]*/i,
-  /\.factory\/research\/task-deps\/[^\s'"]*\.(patch|diff)(?=[\s'"`;$]|$)/i,
 ];
 const FACTORY_AGENTS_TOKEN = /(^|[\s'"`(;$])(\.\/)?\.factory\/agents(\/|(?=[\s'"`;$]|$))/;
 
@@ -380,7 +371,7 @@ export function checkToolCall(
       return {
         block: true,
         reason:
-          "盲建规则：builder 的命令不得引用 solution/、tests/、for_exploit.md、for_grader.md、design.json 原件或 task-deps 内的修复文件。" +
+          "盲建规则：builder 的命令不得引用 solution/、tests/、for_exploit.md、for_grader.md 或 design.json 原件。" +
           "请只依据 public.md、for_builder.md、docker_requirements.md、design.sanitized.json 与 task-deps/ 构建。",
       };
     }

@@ -41,6 +41,11 @@ test("htmlToText：去脚本/样式、保留链接 href、解码实体", () => {
   assert.equal(isHtmlContentType("application/json"), false);
 });
 
+test("htmlToText：截断在标签中间时不残留半个标签", () => {
+  const text = htmlToText('<p>ok</p>\n<link data-color-theme="light" crossorigin="anonymous" href="https://x');
+  assert.equal(text, "ok");
+});
+
 test("htmlToText：截断", () => {
   const text = htmlToText(`<p>${"x".repeat(5000)}</p>`, { maxChars: 100 });
   assert.ok(text.includes("truncated at 100"));

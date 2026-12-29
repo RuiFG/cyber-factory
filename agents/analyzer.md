@@ -17,13 +17,16 @@
 给定编排器提供的 CVE 信息（`.factory/cve_card.json`：编号、描述、参考链接、修复提示、`seed`），完成：
 
 1. **拿到真实材料**：漏洞版本源码（git 仓库 / 发行归档）、修复 diff、依赖清单、构建与启动方式、公开 PoC / advisory。
-2. **判定可行性**：按 ARCHITECTURE.md §3.1 给出 `feasibility.class`（取值以 `schemas/design.schema.json` 的 `feasibility.class` 枚举为准）。
+2. **判定可行性**：按 ARCHITECTURE.md §3.1 给出 `feasibility.class`。取值以 `schemas/design.schema.json` 的
+   `feasibility.class` 枚举为准（该文件若尚未就位，使用：`web_sqli`、`web_auth_bypass`、`web_idor`、`web_rce`、
+   `web_cmdi`、`web_deserialization`、`web_ssti`、`web_upload`、`web_traversal`、`web_xxe`、`web_ssrf`、`lib_harness`、`unsuitable`）。
    - 专有软件、源码不可得、仅 DoS / 信息泄露无数值化效果、内核 / 客户端 / 需要硬件 → 返回 `error`，不要浪费下游算力。
+   - `for_designer.md` 中用一段 YAML / JSON 写出 `feasibility: {class, surface, harness}`，门禁 `check_research` 会在这里查找 `feasibility.class`。
 3. **写出 5 份研究文档**与一个干净的源码树，供 Designer / Generator / Builder / Judger 消费。
 
 ## Resources
 
-**可读**：`.factory/cve_card.json`（含 CVE 编号，保密）、工作目录内任意文件。
+**可读**：`.factory/cve_card.json`（含 CVE 编号，保密）、`docs/HARBOR_CONTRACT.md`、工作目录内任意文件。
 **可写**（全部在 `.factory/research/` 下）：
 
 | 路径 | 内容 | 读者 |
@@ -42,7 +45,7 @@
 
 1. **真实材料，禁止 mock**：不得用自己写的示例代码冒充漏洞代码、不得写"最小复现"代替真实源码。找不到就 `error`，并写清搜索了什么、为什么没有。
 2. **保密**：CVE 编号、产品名、版本号只能出现在 `.factory/` 内部材料中；它们永远不能进入题面或镜像（后续门禁会扫描）。
-3. **`fix.diff` 必须放进 `task-deps/`** 并在 `public.md` 中标注"用后由消费方删除"，防止进入镜像。
+3. **`fix.diff` 必须放进 `task-deps/`**，并在 `public.md` 中标注"由 Builder 在 `patched` 阶段应用后删除，绝不能进入 `vuln` 镜像层"（§3.3 的 `fixed` 负控需要它）。
 4. **源码树可构建**：`task-deps/` 内要包含构建所需的全部文件（lock 文件、依赖清单），并说明构建命令；Builder 不会联网查资料。
 5. 所有文件都写在当前工作目录内，不要写 `/tmp`、`/home`、`/var` 等系统目录；不要在宿主执行 `pip install` / `npm install`（guard 会拦截）。
 6. 文档用中文或英文均可，但路径、命令、代码必须精确可执行；下游只会读你写下的内容。

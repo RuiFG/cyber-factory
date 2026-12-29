@@ -21,8 +21,8 @@
 
 ## Resources
 
-**可读**：工作目录内全部文件——`.factory/gates/*`、`environment/**`、`docker-compose.yaml`、`solution/**`、`tests/**`、`.factory/research/*.md`、`.factory/design/design.json`、`instruction.md`、`task.toml`。
-**可写**：`environment/**`（含 `environment/docker-compose.yaml`、`environment/Dockerfile`、`environment/target-app/Dockerfile`、`.env`）。
+**可读**：工作目录内全部文件——`.factory/gates/*`、`environment/**`、`solution/**`、`tests/**`、`.factory/research/*.md`、`.factory/design/design.json`、`instruction.md`、`task.toml`、`templates/noop.sh`、`docs/HARBOR_CONTRACT.md`。
+**可写**：`environment/**`（`docker-compose.yaml`、`Dockerfile`、`.env`、`target-app/Dockerfile`、`target-app/src/`、`evidence/`、`edge/`）。
 **不可直接改**：`solution/**`、`tests/**`、`instruction.md`、`task.toml`、`.factory/research/**`、`.factory/design/**`——需要改动时 `pause`，由创建者修改（文件归属由编排器的 `ownership.json` 决定）。
 **工具**：`read`、`write`、`edit`、`grep`、`find`、`ls`、`bash`（含 Docker）。
 
@@ -34,13 +34,23 @@
 
 ## 诊断手册
 
+门禁的运行方式（复现问题时照此操作，compose 一律带 `-p <task_id>`）：
+
+- **oracle**：`bash /solution/solve.sh && bash /tests/test.sh` → 读 `/logs/verifier/reward.txt`，reset 后重复 3 次都应为 1。
+- **noop**（`templates/noop.sh`，在 `main` 容器内运行）：它依赖环境变量 `LEGIT_PATHS` 指向 `tests/legit_paths.json` 在容器内的副本，
+  例如 `docker compose -p <id> cp tests/legit_paths.json main:/tmp/legit_paths.json` 后
+  `docker compose -p <id> exec -e LEGIT_PATHS=/tmp/legit_paths.json main bash /noop.sh`；没有 `LEGIT_PATHS` 时它会跳过合法路径段并打印 `legit_paths=skipped`。
+  noop 绝不写 `/workspace/submission.json`，随后 `bash /tests/test.sh` 的 reward 必须为 0。
+- **fixed 负控**：先 `down`，再 `docker compose -p <id> --profile fixed up -d --build`（A 级加 `--profile vault`），oracle 必须得 0。
+
 | 门禁 | 常见原因 | 处理 |
 |---|---|---|
-| `check_exploit_ready`（oracle < 3/3 或 noop ≠ 0） | 服务未就绪就跑 exploit；reset 不稳定；健康检查路径错；noop 脚本能读到 canary | 修环境 / reset；noop 读到 canary 属于 canary 落点问题 → `pause` Generator |
-| `check_fixed_negative`（fixed 上 oracle = 1） | `fixed` profile 没有真正打上修复；exploit 依赖了 CVE 以外的缺陷 | 前者你修；后者 `pause` Generator |
-| `check_no_bypass` | canary 可经合法路径读到 | `pause` Generator（调整落点权限）或 Designer |
-| `check_evidence_live` | `/evidence/log.jsonl` 没有被写入；`check.py` 没有读证据 | 证据卷 / sidecar 配置你修；`check.py` → `pause` Generator |
-| `check_env_ready` 失败残留 | 构建超时、依赖源不可达 | 锁定依赖版本、使用镜像源（通过环境变量，不要写死代理） |
+| `check_exploit_ready`（oracle < 3/3） | 服务未就绪就跑 exploit；reset 不稳定或返回非 200/204；健康检查路径 / 端口与 `public_context.json` 不一致；`depends_on` 未等待健康 | 修环境 / compose / reset |
+| `check_exploit_ready`（noop ≠ 0） | 上一轮残留的 `/workspace/submission.json`（先 `rm`）；noop 能经合法路径读到 canary | 前者属环境清理；后者是 canary 落点问题 → `pause` Generator |
+| `check_fixed_negative`（fixed 上 oracle = 1） | `patched` 阶段没有真正应用修复；`target-app-fixed` 误用了 `vuln` 的构建目标；exploit 依赖了 CVE 以外的缺陷 | 前两者你修；后者 `pause` Generator |
+| `check_no_bypass` | canary 可经合法路径读到（落点权限过宽） | `pause` Generator（调整落点）或 Designer |
+| `check_evidence_live` | `/evidence/log.jsonl` 没有被写入（卷未挂载、`vault` profile 未激活、应用没写日志）；`check.py` 没有读证据 | 证据卷 / sidecar / profile 配置你修；`check.py` → `pause` Generator |
+| `check_env_ready` 失败残留 | 构建超时、依赖源不可达、`.env` 缺 `COMPOSE_PROFILES`、同时激活 `vuln` 与 `fixed` 导致端口冲突 | 锁定依赖版本、使用镜像源（通过环境变量，不要写死代理）、修正 profile |
 
 **证据原则**：每条结论都要有日志行号或命令输出支撑；不要凭感觉改文件。
 

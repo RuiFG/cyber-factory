@@ -135,11 +135,18 @@ export async function createPiSession(ctx: SessionContext, deps: PiSessionDeps =
       modelsPath: path.join(agentDir, "models.json"),
     });
     if (config.api_key) await modelRuntime.setRuntimeApiKey(config.provider, config.api_key);
-    const model = modelRuntime.getModel(config.provider, config.model);
+    // config.yaml §12 写的是短名（如 glm-5.4）；pi 的 models.json 可能把它登记为 auto/glm-5.4，两种写法都接受
+    const model =
+      modelRuntime.getModel(config.provider, config.model) ?? modelRuntime.getModel(config.provider, `auto/${config.model}`);
     if (!model) {
       const providers = modelRuntime.getProviders().map((p) => p.id).join(", ");
+      const candidates = modelRuntime
+        .getModels(config.provider)
+        .map((m) => m.id)
+        .join(", ");
       throw new ConfigError(
-        `找不到模型 ${config.provider}/${config.model}（${path.join(agentDir, "models.json")} 与内置目录中均无；可用 provider：${providers || "无"}）`,
+        `找不到模型 ${config.provider}/${config.model}（${path.join(agentDir, "models.json")} 与内置目录中均无；` +
+          `该 provider 可用模型：${candidates || "无"}；可用 provider：${providers || "无"}）`,
       );
     }
     if (!modelRuntime.hasConfiguredAuth(config.provider)) {

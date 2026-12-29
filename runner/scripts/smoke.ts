@@ -2,7 +2,8 @@
 /**
  * 真实模型冒烟（不进 npm test）：像编排器一样 spawn 一个 worker，发一轮 prompt，打印全部 stdout 行。
  *
- *   node --import tsx runner/scripts/smoke.ts --agent judger --task-dir <dir> --config <cfg.json> [--prompt "..."] [--tool-check]
+ *   node runner/scripts/smoke.ts --agent judger --task-dir <dir> --config <cfg.json> [--prompt "..."] [--tool-check]
+ *   （Node < 22.18 时加 --import tsx，且在 runner/ 目录内安装过依赖）
  *
  * --tool-check 会额外发一轮 prompt 要求模型尝试一个应被 guard 拦截的工具调用，用于验证 guard 生效。
  */
@@ -40,7 +41,11 @@ if (!args.agent || !args["task-dir"] || !args.config) {
   process.exit(2);
 }
 
-const child = spawn(process.execPath, ["--import", "tsx", worker, "--agent", args.agent, "--task-dir", args["task-dir"], "--config", args.config], {
+// Node >= 22.18 可直接运行 .ts（原生类型剥离）；旧版本需要 --import tsx（从 runner/node_modules 解析）
+const needsTsx = !process.features.typescript;
+const nodeArgs = needsTsx ? ["--import", "tsx", worker] : [worker];
+const child = spawn(process.execPath, [...nodeArgs, "--agent", args.agent, "--task-dir", args["task-dir"], "--config", args.config], {
+  cwd: path.resolve(here, ".."),
   stdio: ["pipe", "pipe", "inherit"],
   env: process.env,
 });

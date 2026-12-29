@@ -127,8 +127,6 @@ test("规则2 盲建：builder 不得读写 solution/、tests/、for_exploit/for
     blocked(file("builder", "grep", p), `builder grep ${p}`);
   }
   blocked(file("builder", "read", "./solution/public_context.json"), "builder read ./solution/...");
-  blocked(file("builder", "read", ".factory/research/task-deps/fix.diff"), "builder read fix.diff");
-  blocked(file("builder", "read", ".factory/research/task-deps/sub/patch-123.patch"), "builder read *.patch");
   blocked(file("builder", "read", ".factory/design/../design/design.json"), "builder read 规范化后的 design.json");
 });
 
@@ -138,6 +136,9 @@ test("规则2 盲建：放行脱敏副本与构建所需材料", () => {
   allowed(file("builder", "read", ".factory/research/public.md"), "public.md");
   allowed(file("builder", "read", ".factory/docker_requirements.md"), "docker_requirements.md");
   allowed(file("builder", "read", ".factory/research/task-deps/app/src/main.py"), "task-deps 源码");
+  // fixed profile 的 patched 阶段需要应用修复提交，fix.diff 对 builder 可见（templates/harbor_task 约定）
+  allowed(file("builder", "read", ".factory/research/task-deps/app/fix.diff"), "builder read fix.diff");
+  allowed(bash("builder", "cp .factory/research/task-deps/app/fix.diff environment/target-app/"), "builder cp fix.diff");
   allowed(file("builder", "write", "environment/target-app/Dockerfile"), "写 Dockerfile");
   allowed(file("builder", "write", "environment/docker-compose.yaml"), "写 compose");
 });

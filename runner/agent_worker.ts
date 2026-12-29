@@ -165,6 +165,8 @@ export async function runWorker(options: WorkerOptions, deps: WorkerDeps): Promi
   }
 
   const state: TurnState = { turn: 0, lastText: "", turnUsage: EMPTY_USAGE, aborted: false, guardTerminate: false };
+  // worker 侧累计用量（message_end 时该条消息可能尚未进入 SessionManager，故不依赖 session.cumulativeUsage()）
+  let usageTotal = EMPTY_USAGE;
   const unsubscribe = session.subscribe((ev: WorkerEvent) => {
     switch (ev.type) {
       case "text_delta":
@@ -182,7 +184,8 @@ export async function runWorker(options: WorkerOptions, deps: WorkerDeps): Promi
           if (ev.entry.text) state.lastText = ev.entry.text;
           if (ev.entry.usage) {
             state.turnUsage = addUsage(state.turnUsage, ev.entry.usage);
-            out({ type: "event", kind: "usage", usage: ev.entry.usage, turn_usage: state.turnUsage, usage_total: session.cumulativeUsage() });
+            usageTotal = addUsage(usageTotal, ev.entry.usage);
+            out({ type: "event", kind: "usage", usage: ev.entry.usage, turn_usage: state.turnUsage, usage_total: usageTotal });
           }
         }
         return;
