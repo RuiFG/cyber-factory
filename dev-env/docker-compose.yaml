@@ -1,0 +1,71 @@
+# Cyber-Factory dev-env · 方案 C（混合 DinD）—— ARCHITECTURE.md §11
+#
+# 一个服务：factory-dind（特权容器，内部运行自己的 dockerd；宿主的 docker.sock 不挂入容器）。
+# 用法（启动 / 停止 / 在容器内运行 Builder、Validator 与 Docker 门禁）见同目录 README.md。
+# 机密不要写进本文件或 .env：模型凭据从宿主 shell 的 CYBER_FACTORY_API_KEY 继承（见 environment）。
+#
+# `name` 是本 dev-env 栈自身的 compose 项目名，与题目环境的 compose 项目（cf-<task_id>）无关。
+
+name: cyber-factory-dev-env
+
+services:
+  factory-dind:
+    build:
+      context: .                      # 只需要本目录（Dockerfile + entrypoint.sh）；仓库在运行时挂载
+      dockerfile: Dockerfile
+      args:                           # 镜像源 / 代理只在构建期生效；取值来自 dev-env/.env（模板见 .env.example）
+        PI_VERSION: ${PI_VERSION:-1.12.0}
+        APT_MIRROR: ${APT_MIRROR:-}
+        HTTPS_PROXY: ${HTTPS_PROXY:-}
+        HTTP_PROXY: ${HTTP_PROXY:-}
+        NO_PROXY: ${NO_PROXY:-localhost,127.0.0.1}
+        PIP_INDEX_URL: ${PIP_INDEX_URL:-}
+        npm_config_registry: ${npm_config_registry:-}
+    image: cyber-factory/dev-dind:${DEV_DIND_TAG:-0.1.0}
+    # DinD：容器内运行 dockerd 需要特权模式。这是本方案的信任边界——只用来运行本项目的 agent 会话，
+    # 不要把其它不可信负载放进同一个容器。
+    privileged: true
+    environment:
+      # 模型凭据：只经环境变量传给 worker 子进程（runner 把它交给 ModelRuntime 后即从自己的环境删除）。
+      # 留空则容器内没有凭据；绝不写入 /factory 下的任何文件（工作目录与交付包对 agent 可见）。
+      CYBER_FACTORY_API_KEY: ${CYBER_FACTORY_API_KEY:-}
+      # 镜像 / 代理：供容器内的 docker build（被测镜像）、pip、npm 使用；与被测镜像无关的宿主侧不受影响
+      HTTPS_PROXY: ${HTTPS_PROXY:-}
+      HTTP_PROXY: ${HTTP_PROXY:-}
+      NO_PROXY: ${NO_PROXY:-localhost,127.0.0.1}
+      PIP_INDEX_URL: ${PIP_INDEX_URL:-}
+      npm_config_registry: ${npm_config_registry:-}
+      # 容器内 dockerd 的数据目录（命名卷，ext4 → overlay2 可直接使用；避免嵌套 overlayfs 退化为 vfs）
+      DOCKER_DATA_ROOT: /var/lib/docker
+      # 追加给 dockerd 的参数，例如 --registry-mirror=https://<mirror>
+      DOCKERD_OPTS: ${DOCKERD_OPTS:-}
+    volumes:
+      # 仓库：只读。agent 不能改写编排器、门禁、提示词与 runner。
+      - ${CF_REPO_ROOT:-..}:/factory:ro
+      # 单题工作目录：可写（编排器写 .factory/，agent 按职责写自己负责的子树）。
+      # 默认挂载整个 work/；只想暴露一道题时，把 CF_WORK_DIR 指向仅含该题目录的文件夹（容器内路径仍为 /factory/work/<CVE-ID>）。
+      - ${CF_WORK_DIR:-../work}:/factory/work
+      # 交付包与日志：可写（Packager / 编排器 / 门禁的回归报告）。
+      - ${CF_DIST_DIR:-../dist}:/factory/dist
+      - ${CF_LOGS_DIR:-../logs}:/factory/logs
+      # runner 依赖：命名卷。宿主（Windows）安装的 runner/node_modules 含平台相关二进制，不能给 Linux 容器复用；
+      # 首次使用需在容器内执行一次 npm ci（见 README.md）。
+      - runner_node_modules:/factory/runner/node_modules
+      # DinD 数据：被测镜像与容器都在这个卷里，docker compose down -v 时一并清除。
+      - docker_data:/var/lib/docker
+    # 让容器内可以用 host.docker.internal 访问宿主（宿主本地模型代理、镜像源等）；Linux 宿主需要 host-gateway 映射
+    extra_hosts:
+      - host.docker.internal:host-gateway
+    healthcheck:
+      test: ["CMD-SHELL", "docker info >/dev/null 2>&1"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+      start_period: 15s
+    stop_grace_period: 30s
+    # 入口先拉起 dockerd 再执行 CMD（Dockerfile 的 ENTRYPOINT）；默认常驻
+    command: ["sleep", "infinity"]
+
+volumes:
+  runner_node_modules:
+  docker_data:

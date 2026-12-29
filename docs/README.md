@@ -1,0 +1,16 @@
+# docs/ · 文档索引
+
+各模块的实现说明。设计规格在仓库根的 [`ARCHITECTURE.md`](../ARCHITECTURE.md)（与代码现状同步，偏差汇总在附录 C），
+运行方式在 [`README.md`](../README.md)，变更记录在 [`CHANGELOG.md`](../CHANGELOG.md)。
+
+| 文档 | 用途 |
+|---|---|
+| [`HARBOR_CONTRACT.md`](HARBOR_CONTRACT.md) | Harbor Task Format v1.4 输出契约的逐字段说明：`task.toml`（含 `[metadata]` / `[rl_contract]` / `[host]`）、`instruction.md`、`environment/`（compose 的 profile 语义与 `.env`）、`solution/`、`tests/`、包级文件；对照现有 48 题给出 Cyber-Factory 的新增项与 M0 基线符合度 |
+| [`GATES.md`](GATES.md) | 15 个确定性门禁的用法与判定标准：`python -m gates.run` 的参数与聚合退出码、结果 JSON 的扩展字段、每个门禁的检查项 / Docker 依赖 / 适用模式、`CANARY_COMPAT` 表、Docker 约定（compose project、profile、容器内执行、reward）、泄露 token 来源与配置键 |
+| [`m0/M0_REPORT.md`](m0/M0_REPORT.md) | M0 静态回归报告：对现有两批共 48 题运行 `--static` 门禁的结果（按门禁 / 检查项的通过、失败、无法判定、不适用题数与原因），对照附录 B 复现六类交付缺陷，并给出本机的宿主前置条件结论 |
+| [`ORCHESTRATOR.md`](ORCHESTRATOR.md) | 编排器说明：模块一览、状态机（含 `skipped` 终止态）、并发 / 限流 / 超时 / 重试、反馈路由、与其他工作包的接口、CLI 与断点续跑、报告与成本、配置扩展键、`--fake-workers` 本地演示、交付包结构、测试 |
+| [`RUNNER.md`](RUNNER.md) | pi SDK 侧说明：worker 的 JSON-lines 协议与退出码、`config.json` 字段与凭据解析顺序、`factory_guard` 的规则表与 bash 路径规则的工作方式及已知局限、用假会话跑测试、真实模型冒烟、集成注意事项 |
+
+相关的仓库内说明：[`agents/README.md`](../agents/README.md)（七类会话的提示词与权限一览）、
+[`templates/harbor_task/README.md`](../templates/harbor_task/README.md)（题目骨架占位符的填写方）、
+[`original_cves_md/README.md`](../original_cves_md/README.md)（输入格式）、[`dev-env/README.md`](../dev-env/README.md)（DinD 运行环境）。
