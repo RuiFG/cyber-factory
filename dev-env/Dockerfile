@@ -4,8 +4,7 @@
 #   1. 从官方 docker:dind 取出静态链接的 Docker 引擎（dockerd / containerd / runc）、CLI 与 compose / buildx 插件；
 #   2. 以 node:22-trixie 为基底（Node ≥ 22.19 满足 @earendil-works/pi-coding-agent 1.12.0 的 engines 要求；
 #      Debian trixie 自带 Python 3.13，与宿主的 3.13 一致），装入上述二进制、Python 依赖与 pi SDK。
-#      备注：pyproject.toml 声明 Python >= 3.11，但 gates/check_exploit_ready.py 第 68 行的 f-string 写法
-#      需要 Python >= 3.12；若换回 node:22-bookworm（Python 3.11）需先修正该行。
+#      备注：pyproject.toml 声明 Python >= 3.11，门禁脚本已兼容 3.11；基底保留 trixie 以与宿主的 Python 3.13 一致。
 #
 # 构建上下文只需要本目录（不复制仓库文件，仓库在运行时只读挂载到 /factory）：
 #   docker compose -f dev-env/docker-compose.yaml build

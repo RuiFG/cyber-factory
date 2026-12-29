@@ -171,8 +171,8 @@ python -m pytest -q -m "not docker" -p no:cacheprovider                     # �
 
 ## 9. 已知问题
 
-- `gates/check_exploit_ready.py` 第 68 行的 f-string 写法需要 Python ≥ 3.12（与 `pyproject.toml` 的 `>= 3.11` 不一致），因此镜像基底用 `node:22-trixie`（Python 3.13）而不是 `node:22-bookworm`（Python 3.11）；后者会在导入门禁模块时 `SyntaxError`。
-- 少数 Python 测试用例在容器内的只读挂载下失败：2 个用例往 `tests/` 树内写临时文件（`test_canary_scheme_and_toml_patch`、`test_python_files_compile`）、1 个用例调用 `git check-ignore`（`test_gitignore_required_entries_and_template_env_tracked`）、4 个用例用 `write_text()` "修改"文件后断言内容变化（Linux 下与原文件逐字节相同）。这些用例与 dev-env 无关，建议在宿主运行。
+- 镜像基底用 `node:22-trixie`（Python 3.13）。早期版本的门禁脚本曾使用 Python 3.12 的 f-string 语法，导致 `node:22-bookworm`（Python 3.11）无法导入门禁模块；该问题已修复，门禁现兼容 Python ≥ 3.11，基底保留 trixie 以与宿主的 Python 3.13 一致。
+- 早期有少数 Python 测试用例在容器内的只读挂载下失败（往 `tests/` 树内写临时文件、依赖 Windows 换行翻译等），现已改为与操作系统无关并使用临时目录；Linux 只读挂载下非 Docker 用例应全部通过（`git check-ignore` 相关用例在没有 `.git` 的挂载下会跳过）。
 - Linux 宿主上，容器内进程写出的文件（门禁结果、DinD 内构建产生的题目文件）属主为 root，宿主侧非 root 用户只能读取；Windows / macOS 宿主无此问题。
 - Windows 宿主的 bind mount 对大量小文件 I/O 较慢；被测镜像的构建上下文经 bind mount 读入容器内引擎，大仓库会明显变慢。
 - 全新的 `docker_data` 卷第一次运行 Docker 门禁时需要由容器内引擎拉取被测软件的基础镜像（宿主上已拉取的镜像不会自动出现在 DinD 内），首次 `check_env_ready` 可能因拉取失败而重试一次。

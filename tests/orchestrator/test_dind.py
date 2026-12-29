@@ -117,6 +117,11 @@ def test_fake_runners_never_touch_docker_even_with_hybrid_default(tmp_path: Path
 # ---------------------------------------------------------------- 路径映射
 
 
+def _outside_path() -> Path:
+    """一个肯定不在仓库与工作目录映射范围内的绝对路径（按平台构造，Linux 上没有盘符）。"""
+    return Path(Path.cwd().drive + "\\elsewhere") if sys.platform == "win32" else Path("/elsewhere")
+
+
 def test_path_map_windows_host_paths(tmp_path: Path):
     pm = PathMap([(tmp_path, "/factory"), (tmp_path / "work", "/factory/work"), (tmp_path / "runner", "/opt/runner")])
     assert pm.to_container(tmp_path / "work" / "CVE-2025-3248" / ".factory" / "gates") == "/factory/work/CVE-2025-3248/.factory/gates"
@@ -129,7 +134,7 @@ def test_path_map_windows_host_paths(tmp_path: Path):
     assert pm.to_host("/factory/work/CVE-2025-3248/.factory/gates/x.json") == tmp_path / "work" / "CVE-2025-3248" / ".factory" / "gates" / "x.json"
     assert pm.to_host("/opt/runner/agent_worker.ts") == tmp_path / "runner" / "agent_worker.ts"
     assert pm.to_host("/etc/passwd") is None and pm.to_host("relative/x") is None
-    assert pm.mappable(tmp_path / "x") and not pm.mappable(Path.cwd().drive + "\\elsewhere")
+    assert pm.mappable(tmp_path / "x") and not pm.mappable(_outside_path())
 
 
 def test_path_map_posix_host_paths():
@@ -153,7 +158,7 @@ def test_dev_env_maps_configured_paths_and_runner(tmp_path: Path):
     assert dev.to_container(cfg.repo_root / "runner" / "agent_worker.ts") == "/opt/runner/agent_worker.ts"
     assert dev.compose_files == [dev.compose_file]  # pi_overlay=off
     with pytest.raises(PathMappingError):
-        dev.to_container(Path.cwd().drive + "\\outside")
+        dev.to_container(_outside_path())
 
 
 def test_forward_argv_maps_only_mappable_absolute_paths(tmp_path: Path):
