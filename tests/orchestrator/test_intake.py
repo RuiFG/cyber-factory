@@ -75,7 +75,9 @@ def test_extract_cve_id_from_heading_body_or_fallback():
 def test_seed_is_deterministic_and_batch_id_format():
     assert derive_seed("CAL-2026-01", "CVE-2025-3248") == derive_seed("CAL-2026-01", "CVE-2025-3248")
     assert derive_seed("CAL-2026-01", "CVE-2025-3248") != derive_seed("CAL-2026-02", "CVE-2025-3248")
-    assert 0 <= derive_seed("CAL-2026-01", "CVE-2025-3248") < 10_000_000
+    # contracts：task_id 以 s<8 位数字> 结尾（harbor schema 的 task_id_pattern）
+    assert 10_000_000 <= derive_seed("CAL-2026-01", "CVE-2025-3248") <= 99_999_999
+    assert len(str(derive_seed("CAL-2026-01", "CVE-2025-3248"))) == 8 and len(str(derive_seed("CAL-X", "CVE-2025-0001"))) == 8
     assert default_batch_id().startswith("CAL-") and len(default_batch_id()) == len("CAL-2026-01")
 
 

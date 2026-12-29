@@ -54,7 +54,7 @@ EXCLUDED_SUFFIXES: tuple[str, ...] = (".pyc", ".pyo", ".swp", ".tmp")
 # 参与指纹但不算归属的文件（ Judger 评审记录等）
 FINGERPRINT_EXTRA_GLOBS: tuple[str, ...] = (".factory/agents/*/plan.json",)
 
-_HASH_CACHE: dict[tuple[str, int, int], str] = {}
+_HASH_CACHE: dict[tuple[str, int, int, int, int], str] = {}
 
 
 def _is_excluded(rel: str) -> bool:
@@ -75,7 +75,8 @@ def hash_file(path: Path) -> str:
         st = path.stat()
     except OSError:
         return ""
-    key = (str(path), st.st_size, st.st_mtime_ns)
+    # 键含 ctime 与 inode：同尺寸改写若落在同一个 mtime 刻度内，inode / ctime 变化仍能使命中失效
+    key = (str(path), st.st_size, st.st_mtime_ns, getattr(st, "st_ctime_ns", 0), getattr(st, "st_ino", 0))
     cached = _HASH_CACHE.get(key)
     if cached:
         return cached

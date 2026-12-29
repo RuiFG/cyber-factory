@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any
 
 from gates.common import (
+    RUNG_ALIASES,
     STAGE_3_SOLUTION_FILES,
     STAGE_3_TEST_FILES,
     STAGE_3_TOP_FILES,
@@ -88,11 +89,27 @@ def _toml_type_checks(toml: dict[str, Any], ctx: TaskContext) -> list[Check]:
         checks.append(Check.pass_("toml_category_security", "category=security", owner=owner, target=target))
     md_id = dig(toml, "metadata.id")
     if isinstance(md_id, str):
-        checks.append(
-            Check.pass_("toml_id_matches_dir", f"id={md_id}", owner=owner, target=target)
-            if md_id == ctx.task_dir.name
-            else Check.fail("toml_id_matches_dir", f"[metadata] id={md_id!r} 与目录名 {ctx.task_dir.name!r} 不一致", owner=owner, target=target)
-        )
+        if ctx.mode == "work":
+            # work 目录按 CVE 编号命名（work/CVE-YYYY-NNNNN/），目录名本来就不等于 task_id；交付包目录由 Packager 按 task_id 命名。
+            # 这里改为核对 task_id 与 design.json 的 task_slug + cve_card 的 seed 是否一致。
+            seed, slug = ctx.seed_and_slug()
+            rung = str(dig(toml, "metadata.canonical_rung") or "base").strip().lower()
+            rung = RUNG_ALIASES.get(rung, rung)
+            expected = f"{slug}--{rung}--s{seed}" if (slug and seed is not None) else None
+            if expected is None:
+                checks.append(Check.skip("toml_id_matches_dir", "work 目录按 CVE 编号命名；design.json / cve_card.json 缺少 task_slug 或 seed，无法核对 task_id", owner=owner, target=target))
+            else:
+                checks.append(
+                    Check.pass_("toml_id_matches_dir", f"id={md_id} 与 design.task_slug / seed 一致（work 目录 {ctx.task_dir.name!r} 按 CVE 编号命名）", owner=owner, target=target)
+                    if md_id == expected
+                    else Check.fail("toml_id_matches_dir", f"[metadata] id={md_id!r} 与 design.json 的 task_slug / seed 推导的 {expected!r} 不一致", owner=owner, target=target)
+                )
+        else:
+            checks.append(
+                Check.pass_("toml_id_matches_dir", f"id={md_id}", owner=owner, target=target)
+                if md_id == ctx.task_dir.name
+                else Check.fail("toml_id_matches_dir", f"[metadata] id={md_id!r} 与目录名 {ctx.task_dir.name!r} 不一致", owner=owner, target=target)
+            )
         if ctx.contract == "new":
             # 优先使用 harbor schema 的 x-cyber-factory.task_id_pattern（contracts 工作包维护），缺省回退到 §3.4 格式
             pattern = str(harbor_extension().get("task_id_pattern") or TASK_ID_RE.pattern)

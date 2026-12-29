@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import os
+import time
 from pathlib import Path
 
 import pytest
@@ -76,9 +78,15 @@ def test_missing_result_file_is_error(tmp_path: Path):
 
 # ---------------------------------------------------------------- ownership
 def _touch(root: Path, rel: str, text: str = "x") -> Path:
+    """写文件（统一 LF）。与 OS / 文件系统时间戳精度无关：改写后显式把 mtime 拨快 1 秒，
+    避免"同尺寸内容 + 同一时间戳刻度"被 hash_file 的 (path, size, mtime) 缓存误判为未修改。"""
     p = root / rel
     p.parent.mkdir(parents=True, exist_ok=True)
-    p.write_text(text, encoding="utf-8")
+    existed = p.exists()
+    p.write_text(text, encoding="utf-8", newline="\n")
+    if existed:
+        st = p.stat()
+        os.utime(p, ns=(st.st_atime_ns, max(st.st_mtime_ns, int(time.time() * 1e9)) + 1_000_000_000))
     return p
 
 

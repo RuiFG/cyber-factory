@@ -3,8 +3,9 @@
 门禁是阶段推进的唯一依据（ARCHITECTURE.md §6.4 / §8 / §10）。编排器只通过本协议调用门禁：
 
 - ``run(task_dir, gate) -> GateOutcome``；
-- 默认实现 :class:`SubprocessGateRunner` 执行 ``python -m gates.run --task <dir> --gates <gate>``
-  （带超时），随后读取最新的 ``<dir>/.factory/gates/<gate>.<ts>.json``；
+- 默认实现 :class:`SubprocessGateRunner` 执行 ``python -m gates.run --task <dir> --gates <gate> [--config <config.yaml>]``
+  （带超时，子进程强制 UTF-8 输出），随后读取最新的 ``<dir>/.factory/gates/<gate>.<ts>.json``
+  （结果目录候选见 :func:`result_dirs_for`；同一秒内重写的同名文件按内容签名识别）；
 - 退出码 ``0 / 1 / 2`` 分别映射为 通过 / 失败 / 无法判定；无法判定不算通过，重试计入。
 - 结果 JSON 的 ``owner_hint`` 与 ``ownership.json`` 共同决定反馈去向（由编排器处理）。
 
@@ -14,8 +15,11 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import logging
+import os
+import re
 import sys
 from collections.abc import Callable
 from datetime import UTC, datetime
@@ -32,13 +36,42 @@ EXIT_PASS = 0
 EXIT_FAIL = 1
 EXIT_UNDETERMINED = 2
 
+#: 共享约定 4：结果文件名 ``<gate>.<YYYYMMDDTHHMMSSZ>.json``（UTC）
+RESULT_TS_FORMAT = "%Y%m%dT%H%M%SZ"
+_RESULT_FILE_RE = re.compile(r"^(?P<gate>[a-z0-9_]+)\.(?P<ts>\d{8}T\d{6}(?:\d{1,9})?Z)\.(?:json|log)$")
+
 
 def gates_dir(task_dir: Path) -> Path:
     return Path(task_dir) / GATES_DIR
 
 
 def gate_timestamp() -> str:
-    return datetime.now(UTC).strftime("%Y%m%dT%H%M%S%fZ")
+    """门禁结果文件名的时间戳：UTC ``YYYYMMDDTHHMMSSZ``（共享约定 4，与 gates.common.utc_timestamp 一致）。"""
+    return datetime.now(UTC).strftime(RESULT_TS_FORMAT)
+
+
+def parse_gate_timestamp(value: str) -> datetime | None:
+    """解析结果文件名里的时间戳（``YYYYMMDDTHHMMSSZ``；兼容带微秒的 ``YYYYMMDDTHHMMSSffffffZ``）；失败返回 ``None``。"""
+    text = str(value or "").strip()
+    for fmt in (RESULT_TS_FORMAT, "%Y%m%dT%H%M%S%fZ"):
+        try:
+            return datetime.strptime(text, fmt).replace(tzinfo=UTC)
+        except ValueError:
+            continue
+    return None
+
+
+def result_timestamp(path: Path) -> datetime | None:
+    """结果 JSON / 日志文件名中的时间戳；无法解析时退化为文件 mtime。"""
+    m = _RESULT_FILE_RE.match(Path(path).name)
+    if m:
+        ts = parse_gate_timestamp(m.group("ts"))
+        if ts is not None:
+            return ts
+    try:
+        return datetime.fromtimestamp(Path(path).stat().st_mtime, tz=UTC)
+    except OSError:
+        return None
 
 
 def package_gates_dir(batch_dir: Path, logs_dir: Path | None = None) -> Path:
@@ -47,18 +80,58 @@ def package_gates_dir(batch_dir: Path, logs_dir: Path | None = None) -> Path:
     return base / Path(batch_dir).name / "gates"
 
 
+def packaged_task_gates_dir(task_dir: Path, logs_dir: Path | None = None) -> Path | None:
+    """交付包单题（``<batch>/tasks/<task_id>/``）在 package 模式下的结果目录：``logs/<batch>/<task_id>/gates/``。
+
+    与 ``gates.common.TaskContext.build`` 的缺省输出位置一致（gates.run 以仓库根为 cwd 时 ``logs/`` 相对仓库根）；
+    不是交付包布局时返回 ``None``。
+    """
+    task_dir = Path(task_dir)
+    if task_dir.parent.name != "tasks":
+        return None
+    # 缺省与 package_gates_dir 同一假设：<root>/dist/<batch>/tasks/<task_id> → <root>/logs/<batch>/<task_id>/gates
+    base = Path(logs_dir) if logs_dir else task_dir.parent.parent.parent.parent / "logs"
+    return base / task_dir.parent.parent.name / task_dir.name / "gates"
+
+
 def result_dirs_for(task_dir: Path, logs_dir: Path | None = None) -> list[Path]:
-    """某目录对应的门禁结果目录候选：``<dir>/.factory/gates``，其次 ``logs/<dir.name>/gates``。"""
-    return [gates_dir(task_dir), package_gates_dir(task_dir, logs_dir)]
+    """某目录对应的门禁结果目录候选（按优先级）：
+
+    1. ``<dir>/.factory/gates``（work 模式）；
+    2. ``logs/<dir.name>/gates``（整包 ``check_package_ready``，``<dir>`` 为批次目录）；
+    3. ``logs/<batch>/<task_id>/gates``（package 模式单题 ``<batch>/tasks/<task_id>/``）。
+    """
+    out = [gates_dir(task_dir), package_gates_dir(task_dir, logs_dir)]
+    single = packaged_task_gates_dir(task_dir, logs_dir)
+    if single is not None:
+        out.append(single)
+    return out
+
+
+def _result_signature(path: Path) -> tuple[int, int, str] | None:
+    """结果文件的变更签名（mtime_ns, size, 内容哈希）：同一秒内重写同名文件也能被识别。"""
+    try:
+        st = path.stat()
+        return (st.st_mtime_ns, st.st_size, hashlib.sha1(path.read_bytes()).hexdigest())
+    except OSError:
+        return None
 
 
 def latest_result_path(task_dir: Path, gate: str, logs_dir: Path | None = None) -> Path | None:
-    """某门禁最新的结果 JSON（文件名 ``<gate>.<ts>.json``），在候选结果目录中取最新。"""
-    candidates: list[Path] = []
+    """某门禁最新的结果 JSON（文件名 ``<gate>.<ts>.json``），在候选结果目录中取时间戳最新者。"""
+    candidates: list[tuple[datetime, Path]] = []
     for gdir in result_dirs_for(task_dir, logs_dir):
-        if gdir.exists():
-            candidates.extend(p for p in gdir.glob(f"{gate}.*.json") if p.stem != gate)
-    return sorted(candidates)[-1] if candidates else None
+        if not gdir.exists():
+            continue
+        for p in gdir.glob(f"{gate}.*.json"):
+            if p.stem == gate or not p.name.startswith(f"{gate}."):
+                continue
+            # 时间戳按共享约定 4 解析；不合规的文件名退化为 mtime 参与排序
+            candidates.append((result_timestamp(p) or datetime.min.replace(tzinfo=UTC), p))
+    if not candidates:
+        return None
+    candidates.sort(key=lambda item: (item[0], item[1].parent.as_posix(), item[1].name))
+    return candidates[-1][1]
 
 
 def load_result(path: Path | None) -> dict[str, Any] | None:
@@ -100,6 +173,7 @@ def write_result(
         "owner_hint": owner_hint,
         "raw_log": log_name if raw_log is not None else None,
         "written_by": "orchestrator.fake",
+        "timestamp": ts,
     }
     path = gdir / f"{gate}.{ts}.json"
     with open(path, "w", encoding="utf-8", newline="\n") as fh:
@@ -125,6 +199,7 @@ class SubprocessGateRunner:
         timeout: float | None = None,
         env: dict[str, str] | None = None,
         module: str = "gates.run",
+        pass_config: bool = True,
     ):
         self.config = config
         self.python_exe = python_exe or (config.get("runner.python") if config else None) or sys.executable
@@ -132,15 +207,35 @@ class SubprocessGateRunner:
         self.timeout = timeout if timeout is not None else (config.gate_timeout_sec if config else 1800.0)
         self.env = env
         self.module = module
+        # 把编排器使用的 config.yaml 原样交给门禁子进程：否则用户改过的 gates.* / docker.* 对门禁不生效
+        self.pass_config = pass_config
         self.calls: list[tuple[Path, str]] = []
 
     def command(self, task_dir: Path, gate: str) -> list[str]:
-        return [self.python_exe, "-m", self.module, "--task", str(task_dir), "--gates", gate]
+        cmd = [self.python_exe, "-m", self.module, "--task", str(task_dir), "--gates", gate]
+        source = self.config.source_path if self.config else None
+        if self.pass_config and source is not None and Path(source).is_file():
+            cmd += ["--config", str(source)]
+        return cmd
+
+    def child_env(self) -> dict[str, str]:
+        """门禁子进程的环境：继承宿主 + 调用方覆盖 + 强制 UTF-8 输出。
+
+        Windows 上子进程的 stdout 默认用控制台代码页（如 GBK）编码，而这里按 UTF-8 解码，中文汇总会变成乱码；
+        ``PYTHONIOENCODING`` / ``PYTHONUTF8`` 让子进程统一用 UTF-8（Linux / macOS 上无影响）。
+        """
+        env = dict(os.environ)
+        env.setdefault("PYTHONIOENCODING", "utf-8")
+        env.setdefault("PYTHONUTF8", "1")
+        if self.env:
+            env.update(self.env)
+        return env
 
     async def run(self, task_dir: Path, gate: str) -> GateOutcome:
         task_dir = Path(task_dir)
         logs_dir = self.config.logs_dir if self.config else None
         before = latest_result_path(task_dir, gate, logs_dir)
+        before_sig = _result_signature(before) if before else None
         cmd = self.command(task_dir, gate)
         self.calls.append((task_dir, gate))
         logger.info("[%s] 运行门禁 %s", task_dir.name, gate)
@@ -152,7 +247,7 @@ class SubprocessGateRunner:
                 stdin=asyncio.subprocess.DEVNULL,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
-                env=self.env,
+                env=self.child_env(),
             )
             stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=self.timeout)
             exit_code: int = proc.returncode if proc.returncode is not None else -1
@@ -171,8 +266,8 @@ class SubprocessGateRunner:
 
         after = latest_result_path(task_dir, gate, logs_dir)
         result_path: Path | None = None
-        if after and after != before:
-            result_path = after
+        if after and (after != before or _result_signature(after) != before_sig):
+            result_path = after  # 新写（或同一秒内重写）的结果文件
         elif after and exit_code == 0:
             result_path = after  # 门禁幂等未重写：沿用最新结果
         result = load_result(result_path)
@@ -275,6 +370,7 @@ __all__ = [
     "EXIT_FAIL",
     "EXIT_PASS",
     "EXIT_UNDETERMINED",
+    "RESULT_TS_FORMAT",
     "FakeGateRunner",
     "GateRunner",
     "GateScript",
@@ -282,7 +378,10 @@ __all__ = [
     "gate_timestamp",
     "gates_dir",
     "package_gates_dir",
+    "packaged_task_gates_dir",
+    "parse_gate_timestamp",
     "result_dirs_for",
+    "result_timestamp",
     "latest_result_path",
     "load_result",
     "write_result",

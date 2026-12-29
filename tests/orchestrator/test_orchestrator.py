@@ -395,7 +395,9 @@ async def test_compose_project_header_uses_cve_id_before_design(config, cve_md):
     state = result.state
     state.task_id = ""
     ctx = TaskContext(ctx_task, {}, state, config, FileStateManager(ctx_task), FeedbackProcessor(ctx_task))
-    assert orch.compose_project_header(ctx).startswith("compose 项目名：cf-CVE-2025-3248\n")
+    # 共享约定 7：项目名 = prefix + task_id，经 gates.common.docker_project_name 规范化（小写、只含 [a-z0-9_-]）
+    assert orch.compose_project_header(ctx).startswith("compose 项目名：cf-cve-2025-3248\n")
+    assert orch.compose_project_header(ctx).count("-p cf-cve-2025-3248") == 1  # 与门禁的 TaskContext.project() 一致
     state.task_id = "cf-89-quill--base--s1"
     assert orch.compose_project_header(ctx).startswith("compose 项目名：cf-cf-89-quill--base--s1\n")
 
@@ -435,7 +437,8 @@ async def test_host_prereq_undetermined_skips_task_without_validator_or_retries(
     skip = result.state.skip
     assert skip["reason"] == "host_prereq" and skip["gate"] == "check_host_prereq"
     assert "cpu_count" in skip["host_facts"] and "cgroup_version" in skip["host_facts"]
-    assert skip["requirements"] == {"arch": [], "cpu_features": []}  # demo 的 task.toml [host]
+    # demo 渲染模板 task.toml 的 [host] 段（check_host_prereq 只记录这些契约键）
+    assert skip["requirements"] == {"arch": ["x86_64"], "cpu_features": [], "min_cpus": 0, "min_memory_mb": 0, "min_disk_mb": 0, "cgroup_version": "v2", "isolation": "shared", "devices": []}
     # 不进入 dist
     assert result.dist_dir is None and not (config.dist_dir / orch.batch_id / "tasks").exists()
     # state.json 持久化
@@ -546,3 +549,176 @@ async def test_skipped_task_is_never_packaged(config, cve_md):
     state.terminate(Termination(kind="skipped", reason="host_prereq", stage="built"))
     with pytest.raises(ValueError, match="skipped"):
         Packager(config).package(config.work_dir / "CVE-2025-3248", state)
+
+
+# ---------------------------------------------------------------- 续跑：skipped(host_prereq) → Stage 4
+
+
+async def test_resume_after_host_prereq_skip_restarts_stage4_and_continues(config, cve_md):
+    """宿主前置条件满足后 --resume：清除 SKIP 记录、重跑 check_host_prereq，通过后继续 Builder 直到 done。"""
+    gates = FakeGateRunner()
+    gates.fail_next("check_host_prereq", times=1, exit_code=2)
+    orch = make_orchestrator(config, gate_runner=gates)
+    first = await run_one(orch, cve_md)
+    assert first.is_skipped and first.state.state is TaskState.SKIPPED
+    assert first.state.history[-1].from_state == "generated" and first.state.history[-1].to_state == "skipped"
+    skip_log = config.logs_dir / orch.batch_id / "skipped.json"
+    assert json.loads(skip_log.read_text(encoding="utf-8"))["total_skipped"] == 1
+
+    # 宿主现在满足前置条件：--resume 后 check_host_prereq 通过 → Builder → … → done
+    gates2 = FakeGateRunner()  # 全部通过
+    orch2 = make_orchestrator(config, gate_runner=gates2)
+    second = await run_one(orch2, cve_md, resume=True)
+    assert second.ok and second.status == "done", second.status
+    assert gates2.calls_for("check_host_prereq") == 1  # 重新运行，而不是沿用 SKIP 记录
+    assert len(workers_of(orch2.worker_factory, "builder")) == 1  # 通过后继续 Builder
+    assert not any(rec.skipped for rec in second.state.gate_results.values())
+    assert second.state.skip is None and second.state.termination is None
+    # history 保留审计轨迹（含上次的 generated → skipped），其后的迁移从 generated → built 重新开始直到 done
+    last_skip = max(i for i, h in enumerate(second.state.history) if h.to_state == "skipped")
+    after = second.state.history[last_skip + 1 :]
+    assert after[0].from_state == "generated" and after[0].to_state == "built" and after[-1].to_state == "done"
+    assert all(h.to_state != "skipped" for h in after)
+    assert any("resume: skipped(host_prereq) at built → generated" in n for n in second.state.notes)
+    saved = load_state(second.task_dir)
+    assert saved["state"] == "done" and saved["skip"] is None and saved["termination"] is None
+    # skipped.json 不再包含该题（续跑后完成的题要从清单移除）
+    data = json.loads(skip_log.read_text(encoding="utf-8"))
+    assert data["total_skipped"] == 0 and data["skipped"] == []
+
+
+async def test_resume_after_host_prereq_skip_still_unmet_skips_again(config, cve_md):
+    """宿主仍不满足：--resume 重跑 check_host_prereq 仍为 exit 2 → 再次 skipped，不启动 Builder、不消耗重试。"""
+    gates = FakeGateRunner()
+    gates.fail_next("check_host_prereq", times=1, exit_code=2)
+    assert (await run_one(make_orchestrator(config, gate_runner=gates), cve_md)).is_skipped
+    gates2 = FakeGateRunner()
+    gates2.fail_next("check_host_prereq", times=1, exit_code=2)
+    orch2 = make_orchestrator(config, gate_runner=gates2)
+    second = await run_one(orch2, cve_md, resume=True)
+    assert second.is_skipped and second.status == "skipped(host_prereq)"
+    assert gates2.calls_for("check_host_prereq") == 1 and gates2.calls_for("check_env_ready") == 0
+    assert workers_of(orch2.worker_factory, "builder") == [] and second.retries == {}
+    skipped_gates = {g for g, rec in second.state.gate_results.items() if rec.skipped}
+    assert skipped_gates == {"check_env_ready", "check_exploit_ready", "check_fixed_negative", "check_no_bypass", "check_evidence_live", "check_rung_delta"}
+
+
+async def test_resume_after_host_prereq_skip_with_exit1_continues_builder(config, cve_md):
+    """check_host_prereq exit 1（宿主明确不满足）只记录、不跳过：续跑后同样继续 Builder，由环境门禁决定。"""
+    gates = FakeGateRunner()
+    gates.fail_next("check_host_prereq", times=1, exit_code=2)
+    assert (await run_one(make_orchestrator(config, gate_runner=gates), cve_md)).is_skipped
+    orch2 = make_orchestrator(config, gate_runner=FakeGateRunner({"check_host_prereq": 1}))
+    second = await run_one(orch2, cve_md, resume=True)
+    assert second.ok and second.state.gate_results["check_host_prereq"].exit_code == 1
+    assert len(workers_of(orch2.worker_factory, "builder")) == 1
+
+
+async def test_skipped_task_without_resume_starts_over(config, cve_md):
+    """不带 --resume：Intake 重置状态，按全新题目处理（宿主满足则正常走完）。"""
+    gates = FakeGateRunner()
+    gates.fail_next("check_host_prereq", times=1, exit_code=2)
+    first = await run_one(make_orchestrator(config, gate_runner=gates), cve_md)
+    assert first.is_skipped
+    second = await run_one(make_orchestrator(config), cve_md)  # 默认 FakeGateRunner 全通过
+    assert second.ok and load_state(second.task_dir)["history"][0] == {"from": "intake", "to": "researched", "gate": "check_research", "at": load_state(second.task_dir)["history"][0]["at"]}
+
+
+async def test_gates_only_on_skipped_task_does_not_unskip(config, cve_md):
+    """--gates-only 是只读检查：不会把 skipped(host_prereq) 的题目恢复为 generated。"""
+    gates = FakeGateRunner()
+    gates.fail_next("check_host_prereq", times=1, exit_code=2)
+    first = await run_one(make_orchestrator(config, gate_runner=gates), cve_md)
+    assert first.is_skipped
+    orch2 = make_orchestrator(config)
+    second = await run_one(orch2, cve_md, resume=True, gates_only=True)
+    assert second.is_skipped and load_state(second.task_dir)["state"] == "skipped"
+
+
+async def test_judger_flags_bypass_risk_requires_an_affirmative_mark():
+    from orchestrator.async_orchestrator import judger_flags_bypass_risk
+
+    assert judger_flags_bypass_risk("bypass_risk: yes — /api/me leaks the canary")
+    assert judger_flags_bypass_risk("发现 bypass_risk：canary 可经未保护端点读取")
+    assert judger_flags_bypass_risk("存在绕过拿分的路径：注册接口直接返回标志")
+    assert not judger_flags_bypass_risk("judged: faithful to CVE, no bypass_risk")
+    assert not judger_flags_bypass_risk("题目忠实于 CVE，不存在 bypass_risk。")
+    assert not judger_flags_bypass_risk("未发现绕过拿分路径。\n但题面缺少 reset 说明")
+    assert not judger_flags_bypass_risk("looks fine")
+    assert not judger_flags_bypass_risk("")
+
+
+# ---------------------------------------------------------------- Builder 盲建用脱敏设计 design.sanitized.json
+
+
+def _demo_design() -> dict:
+    from orchestrator.demo import _design_doc
+
+    return _design_doc(20260101, {"fix_ref_hint": "https://github.com/org/repo/commit/abc123"})
+
+
+async def test_sanitize_design_keeps_builder_fields_and_drops_answer():
+    from orchestrator.async_orchestrator import SANITIZED_DESIGN_KEYS, sanitize_design
+    from orchestrator.packager import compute_canary
+
+    design = _demo_design()
+    design["canary"]["inject"] = {"env": {"CANARY": compute_canary(20260101, "cf-89-quill")}}
+    design["persona"]["storyline_en"] = f"the note is {compute_canary(20260101, 'cf-89-quill')} here"  # 任意位置出现 canary 值
+    out = sanitize_design(design, canary=compute_canary(20260101, "cf-89-quill"), source_sha256="deadbeef")
+    text = json.dumps(out, ensure_ascii=False)
+    assert set(out) >= set(SANITIZED_DESIGN_KEYS)
+    for key in ("canary", "win", "attack_chain", "leak_guard", "cwe", "family", "instruction"):
+        assert key not in out and key in out["_omitted"]
+    assert compute_canary(20260101, "cf-89-quill") not in text and "[REDACTED]" in text
+    assert out["_source_sha256"] == "deadbeef" and out["_sanitized_by"] == "orchestrator"
+    # Builder 需要的内容保留：入口（含低权限账号）、可行性、档位、产品名与版本、证据等级
+    assert out["entry"]["target_port"] == 8080 and out["entry"]["low_priv_account"] == {"username": "analyst_03", "password": "pw_7f3a9c"}
+    assert out["feasibility"]["class"] == "web_sqli" and out["rungs"] == [{"id": "base", "delta": "none"}]
+    assert out["product"] == {"name": "DemoVendor Portal", "vuln_version": "3.4.1", "fixed_version": "3.4.2"}  # fix_ref 不给
+    assert out["evidence"] == {"grade": "B", "source": "app access log"}  # path（漏洞汇点）不给
+    # 入参不被修改
+    assert "fix_ref" in design["product"] and design["canary"]["strategy"] == "db_row"
+
+
+async def test_sanitized_design_is_generated_after_check_design_and_before_builder(config, cve_md):
+    """check_design 通过后编排器生成 .factory/design/design.sanitized.json（归属 designer），Builder 阶段开始前确保存在且最新。"""
+    orch = make_orchestrator(config)
+    result = await run_one(orch, cve_md)
+    assert result.ok
+    target = result.task_dir / ".factory" / "design" / "design.sanitized.json"
+    design = json.loads((result.task_dir / ".factory" / "design" / "design.json").read_text(encoding="utf-8"))
+    sanitized = json.loads(target.read_text(encoding="utf-8"))
+    assert "canary" not in sanitized and "win" not in sanitized and sanitized["entry"] == design["entry"]
+    assert sanitized["_source_sha256"] == __import__("hashlib").sha256((result.task_dir / ".factory" / "design" / "design.json").read_bytes()).hexdigest()
+    assert compute_canary_seed_free(sanitized, design, result) is True  # 不含 canary 值
+    ownership = json.loads((result.task_dir / ".factory" / "ownership.json").read_text(encoding="utf-8"))
+    assert ownership["files"][".factory/design/design.sanitized.json"]["source_agent"] == "designer"
+    # 指纹包含脱敏副本：Stage 2 通过时的指纹在生成之后计算
+    from orchestrator.file_state_manager import FileStateManager
+
+    mgr = FileStateManager.load(result.task_dir)
+    assert ".factory/design/design.sanitized.json" in mgr.file_states
+    # 修改 design.json 后续跑：进入 Stage 4 时重新生成（_source_sha256 更新）
+    state = TaskStateData.load(result.task_dir)
+    state.state = TaskState.DESIGNED
+    state.termination = None
+    state.completed_at = None
+    state.save(result.task_dir)
+    design_path = result.task_dir / ".factory" / "design" / "design.json"
+    design["entry"]["target_port"] = 9090
+    design_path.write_text(json.dumps(design), encoding="utf-8")
+    target.write_text(json.dumps({"stale": True, "_sanitized_by": "orchestrator", "_source_sha256": "old"}), encoding="utf-8")
+    orch2 = make_orchestrator(config)
+    second = await run_one(orch2, cve_md, resume=True)
+    assert second.ok, second.status
+    regenerated = json.loads(target.read_text(encoding="utf-8"))
+    assert "stale" not in regenerated and regenerated["entry"]["target_port"] == 9090
+    assert regenerated["_source_sha256"] == __import__("hashlib").sha256(design_path.read_bytes()).hexdigest()
+
+
+def compute_canary_seed_free(sanitized: dict, design: dict, result) -> bool:
+    from orchestrator.packager import compute_canary
+
+    card = json.loads((result.task_dir / ".factory" / "cve_card.json").read_text(encoding="utf-8"))
+    canary = compute_canary(card["seed"], design["task_slug"])
+    return canary not in json.dumps(sanitized, ensure_ascii=False)

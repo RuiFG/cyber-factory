@@ -76,7 +76,7 @@ def test_shell_scripts_pass_bash_n() -> None:
         assert proc.returncode == 0, f"{sh}: {proc.stderr}"
 
 
-def test_python_files_compile() -> None:
+def test_python_files_compile(tmp_path: Path) -> None:
     files = [
         TEMPLATE_DIR / "tests" / "check.py",
         TEMPLATE_DIR / "tests" / "oracle_check.py",
@@ -84,7 +84,8 @@ def test_python_files_compile() -> None:
         TEMPLATE_DIR / "solution" / "reference_exploit.py",
         VAULT_DIR / "server.py",
     ]
-    out_dir = REPO_ROOT / "tests" / "templates" / ".pyc"
+    # 编译产物只写 tmp_path（仓库树可能被只读挂载，例如在容器里跑测试）
+    out_dir = tmp_path / ".pyc"
     out_dir.mkdir(exist_ok=True)
     try:
         for py in files:

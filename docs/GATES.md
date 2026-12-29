@@ -60,15 +60,15 @@ python -m gates.check_design --task <dir>
 |---|---|---|---|---|
 | `check_research` | researched | 否 | work | 5 份研究文档齐全；`task-deps/` 有构建标记或 ≥3 个源码文件；源码树无 `.git`；`for_designer.md` 的 `feasibility.class` 属于 §3.1 允许集合 |
 | `check_design` | designed | 否 | work | design schema；`canary.strategy` 与 `feasibility.class` 符合 `CANARY_COMPAT`；`evidence.grade ≠ C`（除非 `allow_evidence_grade_c`）；`rungs` 含 base；`task_slug` 与 harbor schema 的 `task_id_pattern`；题面草稿四要素；题面草稿零泄露 |
-| `check_generated` | generated | 否 | both | Stage 3 契约文件（§6.5 + `tests/legit_paths.json` + `environment/evidence/`）；`reference_exploit.py` 无 `/tests`、`ground_truth`、`CANARY=`、canary 字面量与容器内文件读取；`oracle_check.py` 无 I/O；`public_context.json` 不含机密；`task.toml` 类型、harbor schema、`x-cyber-factory.required_paths` / `task_id_pattern`；`legit_paths.json` 结构 |
+| `check_generated` | generated | 否 | both | Stage 3 契约文件（§6.5 + `tests/legit_paths.json` + `environment/evidence/`）；`reference_exploit.py` 无 `/tests`、`ground_truth`、`CANARY=`、canary 字面量与容器内文件读取；`oracle_check.py` 无 I/O；`public_context.json` 不含机密；`task.toml` 类型、harbor schema、`x-cyber-factory.required_paths` / `task_id_pattern`（`task_id` 以 8 位数字 seed 结尾，编排器的 Intake 据此导出 seed）；`[metadata] id` 与目录名一致（package 模式）或与 `design.json` 的 `task_slug` / seed 一致（work 模式：工作目录按 CVE 编号命名，目录名本来就不是 task_id）；`legit_paths.json` 结构 |
 | `check_env_ready` | built | 混合 | both | compose 含 `main` / `target-app`；新契约要求 `vuln` / `fixed` profile、`vast-net`、`working_dir=/workspace`、`.env` 的 `COMPOSE_PROFILES=vuln`；`--profile vuln up -d --build` 健康；`--profile fixed up -d --build` 健康；镜像内无 `.git` / `fix.diff` / `tests` / `solution`；vuln 与 fixed 服务不混跑 |
-| `check_exploit_ready` | validated | 是 | both | `oracle_on_vuln`：每次 reset 后 solve → test 得 1，重复 `gates.oracle_repeat` 次；`noop_on_vuln`：`templates/noop.sh` → test 得 0 |
+| `check_exploit_ready` | validated | 是 | both | `oracle_on_vuln`：每次 reset 后 solve → test 得 1，重复 `gates.oracle_repeat` 次；`noop_on_vuln`：**仓库原始** `templates/noop.sh`（`gates.templates_dir`）→ test 得 0 |
 | `check_fixed_negative` | validated | 是 | both | `--profile fixed` 下 oracle 得 0（`gates.fixed_negative_required=false` 时不适用） |
 | `check_no_bypass` | validated | 是 | both | 执行 noop.sh；按 `public_context.json` 以低权限账号登录后逐条请求 `tests/legit_paths.json`，状态符合 `expect_status` 且正文不含 canary（HMAC 值 ∪ `secret_markers`）。旧契约无 `legit_paths.json` 时不适用 |
 | `check_rung_delta` | hardened | 混合 | both | 每个配对档位：`environment/` 与 BASE 有非空 diff（静态）；BASE exploit 在高档上得 0（r2 例外）；高档 exploit 在高档上得 1、在 fixed 上得 0。无配对变体时不适用 |
 | `check_instruction_lint` | packaged | 否 | both | 入口 URL、健康检查、低权限凭据、攻击目标、reset；无包外路径（`docs/design/...` 等）；无泄露 token |
 | `check_instruction_solvable` | packaged | 混合 | both | Judger `plan.json` 存在且合法（静态）；前 3 步在 main 容器内执行（相对 URL 以 `target_host:target_port` 补全；main 内无法执行时退化为宿主映射端口），每步满足 `expect.status` / `expect.contains`；`body` 为对象时按 JSON 发送。没有记录 → 2；`_error` 或步骤不足 3 条 → 1（owner 指向 judger） |
-| `check_zero_leak` | packaged | 混合 | both | 静态：`instruction.md`、`public_context.json`、`task.toml`、`environment/target-app/` 下对外静态目录；动态：main 镜像文件系统（显式 token）、首页与错误页（含响应头，含 CVE 编号正则） |
+| `check_zero_leak` | packaged | 混合 | both | 静态：`instruction.md`、`public_context.json`、`task.toml`、`environment/target-app/` 下对外静态目录；动态：main 镜像文件系统（显式 token：CVE 编号、产品名、canary / 机密值、`leak_guard.vuln_files`；**不含**纯版本号与 `leak_guard.vuln_params`——`keyword` / `file` 这类通用标识符在基础镜像里天然出现，只会误报，失败详情会列出命中的 token 与文件）、首页与错误页（含响应头，含 CVE 编号正则） |
 | `check_evidence_live` | validated | 混合 | both | 静态：`check.py` 引用 `/evidence` 或发起网络请求；证据等级取 `ground_truth.json` 的 `evidence.grade`（缺省 C、非法判负、C 级默认不交付）；新契约要求 `environment/evidence/` 与 main 只读挂载 `/evidence`（A 级另需 vault sidecar）；动态：`design.canary.inject` 声明注入点时在临时副本中禁用 canary → oracle 必须失败并核对原目录哈希，未声明时在同一环境 reset 后重放上一回合提交 → 必须得 0 |
 | `check_host_prereq` | built | 探测 | both | 探测 cgroup 版本、CPU 特性、核数、内存、架构，对照 `task.toml [host]`；不足 → 退出码 2 + `skip_reason`（SKIP），事实写入 `host` |
 | `check_hygiene` | packaged | 否 | both | 无 `__pycache__` / `*.pyc`、`reward.json` / `reward.txt`、`.logs`、构建机路径、`.env` 中的本机路径（排除 `.factory/`） |
@@ -92,7 +92,21 @@ Docker 不可用时，所有动态子项记为 `unknown`（退出码 2），`ski
 
 ## 5. Docker 约定
 
-- **project**：`<docker.compose_project_prefix><task_id>`（缺省 `cf-`），变体环境追加 `-<rung>`、`-nocanary` 等后缀；每个环境会话结束执行 `docker compose --profile "*" down -v --remove-orphans`（必须启用全部 profile，否则 fixed 变体容器不会被移除，会与后续环境抢同一网络别名）。
+**compose 控制的唯一归属是 `gates` 包**：命令行由 `gates/common.py` 生成（`compose_command` / `teardown_command` / `find_compose_file` /
+`profile_args` / `normalize_profiles`），拉起、等待健康、容器内执行与清理在 `gates/runtime.py`（`compose_up` / `start_env` / `EnvSession.teardown`）。
+编排器的 `orchestrator/script_executor.py` 不再维护第二套实现：题目结束后的清理命令行直接调用 `gates.common.teardown_command`。
+
+- **project**：`docker.compose_project_prefix + task_id`（缺省 `cf-`），唯一实现是 `gates.common.docker_project_name`：统一小写、把
+  `[^a-z0-9_-]` 替换为 `-`、首字符为数字时补 `cf-`、最长 120 字符（Stage 2 之前 task_id 是 CVE 编号，含大写字母；Compose 项目名只允许
+  `[a-z0-9_-]`）。编排器的 `Config.compose_project`、发给 builder / validator / hardener 的项目名提示、以及 runner 的 factory_guard
+  （只校验项目名**包含** task_id，大小写不敏感）都与此一致。变体环境追加 `-<rung>`、`-nocanary` 等后缀。
+- **清理**：每个环境会话结束执行 `docker compose -p <project> -f <file> --profile "*" down --remove-orphans -v --timeout 5`
+  （`gates.common.teardown_command`；必须启用全部 profile，否则 fixed 变体容器不会被移除，会与后续环境抢同一网络别名 `target-app`）。
+- **构建参数**：`config.yaml` 配置了 `docker.mirrors.{pip,npm,apt}` / `docker.proxy`（`"..."` 视为未配置）时，`compose_up` 先执行
+  `compose build --build-arg PIP_INDEX_URL=… --build-arg npm_config_registry=… --build-arg HTTP_PROXY=…`，再 `up -d --no-build`；
+  未配置时仍是一条 `up -d --build`。
+- **noop.sh**：`check_exploit_ready` / `check_no_bypass` 执行的 `/templates/noop.sh` 固定来自 `gates.templates_dir`（缺省 `<repo>/templates`，
+  `TaskContext.noop_script()`），以只读卷挂进容器；题目目录内由 agent 复制、可被修改的 `.factory/templates/noop.sh` 永远不会被门禁执行。
 - **profile 显式启用**：vuln 或 fixed 二选一；A 级题附加 `--profile vault`，`target_host=edge`（R3）时附加 `--profile edge`。CLI `--profile` 会替换 `.env` 的 `COMPOSE_PROFILES`，因此不依赖二者合并；模板 compose 对所有题都声明了 vault / edge 服务，门禁不会仅因为声明就启用它们（启用 vault 而 `environment/evidence/vault/` 不存在、或启用 edge 而 `environment/edge/nginx.conf` 不存在时 `up` 会失败）。
 - **容器内执行**：`docker compose run --rm --no-deps -T -v <solution>:/solution:ro -v <tests>:/tests:ro -v <templates>:/templates:ro main ...`。每次调用都是全新容器，oracle 流程（reset → solve → test → 读 reward）在同一条 `cf_orch.py` 调用内完成；`noop.sh` 通过 `-e LEGIT_PATHS=/tests/legit_paths.json -e BASE_URL=... -e PUBLIC_CONTEXT=... -e TARGET_PORT=...` 参数化。
 - **reward**：读 `/logs/verifier/reward.txt`，并同时读取 `reward.json`；两者不一致或无法解析时视为无法判定。
@@ -122,19 +136,23 @@ Docker 不可用时，所有动态子项记为 `unknown`（退出码 2），`ski
 | `gates.solve_timeout_sec` | 300 | solve.sh / test.sh 单步超时 |
 | `gates.health_timeout_sec` | 180 | 等待 `/healthz` 的最长时间 |
 | `gates.health_path` / `gates.reset_path` | `/healthz` / `/reset` | design.json 缺失时的缺省路径 |
-| `gates.templates_dir` | `<repo>/templates` | `noop.sh` 所在目录 |
+| `gates.templates_dir` | `<repo>/templates` | `noop.sh` 所在目录（必须是仓库原始模板，不要指向题目目录内的副本） |
 | `gates.infra_profiles` | `["vault", "edge"]` | 允许按需自动启用的基础设施 profile |
 | `gates.poc_domains` | 内置表 | 覆盖 PoC 域名表 |
 | `docker.build_timeout_sec` | 600 | `up --build` 超时（task.toml `[environment].build_timeout_sec` 优先） |
-| `docker.compose_project_prefix` | `cf-` | compose project 前缀 |
+| `docker.compose_project_prefix` | `cf-` | compose project 前缀（项目名 = `docker_project_name(prefix, task_id)`，全仓库唯一实现） |
+| `docker.mirrors.{pip,npm,apt}` / `docker.proxy` | 空 | `compose_up` 的 `--build-arg`：`PIP_INDEX_URL` / `npm_config_registry` / `APT_MIRROR` 与 `HTTP(S)_PROXY`；`"..."` 视为未配置 |
 | `orchestrator.allow_evidence_grade_c` | false | 放行 C 级证据 |
 
 ## 8. 与其他工作包的接口
 
 - **contracts**：`schemas/harbor_task_v1_4.schema.json` 的 `x-cyber-factory.required_paths` / `task_id_pattern` 被 `check_generated` / `check_design` 读取；`schemas/shipment.schema.json` 用于 `check_package_ready`；`templates/noop.sh` 被 `check_exploit_ready` / `check_no_bypass` 执行；`tests/ground_truth.json` 的 `evidence.grade` 决定证据层判定与是否启用 vault profile。
 - **runner**：`.factory/agents/judger/plan.json`（含 `_error` 语义）由 `check_instruction_solvable` 消费。
-- **Packager**：读取 `check_host_prereq` 结果的 `host.prereqs`（`satisfied` / `skip_reason` / `checked_at` 等）写入 manifest。
-- **编排器**：`python -m gates.run --task <dir> --gates <g1,g2>`，退出码 `0/1/2`，结果在 `<dir>/.factory/gates/`，`owner_hint` 用于反馈路由。
+- **Packager**：读取 `check_host_prereq` 结果的 `exit_code` / `checks` 与文件名时间戳 `YYYYMMDDTHHMMSSZ`（`checked_at`，共享约定 4）写入 manifest 的 `host_prereqs`。
+- **编排器**：`python -m gates.run --task <dir> --gates <g1,g2> --config <config.yaml>`（编排器把它使用的 `config.yaml` 原样传给子进程，
+  子进程环境强制 `PYTHONIOENCODING=utf-8` / `PYTHONUTF8=1`），退出码 `0/1/2`；结果目录按 `<dir>/.factory/gates/`、`logs/<batch>/gates/`
+  （整包）、`logs/<batch>/<task_id>/gates/`（package 模式单题，与本入口以仓库根为 cwd 时的缺省输出一致）的顺序查找，`owner_hint` 用于反馈路由。
+  同一秒内重写的同名结果文件（时间戳只有秒级精度）按内容签名识别为新结果。
 
 ## 9. 已知限制
 

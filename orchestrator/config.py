@@ -16,6 +16,8 @@ from typing import Any
 
 import yaml
 
+from gates.common import docker_project_name
+
 logger = logging.getLogger(__name__)
 
 # 仓库根：orchestrator/config.py → orchestrator/ → <repo>/
@@ -100,8 +102,8 @@ EXTENSION_DEFAULTS: dict[str, Any] = {
     },
     "runner": {
         # 启动命令前缀；占位符由 pi_runner 填充：
-        #   {script} {agent} {task_dir} {config}
-        "command": ["node", "{script}", "--agent", "{agent}", "--task-dir", "{task_dir}", "--config", "{config}"],
+        #   {node_flags}（Node < 22.18 时为 "--import tsx"，否则为空且该参数被去掉）{script} {agent} {task_dir} {config}
+        "command": ["node", "{node_flags}", "{script}", "--agent", "{agent}", "--task-dir", "{task_dir}", "--config", "{config}"],
         "script": "runner/agent_worker.ts",  # 相对仓库根
         "python": None,  # 门禁子进程使用的 Python 解释器；None → sys.executable
     },
@@ -245,7 +247,12 @@ class Config:
         return merged
 
     def compose_project(self, task_id: str) -> str:
-        return f"{self.get('docker.compose_project_prefix', 'cf-')}{task_id}"
+        """compose 项目名 = ``docker.compose_project_prefix`` + task_id（共享约定 7）。
+
+        唯一实现在 ``gates.common.docker_project_name``：小写化、非法字符替换、长度上限，与门禁的 ``TaskContext.project``
+        完全一致；runner 的 factory_guard 只校验项目名包含 task_id（大小写不敏感）。
+        """
+        return docker_project_name(str(self.get("docker.compose_project_prefix", "cf-") or "cf-"), task_id)
 
     @property
     def build_timeout_sec(self) -> float:

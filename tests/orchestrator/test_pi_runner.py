@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import shutil
 import sys
 import textwrap
 from pathlib import Path
@@ -197,3 +198,37 @@ async def test_api_key_never_written_under_task_dir_but_passed_via_env(config: C
     # 未配置密钥时不下发
     config.data["models"]["api_key"] = None
     assert "CYBER_FACTORY_API_KEY" not in PiWorker(config, AgentType.ANALYZER, task_dir, command=[sys.executable, str(script), str(dump)]).worker_env() or not PiWorker(config, AgentType.ANALYZER, task_dir, command=[sys.executable, str(script), str(dump)]).api_key()
+
+
+# ---------------------------------------------------------------- 启动命令模板与 node_flags
+
+
+def _fake_node_version(monkeypatch: pytest.MonkeyPatch, version: str) -> None:
+    from orchestrator import pi_runner
+
+    pi_runner.PiWorker._NODE_FLAGS_CACHE.clear()
+
+    class _R:
+        stdout = f"v{version}\n"
+
+    monkeypatch.setattr(pi_runner.subprocess, "run", lambda *a, **k: _R())
+
+
+@pytest.mark.parametrize("version,flags", [("22.18.0", []), ("26.13.1", []), ("22.17.0", ["--import", "tsx"]), ("20.11.1", ["--import", "tsx"])])
+def test_runner_command_template_applies_node_flags(config: Config, monkeypatch: pytest.MonkeyPatch, version: str, flags: list[str]) -> None:
+    """缺省 runner.command 含 {node_flags}：Node < 22.18 渲染为 --import tsx，否则该参数被去掉而不是留下空参数。"""
+    from orchestrator import pi_runner
+
+    _fake_node_version(monkeypatch, version)
+    w = pi_runner.PiWorker(config, AgentType.BUILDER, config.work_dir / "CVE-X")
+    script = str(config.repo_root / "runner" / "agent_worker.ts")
+    node = shutil.which("node") or "node"
+    assert w.command == ["node", *flags, script, "--agent", "builder", "--task-dir", str(config.work_dir / "CVE-X"), "--config", str(w.worker_config_path)]
+    assert "" not in w.command
+    # 用户自定义模板没有 {node_flags} 时，旧版 Node 仍然自动补 --import tsx（放在脚本路径之前）
+    config.data["runner"]["command"] = ["node", "{script}", "--agent", "{agent}"]
+    w2 = pi_runner.PiWorker(config, AgentType.BUILDER, config.work_dir / "CVE-X")
+    assert w2.command == ["node", *flags, script, "--agent", "builder"]
+    config.data["runner"]["command"] = []
+    w3 = pi_runner.PiWorker(config, AgentType.BUILDER, config.work_dir / "CVE-X")
+    assert w3.command[: 1 + len(flags)] == [node, *flags] and w3.command[1 + len(flags)] == script  # 回退路径用 which 解析的 node

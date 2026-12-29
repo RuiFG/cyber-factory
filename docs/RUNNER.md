@@ -81,7 +81,8 @@ Worker ──▶ {"type":"settled","status":"continue|pause|error","res_xml":"<p
 - `thinking`：`off | minimal | low | medium | high | xhigh | max`，缺省交给 SDK 默认值。
 - `proxy`：写入 `HTTP_PROXY` / `HTTPS_PROXY` 并给全局 fetch 装上 undici `EnvHttpProxyAgent`（模型调用与 web 工具都走代理）。
 - `web_search_url`：提供方模板，`{query}` 会被 URL 编码后替换。
-- `task_id`：覆盖 docker 作用域校验使用的 id（默认取 `--task-dir` 的目录名）。
+- `task_id`：覆盖 docker 作用域校验使用的 id（默认取 `--task-dir` 的目录名）。编排器写入的是 `state.json` 当前的 task_id
+  （Stage 2 之前为 CVE 编号，之后为 `cf-…--base--s<seed>`），与编排器发给 agent 的 compose 项目名同源。
 - `allowed_outside_paths`：bash 路径规则 3 额外放行的目录（绝对路径），例如编排器挂给 agent 的仓库级模板目录。
 - 凭据（§11：模型凭据不得写入工作目录）按以下优先级解析，config 文件里**不要**写 `api_key`：
   1. `config.api_key`（仍兼容，优先级最高）；
@@ -103,7 +104,9 @@ line = await proc.stdout.readline()          # ready / event / settled ...
 ```
 
 Node ≥ 22.18 可直接运行 `.ts`（原生类型剥离）；更旧的 Node 用 `node --import tsx runner/agent_worker.ts …`
-并在 `runner/` 下先 `npm install`。会话构造要点：系统提示词 = `agents/<agent>.md` 全文；`DefaultResourceLoader`
+并在 `runner/` 下先 `npm install`。编排器侧由 `runner.command` 模板的 `{node_flags}` 占位符实现：`PiWorker.node_flags()` 探测
+`node --version`，低于 22.18 时把 `{node_flags}` 展开为两个参数 `--import tsx`，否则去掉该参数（不会留下空参数）；
+用户自定义模板没有 `{node_flags}` 时，编排器仍会在脚本路径前补上 `--import tsx`。会话构造要点：系统提示词 = `agents/<agent>.md` 全文；`DefaultResourceLoader`
 关闭用户级扩展 / skills / 提示词模板 / 上下文文件 / 主题 / `APPEND_SYSTEM.md`；设置用 `SettingsManager.inMemory()`，
 不读用户的 `settings.json`；只挂 `factory_guard` 一个 inline extension；`SessionManager.inMemory(taskDir)`。
 
@@ -196,8 +199,10 @@ node runner/scripts/smoke.ts --agent judger --task-dir <dir> --config <cfg.json>
 
 - `prompts_dir` 请传绝对路径（或以仓库根为 cwd 启动 worker）；提示词文件名固定为 `agents/<agent>.md`。
 - 提示词里的模板引用一律指向题内副本 `.factory/templates/harbor_task/…` 与 `.factory/templates/noop.sh`（Intake 阶段复制）。
-- compose 项目名 `<project>` = `docker.compose_project_prefix`（默认 `cf-`）+ `task_id`，与门禁脚本一致；提示词要求 agent 以
-  编排器本轮提示给出的项目名为准，没有给出时读 `.factory/state.json` 的 `task_id` 再加前缀。guard 只要求项目名包含 `task_id`，
+- compose 项目名 `<project>` = `gates.common.docker_project_name(docker.compose_project_prefix, task_id)`（全仓库唯一实现：
+  小写化、`[^a-z0-9_-]` 替换为 `-`、首字符为数字时补 `cf-`、≤ 120 字符；Stage 2 之前 task_id 为 CVE 编号，如 `cf-cve-2025-3248`）。
+  编排器提示、门禁（`TaskContext.project`）与编排器清理三处一致；提示词要求 agent 以编排器本轮提示给出的项目名为准，
+  没有给出时读 `.factory/state.json` 的 `task_id` 再加前缀。guard 只要求项目名包含 `task_id`（大小写不敏感），
   但用别的名字会与门禁各起一套容器。
 - `/solution`、`/tests`、`/logs/verifier`、`/workspace` 是容器内路径，提示词一律写成 `docker compose -p <project> exec main …` 的形式；
   在宿主上直接执行会被目录外路径规则拦截。

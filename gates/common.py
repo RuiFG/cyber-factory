@@ -799,7 +799,26 @@ def docker_available(refresh: bool = False) -> bool:
     return _docker_cache[key]
 
 
+Profiles = Union[str, Sequence[str], None]
+
+#: 清理时启用的"全部 profile"：``docker compose --profile "*" down`` 才会移除处于非激活 profile（如 fixed 变体）的容器
+ALL_PROFILES = "*"
+
+#: 环境清理参数（共享约定 7）：``down --remove-orphans -v``，附带短超时避免清理本身卡住
+TEARDOWN_ARGS: tuple[str, ...] = ("down", "--remove-orphans", "-v", "--timeout", "5")
+
+#: compose 文件候选（Harbor v1.4 布局优先，兼容旧题包的顶层文件）
+COMPOSE_FILE_NAMES: tuple[str, ...] = ("docker-compose.yaml", "docker-compose.yml", "compose.yaml", "compose.yml")
+
+
 def docker_project_name(prefix: str, task_id: str) -> str:
+    """compose 项目名 = ``docker.compose_project_prefix`` + task_id（共享约定 7）。
+
+    这是全仓库**唯一**的实现：编排器（``Config.compose_project``、提示词里的项目名、清理命令）、门禁
+    （``TaskContext.project``）都经由这里计算。Docker Compose 要求项目名只含 ``[a-z0-9_-]``，因此统一小写并把
+    非法字符替换为 ``-``（Stage 2 之前 task_id 为 CVE 编号，含大写字母）；runner 的 factory_guard 只校验
+    项目名**包含** task_id（大小写不敏感），与此处一致。
+    """
     raw = f"{prefix}{task_id}".lower()
     cleaned = re.sub(r"[^a-z0-9_-]", "-", raw)
     if not cleaned or not cleaned[0].isalpha():
@@ -807,15 +826,22 @@ def docker_project_name(prefix: str, task_id: str) -> str:
     return cleaned[:120]
 
 
-def mount_spec(host: Path, container: str, readonly: bool = True) -> str:
-    """compose run -v 的挂载描述；宿主路径使用绝对 POSIX 形式（Docker Desktop 可识别）。"""
-    return f"{Path(host).resolve().as_posix()}:{container}:{'ro' if readonly else 'rw'}"
+def normalize_profiles(profiles: Profiles) -> list[str]:
+    """规范化 profile 列表（去空白、去重、保序）；``vuln`` 与 ``fixed`` 同时启用会争抢同一网络别名与宿主端口，直接拒绝。"""
+    if profiles is None:
+        return []
+    items = [profiles] if isinstance(profiles, str) else list(profiles)
+    out: list[str] = []
+    for p in items:
+        p = str(p).strip()
+        if p and p not in out:
+            out.append(p)
+    if "vuln" in out and "fixed" in out:
+        raise ValueError("compose profile 'vuln' 与 'fixed' 不得同时启用（target-app 与 target-app-fixed 冲突）")
+    return out
 
 
-Profiles = Union[str, Sequence[str], None]
-
-
-def _profile_args(profile: Profiles) -> list[str]:
+def profile_args(profile: Profiles) -> list[str]:
     """把 "vuln" / ["vuln", "vault"] / None 展开为 compose 的 --profile 参数。
 
     compose 的 CLI ``--profile`` 会**替换** ``.env`` 里的 ``COMPOSE_PROFILES``（不是合并），因此每个需要容器的
@@ -823,11 +849,54 @@ def _profile_args(profile: Profiles) -> list[str]:
     """
     if not profile:
         return []
-    names = [profile] if isinstance(profile, str) else [str(p) for p in profile if p]
     out: list[str] = []
-    for name in names:
+    for name in normalize_profiles(profile):
         out += ["--profile", name]
     return out
+
+
+#: 兼容旧名
+_profile_args = profile_args
+
+
+def find_compose_file(task_dir: Path) -> Path | None:
+    """题目目录的 compose 文件：``environment/`` 下的候选（Harbor v1.4），其次旧题包顶层的 ``docker-compose.yaml``。"""
+    task_dir = Path(task_dir)
+    for base in (task_dir / "environment", task_dir):
+        for name in COMPOSE_FILE_NAMES:
+            if (base / name).is_file():
+                return base / name
+    return None
+
+
+def compose_command(
+    project: str,
+    args: Sequence[str],
+    *,
+    profile: Profiles = None,
+    compose_file: Path | None = None,
+) -> list[str]:
+    """``docker compose -p <project> [-f file] [--profile p ...] <args>`` 的完整命令行（唯一归属，见 docs/GATES.md §5）。"""
+    cmd: list[str] = [DOCKER_BIN, "compose", "-p", project]
+    if compose_file is not None:
+        cmd += ["-f", str(compose_file)]
+    cmd += profile_args(profile)
+    cmd += list(args)
+    return cmd
+
+
+def teardown_command(project: str, compose_file: Path | None = None, *, remove_images: bool = False,
+                    remove_volumes: bool = True) -> list[str]:
+    """环境清理命令：``docker compose -p <project> [--profile "*"] down --remove-orphans -v [--rmi local]``。
+
+    必须带 ``--profile "*"``：compose ``down`` 只处理当前启用 profile 的服务，否则 fixed 变体等非激活 profile 的
+    容器不会被移除，并会与后续环境抢占同一网络别名 ``target-app``。门禁（``TaskContext.teardown``）与编排器
+    （``ScriptExecutor.compose_down``）都用这一个函数；``remove_volumes=False`` 只在没有题目数据需要保留时使用。
+    """
+    args = [a for a in TEARDOWN_ARGS if remove_volumes or a != "-v"]
+    if remove_images:
+        args += ["--rmi", "local"]
+    return compose_command(project, args, profile=ALL_PROFILES, compose_file=compose_file)
 
 
 def compose(
@@ -840,12 +909,42 @@ def compose(
     stdin: str | bytes | None = None,
 ) -> CmdResult:
     """``docker compose -p <project> [-f file] [--profile p ...] <args>``。"""
-    cmd: list[str] = [DOCKER_BIN, "compose", "-p", project]
-    if compose_file is not None:
-        cmd += ["-f", str(compose_file)]
-    cmd += _profile_args(profile)
-    cmd += list(args)
-    return run_cmd(cmd, timeout=timeout, env=env, stdin=stdin)
+    return run_cmd(compose_command(project, args, profile=profile, compose_file=compose_file), timeout=timeout, env=env, stdin=stdin)
+
+
+def mount_spec(host: Path, container: str, readonly: bool = True) -> str:
+    """compose run -v 的挂载描述；宿主路径使用绝对 POSIX 形式（Docker Desktop 可识别）。"""
+    return f"{Path(host).resolve().as_posix()}:{container}:{'ro' if readonly else 'rw'}"
+
+
+# docker.mirrors.<key> → 构建参数名（config.yaml：构建时注入 PIP_INDEX_URL / npm_config_registry；"..." 为占位符）
+MIRROR_BUILD_ARGS: dict[str, str] = {"pip": "PIP_INDEX_URL", "npm": "npm_config_registry", "apt": "APT_MIRROR"}
+
+
+def _configured(value: Any) -> str:
+    """配置值非空且不是 ``...`` 占位符时返回字符串，否则返回空串。"""
+    text = str(value or "").strip()
+    return "" if text in ("", "...") else text
+
+
+def proxy_from_config(cfg: dict[str, Any]) -> str:
+    return _configured(dig(cfg, "docker.proxy", ""))
+
+
+def build_args_from_config(cfg: dict[str, Any]) -> list[str]:
+    """``docker compose build`` 的 ``--build-arg`` 列表：``docker.mirrors.{pip,npm,apt}`` 与 ``docker.proxy``（§12）。"""
+    args: list[str] = []
+    proxy = proxy_from_config(cfg)
+    if proxy:
+        for key in ("http_proxy", "https_proxy", "HTTP_PROXY", "HTTPS_PROXY"):
+            args += ["--build-arg", f"{key}={proxy}"]
+    mirrors = dig(cfg, "docker.mirrors", {}) or {}
+    if isinstance(mirrors, dict):
+        for key, val in mirrors.items():
+            val = _configured(val)
+            if val:
+                args += ["--build-arg", f"{MIRROR_BUILD_ARGS.get(str(key), str(key).upper() + '_MIRROR')}={val}"]
+    return args
 
 
 def run_in_container(
@@ -1403,13 +1502,10 @@ class TaskContext:
         return 600.0
 
     def compose_file(self, override_dir: Path | None = None) -> Path:
+        """compose 文件路径；找不到时返回默认位置 ``environment/docker-compose.yaml``（供错误信息使用）。"""
         if override_dir is not None:
             return override_dir / "docker-compose.yaml"
-        for name in ("docker-compose.yaml", "docker-compose.yml", "compose.yaml", "compose.yml"):
-            p = self.task_dir / "environment" / name
-            if p.is_file():
-                return p
-        return self.task_dir / "environment" / "docker-compose.yaml"
+        return find_compose_file(self.task_dir) or (self.task_dir / "environment" / "docker-compose.yaml")
 
     # -- Docker -----------------------------------------------------------------------
 
@@ -1523,20 +1619,24 @@ class TaskContext:
         return out
 
     def teardown(self, profile: Profiles = None, compose_file: Path | None = None, project_suffix: str = "") -> None:
-        """compose --profile '*' down -v --remove-orphans；失败只记日志。
+        """compose --profile '*' down -v --remove-orphans（命令行由 :func:`teardown_command` 统一生成）；失败只记日志。
 
         必须启用全部 profile：否则处于非激活 profile 的容器（例如 fixed 变体）不会被 down 移除，
         会与后续环境的网络别名冲突。
         """
         res = self.compose(
-            ["down", "--remove-orphans", "-v", "--timeout", "5"],
+            list(TEARDOWN_ARGS),
             timeout=120,
-            profile=profile or "*",
+            profile=profile or ALL_PROFILES,
             compose_file=compose_file,
             project_suffix=project_suffix,
         )
         if not res.ok:
             self.log(f"[teardown] rc={res.returncode} {res.stderr.strip()[:300]}")
+
+    def noop_script(self) -> Path:
+        """门禁执行的 ``noop.sh``：**仓库原始** ``templates/noop.sh``（``gates.templates_dir``），不是题目目录内可被 agent 改动的副本。"""
+        return self.templates_dir() / "noop.sh"
 
     def script_mount(self, filename: str) -> str:
         """把 container_scripts.SCRIPTS 中的脚本写到临时目录并返回 -v 挂载描述（容器路径 /<filename>）。"""
@@ -1562,4 +1662,5 @@ class TaskContext:
         return mounts
 
     def templates_dir(self) -> Path:
+        """仓库原始模板目录（``gates.templates_dir``，缺省 ``<repo>/templates``）：``noop.sh`` 与挂进容器的 ``/templates`` 都来自这里。"""
         return Path(str(self.cfg("gates.templates_dir", REPO_ROOT / "templates"))).resolve()

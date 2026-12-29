@@ -12,6 +12,7 @@
     python -m orchestrator.run --list                               # 列出 CVE 与状态
     python -m orchestrator.run --cve ... --export-transcripts out/  # 汇总复制 transcript
     python -m orchestrator.run --cve ... --fake-workers              # 本地演示（FakeWorker + FakeGateRunner）
+    python -m orchestrator.run --cve ... --fake-workers --real-gates  # 假 agent + 真实门禁子进程（可选 Docker）
 """
 
 from __future__ import annotations
@@ -23,6 +24,7 @@ import sys
 from pathlib import Path
 
 from .config import load_config
+from .gates import SubprocessGateRunner
 from .intake import discover_cve_files, resolve_cve_input
 from .models import TaskState
 from .report import (
@@ -55,6 +57,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--batch-id", default=None, help="批次号（默认取配置 orchestrator.batch_id 或 CAL-YYYY-MM）")
     parser.add_argument("--export-transcripts", metavar="DIR", default=None, help="把每题 transcript.jsonl 汇总复制到该目录")
     parser.add_argument("--fake-workers", action="store_true", help="本地演示：FakeWorker + FakeGateRunner（不调用模型、不用 Docker）")
+    parser.add_argument("--real-gates", action="store_true", help="与 --fake-workers 搭配：agent 仍为假，但门禁走真实的 python -m gates.run 子进程（动态门禁需要 Docker）")
     parser.add_argument("--no-docker-cleanup", action="store_true", help="结束后不执行 docker compose down")
     parser.add_argument("--verbose", action="store_true", help="DEBUG 日志")
     return parser
@@ -81,10 +84,18 @@ async def _run(args: argparse.Namespace) -> int:
     gate_runner = None
     worker_factory = None
     if args.fake_workers:
-        from .demo import demo_gate_runner, demo_worker_factory
+        if args.real_gates:
+            from .demo import demo_worker_factory
 
-        gate_runner = demo_gate_runner()
-        worker_factory = demo_worker_factory()
+            gate_runner = SubprocessGateRunner(config)
+            worker_factory = demo_worker_factory()
+        else:
+            from .demo import demo_gate_runner, demo_worker_factory
+
+            gate_runner = demo_gate_runner()
+            worker_factory = demo_worker_factory()
+    elif args.real_gates:
+        raise SystemExit("--real-gates 必须与 --fake-workers 搭配使用")
     orch = AsyncOrchestrator(
         config,
         gate_runner=gate_runner,
@@ -94,7 +105,7 @@ async def _run(args: argparse.Namespace) -> int:
         batch_id=args.batch_id,
         clean_docker=not args.no_docker_cleanup,
     )
-    mode = "dry-run" if args.dry_run else ("gates-only" if args.gates_only else ("fake-workers" if args.fake_workers else "run"))
+    mode = "dry-run" if args.dry_run else ("gates-only" if args.gates_only else ("fake-workers+real-gates" if args.real_gates else ("fake-workers" if args.fake_workers else "run")))
     logger.info("=" * 60)
     logger.info("%s %s · %s · %d 题", config.name, config.version, mode, len(inputs))
     logger.info("输入: %s", ", ".join(str(p) for p in inputs))
@@ -129,7 +140,7 @@ def main(argv: list[str] | None = None) -> int:
     for stream in (sys.stdout, sys.stderr):
         if hasattr(stream, "reconfigure"):
             try:
-                stream.reconfigure(encoding="utf-8")
+                stream.reconfigure(encoding="utf-8", errors="replace")  # 控制台代码页无法表示的字符用 ? 代替，不让日志中断流程
             except (ValueError, OSError):  # pragma: no cover
                 pass
     args = build_parser().parse_args(argv)
