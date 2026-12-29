@@ -1,0 +1,13 @@
+{
+  "route_prefix": "__CF_ROUTE_PREFIX__",
+  "base_url": "__CF_BASE_URL__",
+  "health_path": "/__CF_HEALTH_PATH__",
+  "reset_path": "/__CF_RESET_PATH__",
+  "login_endpoint": "__CF_LOGIN_ENDPOINT__",
+  "username": "__CF_LOW_PRIV_USERNAME__",
+  "password": "__CF_LOW_PRIV_PASSWORD__",
+  "portal_name": "__CF_PORTAL_NAME__",
+  "industry": "__CF_INDUSTRY_EN__",
+  "hardening_level": "__CF_HARDENING_LEVEL__",
+  "seed": __CF_SEED__
+}
