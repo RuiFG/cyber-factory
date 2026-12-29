@@ -99,7 +99,7 @@ def test_cli_list_and_fake_workers_end_to_end(tmp_path: Path, capsys):
     assert main(["--cve", "CVE-2025-3248", "--config", str(cfg_path), "--fake-workers", "--resume"]) == 0
 
 
-def test_cli_dry_run_without_gates_reports_undetermined(tmp_path: Path):
+def test_cli_dry_run_runs_real_gates_and_reports_research_defect(tmp_path: Path):
     repo = tmp_path / "repo"
     (repo / "original_cves_md").mkdir(parents=True)
     (repo / "original_cves_md" / "CVE-2025-3248.md").write_text("# CVE-2025-3248\n\nx\n", encoding="utf-8")
@@ -108,7 +108,9 @@ def test_cli_dry_run_without_gates_reports_undetermined(tmp_path: Path):
     code = main(["--cve", "CVE-2025-3248", "--config", str(cfg_path), "--dry-run"])
     assert code == 0  # 没有 failed 任务
     state = json.loads((repo / "work" / "CVE-2025-3248" / ".factory" / "state.json").read_text(encoding="utf-8"))
-    assert state["state"] == "intake" and state["gate_results"]["check_research"]["exit_code"] == 2
+    # gates/ 已并入仓库：dry-run 会真实运行 check_research。仅有 Intake 产物的工作目录缺少 5 份研究文档，
+    # 属于发现缺陷（退出码 1），而不是"模块缺失"的无法判定（退出码 2，见 test_gate_runner.py）。
+    assert state["state"] == "intake" and state["gate_results"]["check_research"]["exit_code"] == 1
 
 
 def test_cli_exit_code_ignores_skipped(tmp_path: Path):
