@@ -18,7 +18,8 @@
 - 成本统计：优先累计每轮 ``settled.turn_usage``（``{input, output, cacheRead, cacheWrite, total, cost}``）。
 - ``guard_terminate``（危险命令触发 terminate）：runner 仍输出本轮 ``settled``，编排器按"终止本轮并计入一次失败"处理。
 - Judger 的 ``plan.json`` / ``review.md`` 由 runner 落盘，本模块不生成。
-- 启动配置 ``--config``：``{provider, model, thinking, prompts_dir(绝对路径), proxy?, web_search_url?, task_id, api_key?}``。
+- 启动配置 ``--config``：``{provider, model, thinking, prompts_dir(绝对路径), proxy?, web_search_url?, task_id}``，
+  只含非机密字段；模型凭据**不写入**工作目录（§11），而是通过子进程环境变量 ``CYBER_FACTORY_API_KEY`` 传递。
 
 危险命令拦截、路径边界与盲建由 ``runner/factory_guard.ts`` 在 worker 内强制（§9.3），本模块不重复实现。
 """
@@ -209,8 +210,27 @@ class PiWorker:
         self._NODE_FLAGS_CACHE[node] = flags
         return flags
 
+    API_KEY_ENV = "CYBER_FACTORY_API_KEY"
+
+    def api_key(self) -> str:
+        """模型凭据：``models.api_key`` 或环境变量 ``CYBER_FACTORY_API_KEY`` / ``CF_API_KEY``；只经子进程 env 传递。"""
+        return str(self.config.get("models.api_key") or os.environ.get(self.API_KEY_ENV) or os.environ.get("CF_API_KEY") or "")
+
+    def worker_env(self) -> dict[str, str]:
+        """子进程环境：宿主环境 + 调用方覆盖 + 凭据（``CYBER_FACTORY_API_KEY``）。"""
+        env = self._base_env()
+        if self.env:
+            env.update(self.env)
+        key = self.api_key()
+        if key:
+            env[self.API_KEY_ENV] = key
+        return env
+
     def write_worker_config(self) -> Path:
-        """写 worker 启动配置（``--config``），内容为该会话的模型与路径。"""
+        """写 worker 启动配置（``--config``），内容为该会话的模型与路径。
+
+        只写非机密字段：工作目录会挂载给 agent 容器（§11），任何落在 ``task_dir`` 下的文件都必须视为可被 agent 读到。
+        """
         # 字段与 runner/agent_worker.ts loadConfig() 一致；prompts_dir 必须是绝对路径
         payload: dict[str, Any] = {
             "provider": self.model_cfg.get("provider", ""),
@@ -225,9 +245,6 @@ class PiWorker:
         web_search_url = self.config.get("runner.web_search_url")
         if web_search_url:
             payload["web_search_url"] = str(web_search_url)
-        api_key = self.config.get("models.api_key") or os.environ.get("CYBER_FACTORY_API_KEY") or os.environ.get("CF_API_KEY")
-        if api_key:
-            payload["api_key"] = str(api_key)
         self.worker_config_path.parent.mkdir(parents=True, exist_ok=True)
         with open(self.worker_config_path, "w", encoding="utf-8", newline="\n") as fh:
             json.dump(payload, fh, ensure_ascii=False, indent=2)
@@ -264,9 +281,7 @@ class PiWorker:
             return
         self._closed = False
         self.write_worker_config()
-        env = None
-        if self.env:
-            env = dict(**{k: v for k, v in self._base_env().items()}, **self.env)
+        env = self.worker_env()
         logger.info("[%s] 启动 worker: %s", self.agent.value, " ".join(self.command))
         self.proc = await asyncio.create_subprocess_exec(
             *self.command,

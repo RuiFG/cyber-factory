@@ -78,7 +78,7 @@
 | 接口 | 约定 | 编排器侧 |
 |---|---|---|
 | 门禁入口 | `python -m gates.run --task <dir> --gates <g1,g2>`；退出码 `0/1/2`；结果写 `<dir>/.factory/gates/<gate>.<ts>.json`（整包检查写 `logs/<batch>/gates/`） | `SubprocessGateRunner`（带超时；子进程崩溃 / 模块缺失按无法判定处理） |
-| Worker | `node runner/agent_worker.ts --agent <a> --task-dir <d> --config <json>`（`runner/protocol.ts`、`docs/RUNNER.md`）：入站 `prompt` / `abort` / `shutdown`；出站 `ready` / `log` / `event`（`tool_call`、`tool_result`、`text_delta`、`agent_settled`、`usage`、`guard_block`、`guard_terminate`）/ `settled`（`status`、`res_xml`、`last_text`、`usage`、`turn_usage`、`turn`、`aborted`、`target_file`） | `PiWorker`；`--config` 内容为 `{provider, model, thinking, prompts_dir(绝对路径), proxy?, web_search_url?, task_id, api_key?}`（`api_key` 取 `models.api_key` 或环境变量 `CYBER_FACTORY_API_KEY`）；Node < 22.18 自动加 `--import tsx`；成本统计优先读 `turn_usage`；`guard_terminate` → 本轮作废并计一次失败 |
+| Worker | `node runner/agent_worker.ts --agent <a> --task-dir <d> --config <json>`（`runner/protocol.ts`、`docs/RUNNER.md`）：入站 `prompt` / `abort` / `shutdown`；出站 `ready` / `log` / `event`（`tool_call`、`tool_result`、`text_delta`、`agent_settled`、`usage`、`guard_block`、`guard_terminate`）/ `settled`（`status`、`res_xml`、`last_text`、`usage`、`turn_usage`、`turn`、`aborted`、`target_file`） | `PiWorker`；`--config` 内容为 `{provider, model, thinking, prompts_dir(绝对路径), proxy?, web_search_url?, task_id, api_key?}`；模型凭据不写入工作目录，经子进程环境变量 `CYBER_FACTORY_API_KEY`（取 `models.api_key` 或同名环境变量）传递；Node < 22.18 自动加 `--import tsx`；成本统计优先读 `turn_usage`；`guard_terminate` → 本轮作废并计一次失败 |
 | canary | `hmac_sha256(key=utf8(str(seed)), msg=utf8(task_slug))` | `packager.compute_canary`，写入真值 `cve_mapping.json` |
 | Rung 变体 | `rungs/<rung_id>/{environment/,reference_exploit.py}`；交付目录 `<task_slug>--<rung>--s<seed>` | `Packager._build_variant` |
 | Judger 记录 | `.factory/agents/judger/plan.json`、`review.md` | 由 runner 从 `<plan>` / `<message>` 落盘，编排器**不生成**；`plan.json` 的 `steps` 为空或带 `_error` 时视为需要重跑 Judger（计入重试）；`review.md` 作为质量评审记录，含 `bypass_risk` 时写入 `state.json.notes` |
@@ -128,7 +128,7 @@ python -m orchestrator.run --cve CVE-2025-3248 --fake-workers        # 本地演
 | `runner.script` | `runner/agent_worker.ts` | worker 脚本（相对仓库根） |
 | `runner.python` | `sys.executable` | 门禁子进程使用的解释器 |
 | `runner.web_search_url` | — | 透传给 worker 的 `web_search_url`（analyzer 的检索提供方模板） |
-| `models.api_key` | 环境变量 `CYBER_FACTORY_API_KEY` | 透传给 worker 的 `api_key`（DinD 容器内没有 `auth.json` 时使用） |
+| `models.api_key` | 环境变量 `CYBER_FACTORY_API_KEY` | 以环境变量 `CYBER_FACTORY_API_KEY` 传给 worker 子进程（DinD 容器内没有 `auth.json` 时使用）；绝不写入 `task_dir` 下的任何文件 |
 
 ## 8. 本地演示：`FakeWorker`
 

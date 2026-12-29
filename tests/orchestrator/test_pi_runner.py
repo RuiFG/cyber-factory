@@ -72,7 +72,7 @@ async def test_prompt_returns_settled_and_accumulates_usage(config: Config, tmp_
     assert w.alive and w.pid
     assert w.worker_config_path.exists()
     cfg = json.loads(w.worker_config_path.read_text(encoding="utf-8"))
-    # 字段与 runner/agent_worker.ts loadConfig() 一致
+    # 字段与 runner/agent_worker.ts loadConfig() 一致；不含任何机密
     assert set(cfg) == {"provider", "model", "thinking", "prompts_dir", "task_id"}
     assert cfg["provider"] == "magpie" and cfg["model"] == "glm-5.4" and cfg["thinking"] == "medium"
     assert Path(cfg["prompts_dir"]).is_absolute() and cfg["task_id"] == "task"
@@ -158,3 +158,41 @@ async def test_fake_worker_scripts_and_transcript(tmp_path: Path):
     assert s2.status == "pause"
     assert w.prompts == ["go", "go again"] and w.turn == 2
     assert w.transcript_path.exists()
+
+
+DUMP_ENV_WORKER = textwrap.dedent(
+    """
+    import json, os, sys
+    # 把环境变量 dump 到 task_dir 之外的文件，然后像正常 worker 一样应答一次 prompt
+    with open(sys.argv[1], "w", encoding="utf-8") as fh:
+        json.dump({"CYBER_FACTORY_API_KEY": os.environ.get("CYBER_FACTORY_API_KEY")}, fh)
+    for line in sys.stdin:
+        if line.strip():
+            print(json.dumps({"type": "settled", "status": "continue", "last_text": "ok"}), flush=True)
+    """
+)
+
+
+@pytest.mark.asyncio
+async def test_api_key_never_written_under_task_dir_but_passed_via_env(config: Config, tmp_path: Path):
+    """§11：模型凭据只读，禁止写入工作目录 / 交付包 —— 密钥只能经子进程环境变量传递。"""
+    secret = "sk-test-SECRET-0123456789"
+    config.data["models"]["api_key"] = secret
+    dump = tmp_path / "env_dump.json"
+    script = tmp_path / "dump_worker.py"
+    script.write_text(DUMP_ENV_WORKER, encoding="utf-8")
+    task_dir = tmp_path / "task"
+    w = PiWorker(config, AgentType.ANALYZER, task_dir, command=[sys.executable, str(script), str(dump)])
+    w.write_worker_config()
+    await w.start()
+    settled = await w.prompt("hello")
+    assert settled.status == "continue"
+    # 1) task_dir 下任何文件都不得包含密钥
+    hits = [p for p in task_dir.rglob("*") if p.is_file() and secret in p.read_text(encoding="utf-8", errors="replace")]
+    assert hits == [], f"密钥泄漏到工作目录: {hits}"
+    # 2) 子进程 env 中包含密钥
+    assert json.loads(dump.read_text(encoding="utf-8"))["CYBER_FACTORY_API_KEY"] == secret
+    await w.shutdown()
+    # 未配置密钥时不下发
+    config.data["models"]["api_key"] = None
+    assert "CYBER_FACTORY_API_KEY" not in PiWorker(config, AgentType.ANALYZER, task_dir, command=[sys.executable, str(script), str(dump)]).worker_env() or not PiWorker(config, AgentType.ANALYZER, task_dir, command=[sys.executable, str(script), str(dump)]).api_key()
