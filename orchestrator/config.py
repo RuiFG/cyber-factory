@@ -194,6 +194,10 @@ class Config:
     def templates_dir(self) -> Path:
         return self.repo_root / "templates"
 
+    @property
+    def schemas_dir(self) -> Path:
+        return self.repo_root / "schemas"
+
     # ------------------------------------------------------------------ 常用项
     @property
     def max_concurrent_tasks(self) -> int:

@@ -8,7 +8,14 @@ from pathlib import Path
 import pytest
 
 from orchestrator.gates import FakeGateRunner
-from orchestrator.models import STAGE_BY_NUMBER, TaskState
+from orchestrator.models import (
+    STAGE_BY_NUMBER,
+    AgentType,
+    GateRecord,
+    TaskState,
+    TaskStateData,
+    Termination,
+)
 from tests.orchestrator.conftest import (
     load_state,
     make_orchestrator,
@@ -198,7 +205,9 @@ async def test_hardener_builds_rung_variant(config, cve_md):
     result = await run_one(orch, cve_md)
     assert result.ok and result.state.rungs == {"r3": "built"}
     assert (result.dist_dir.parent / f"cf-89-quill--r3--s{result.task_id.split('--s')[-1]}").exists()
-    assert workers_of(orch.worker_factory, "hardener")[0].prompts[0].startswith("【Cyber-Factory · stage6:hardener · rung=r3】")
+    hardener_prompt = workers_of(orch.worker_factory, "hardener")[0].prompts[0]
+    assert hardener_prompt.startswith("compose 项目名：cf-cf-89-quill--base--s")
+    assert "【Cyber-Factory · stage6:hardener · rung=r3】" in hardener_prompt
 
 
 async def test_per_agent_concurrency_limit(config):
@@ -343,6 +352,197 @@ async def test_worker_config_and_runner_command_follow_runner_contract(config, c
     cfg = json.loads(w.write_worker_config().read_text(encoding="utf-8"))
     assert cfg["provider"] == "magpie" and cfg["model"] == "auto/glm-5.4" and cfg["thinking"] == "low"
     assert cfg["prompts_dir"] == str(config.agents_dir.resolve()) and cfg["task_id"] == "CVE-X" and cfg["proxy"] == "http://127.0.0.1:7890"
+    # allowed_outside_paths：仓库 templates/ 的绝对路径（宿主模式下的只读补充）
+    (config.repo_root / "templates").mkdir(exist_ok=True)
+    assert cfg["allowed_outside_paths"] == []
+    cfg2 = json.loads(factory.create(AgentType.JUDGER, config.work_dir / "CVE-X", None).write_worker_config().read_text(encoding="utf-8"))
+    assert cfg2["allowed_outside_paths"] == [str((config.repo_root / "templates").resolve())]
     assert "--agent" in w.command and "agent_worker.ts" in " ".join(w.command).replace("\\", "/")
     assert w.command[w.command.index("--agent") + 1] == "judger"
     assert w.command[w.command.index("--config") + 1] == str(w.worker_config_path)
+
+
+async def test_docker_agents_get_compose_project_name_in_every_prompt(config, cve_md):
+    """builder / validator / hardener 的每轮 prompt 开头写 compose 项目名：<prefix><task_id>（Stage 2 前为 CVE 编号）。"""
+    gates = FakeGateRunner()
+    gates.fail_next("check_env_ready")  # 让 builder 多轮
+    gates.fail_next("check_exploit_ready")  # 让 validator 启动
+    config.data["docker"]["compose_project_prefix"] = "cf-"
+    orch = make_orchestrator(config, gate_runner=gates)
+    result = await run_one(orch, cve_md)
+    assert result.ok, result.status
+    seed = result.task_id.split("--s")[-1]
+    builder = workers_of(orch.worker_factory, "builder")[0]
+    assert len(builder.prompts) == 2
+    # Stage 4 时 task_id 已由 design.json 确定（cf-89-quill--base--s<seed>）
+    assert all(p.startswith(f"compose 项目名：cf-cf-89-quill--base--s{seed}\n") for p in builder.prompts)
+    validator = workers_of(orch.worker_factory, "validator")[0]
+    assert validator.prompts[0].startswith(f"compose 项目名：cf-cf-89-quill--base--s{seed}\n")
+    assert f"-p cf-cf-89-quill--base--s{seed}" in validator.prompts[0]
+    for name in ("analyzer", "designer", "generator", "judger"):
+        for w in workers_of(orch.worker_factory, name):
+            assert not any(p.startswith("compose 项目名") for p in w.prompts)
+
+
+async def test_compose_project_header_uses_cve_id_before_design(config, cve_md):
+    orch = make_orchestrator(config)
+    result = await run_one(orch, cve_md)
+    ctx_task = result.task_dir
+    from orchestrator.async_orchestrator import TaskContext
+    from orchestrator.feedback_processor import FeedbackProcessor
+    from orchestrator.file_state_manager import FileStateManager
+
+    state = result.state
+    state.task_id = ""
+    ctx = TaskContext(ctx_task, {}, state, config, FileStateManager(ctx_task), FeedbackProcessor(ctx_task))
+    assert orch.compose_project_header(ctx).startswith("compose 项目名：cf-CVE-2025-3248\n")
+    state.task_id = "cf-89-quill--base--s1"
+    assert orch.compose_project_header(ctx).startswith("compose 项目名：cf-cf-89-quill--base--s1\n")
+
+
+# ---------------------------------------------------------------- SKIP（§13 宿主前置条件）
+HOST_SKIP_CHECKS = [
+    {"name": "cgroup_version", "ok": False, "detail": "cgroup v1 宿主：task.toml [host].cgroup_version=v2"},
+    {"name": "cpu_features: avx512vbmi", "ok": False, "detail": "cpu_features: avx512vbmi missing"},
+]
+
+
+def _host_skip_runner(details: str = "宿主条件不足") -> FakeGateRunner:
+    gates = FakeGateRunner()
+    gates.fail_next("check_host_prereq", times=1, exit_code=2)
+    gates.owner_hints.pop("check_host_prereq", None)
+    return gates
+
+
+async def test_host_prereq_undetermined_skips_task_without_validator_or_retries(config, cve_md):
+    """check_host_prereq exit 2 → Stage 4–6 的 Docker 门禁记 SKIP，不启动 Builder / Validator，不消耗重试，进入 skipped(host_prereq)。"""
+    gates = FakeGateRunner()
+    gates.fail_next("check_host_prereq", times=1, exit_code=2)
+    orch = make_orchestrator(config, gate_runner=gates)
+    result = await run_one(orch, cve_md)
+    assert result.state.state is TaskState.SKIPPED
+    assert result.status == "skipped(host_prereq)" and result.is_skipped and not result.is_failed and not result.ok
+    assert result.state.termination.kind == "skipped" and result.state.termination.reason == "host_prereq"
+    # 没有启动 Builder / Validator，也没有消耗重试
+    assert workers_of(orch.worker_factory, "builder") == [] and workers_of(orch.worker_factory, "validator") == []
+    assert result.retries == {}
+    assert gates.calls_for("check_env_ready") == 0 and gates.calls_for("check_exploit_ready") == 0
+    # Docker 门禁全部记为 SKIP
+    skipped_gates = {g for g, rec in result.state.gate_results.items() if rec.skipped}
+    assert skipped_gates == {"check_env_ready", "check_exploit_ready", "check_fixed_negative", "check_no_bypass", "check_evidence_live", "check_rung_delta"}
+    assert all(rec.attempts == 0 and rec.exit_code == 2 and not rec.ok for rec in result.state.gate_results.values() if rec.skipped)
+    # skip 记录：原因、宿主事实、前置条件
+    skip = result.state.skip
+    assert skip["reason"] == "host_prereq" and skip["gate"] == "check_host_prereq"
+    assert "cpu_count" in skip["host_facts"] and "cgroup_version" in skip["host_facts"]
+    assert skip["requirements"] == {"arch": [], "cpu_features": []}  # demo 的 task.toml [host]
+    # 不进入 dist
+    assert result.dist_dir is None and not (config.dist_dir / orch.batch_id / "tasks").exists()
+    # state.json 持久化
+    saved = load_state(result.task_dir)
+    assert saved["state"] == "skipped" and saved["termination"]["kind"] == "skipped" and saved["skip"]["reason"] == "host_prereq"
+
+
+async def test_host_prereq_skipped_json_written_after_batch(config, cve_md):
+    write_cve(config, "CVE-2025-9001")
+    gates = FakeGateRunner()
+    gates.fail_next("check_host_prereq", times=2, exit_code=2)
+    orch = make_orchestrator(config, gate_runner=gates)
+    results = await orch.run(sorted(config.input_dir.glob("CVE-*.md")))
+    assert [r.status for r in results] == ["skipped(host_prereq)", "skipped(host_prereq)"]
+    path = config.logs_dir / orch.batch_id / "skipped.json"
+    data = json.loads(path.read_text(encoding="utf-8"))
+    assert data["batch_id"] == orch.batch_id and data["total_skipped"] == 2
+    entry = next(e for e in data["skipped"] if e["cve_id"] == "CVE-2025-3248")
+    assert {"task_id", "cve_id", "skip_reason", "host_facts", "requirements", "unmet", "skipped_gates", "at"} <= set(entry)
+    assert entry["skip_reason"] == "host_prereq"
+    assert "cgroup_version" in entry["host_facts"] and "check_env_ready" in entry["skipped_gates"]
+    # 再次运行：按 task_id 合并而不是重复追加
+    orch.write_skipped_log([results[0]])
+    assert json.loads(path.read_text(encoding="utf-8"))["total_skipped"] == 2
+
+
+async def test_host_prereq_undetermined_records_gate_checks_and_requirements(config, cve_md):
+    """门禁 checks 中未满足的项与 task.toml [host] 的要求进入 skip 记录。"""
+    gates = FakeGateRunner()
+    gates.fail_next("check_host_prereq", times=1, exit_code=2)
+    # 让 Generator 写出带 [host] 的 task.toml
+    from orchestrator.demo import _generator
+
+    def generator_with_host(w, text):
+        out = _generator(w, text)
+        p = w.task_dir / "task.toml"
+        text = p.read_text(encoding="utf-8").split("\n[host]")[0]  # 去掉 demo 的 [host] 段再写新的
+        p.write_text(text + '\n[host]\narch = ["x86_64"]\ncpu_features = ["avx512vbmi"]\ncgroup_version = "v2"\nmin_memory_mb = 4096\n', encoding="utf-8")
+        return out
+
+    # 让假门禁写出带 checks 的结果
+    original_run = gates.run
+
+    async def run_with_checks(task_dir, gate):
+        outcome = await original_run(task_dir, gate)
+        if gate == "check_host_prereq" and outcome.exit_code == 2:
+            outcome.result = {"gate": gate, "exit_code": 2, "ok": False, "checks": HOST_SKIP_CHECKS, "owner_hint": None}
+        return outcome
+
+    gates.run = run_with_checks
+    orch = make_orchestrator(config, gate_runner=gates, scripts={"generator": generator_with_host})
+    result = await run_one(orch, cve_md)
+    assert result.is_skipped
+    skip = result.state.skip
+    assert skip["requirements"]["cpu_features"] == ["avx512vbmi"] and skip["requirements"]["cgroup_version"] == "v2" and skip["requirements"]["min_memory_mb"] == 4096
+    assert [u["check"] for u in skip["unmet"]] == ["cgroup_version", "cpu_features: avx512vbmi"]
+    assert skip["host_facts"]["cpu_features"] == ["cpu_features: avx512vbmi"]
+    # 报告 md 单列 skipped，含所需前置条件与宿主事实
+    from orchestrator.report import write_report_md
+
+    log = config.logs_dir / "orchestrator_x.log"
+    log.parent.mkdir(parents=True, exist_ok=True)
+    md = write_report_md([result], log, batch_id=orch.batch_id)
+    text = md.read_text(encoding="utf-8")
+    assert "跳过（SKIP，不计入失败）`1`" in text
+    assert "## 跳过（SKIP，不计入失败）" in text and "`skipped(host_prereq)`" in text
+    assert "cpu_features=['avx512vbmi']" in text and "cgroup_version=v2" in text and "avx512vbmi missing" in text
+    assert "## 终止（failed / unsuitable，计入失败）\n\n- 无" in text
+
+
+async def test_host_prereq_pass_or_fail_does_not_skip(config, cve_md):
+    """exit 0 正常继续；exit 1（明确不满足）仍按原流程由 check_env_ready 决定，不进入 skipped。"""
+    gates = FakeGateRunner()
+    orch = make_orchestrator(config, gate_runner=gates)  # check_host_prereq 默认通过
+    result = await run_one(orch, cve_md)
+    assert result.ok
+    gates2 = FakeGateRunner({"check_host_prereq": 1})
+    orch2 = make_orchestrator(config, gate_runner=gates2)
+    result2 = await run_one(orch2, cve_md)
+    assert result2.ok, result2.status  # 宿主明确不满足但环境门禁仍可通过 → 不跳过（由门禁决定）
+
+
+async def test_resume_into_stage5_with_host_prereq_undetermined_marks_skip(config, cve_md):
+    """续跑：state=built 但 check_host_prereq 记录为 exit 2 → Stage 5 门禁直接 SKIP，不启动 Validator、不重试。"""
+    orch = make_orchestrator(config)
+    first = await run_one(orch, cve_md)
+    assert first.ok
+    state = TaskStateData.load(first.task_dir)
+    state.state = TaskState.BUILT
+    state.termination = None
+    state.completed_at = None
+    state.gate_results["check_host_prereq"] = GateRecord.skip_record("check_host_prereq", "built", "宿主条件不足")
+    state.gate_results["check_host_prereq"].exit_code = 2
+    state.save(first.task_dir)
+    gates = FakeGateRunner()
+    orch2 = make_orchestrator(config, gate_runner=gates)
+    result = await run_one(orch2, cve_md, resume=True)
+    assert result.is_skipped and result.status == "skipped(host_prereq)"
+    assert workers_of(orch2.worker_factory, "validator") == [] and result.retries == {}
+    assert gates.calls_for("check_exploit_ready") == 0
+    assert all(rec.skipped for g, rec in result.state.gate_results.items() if g in STAGE_BY_NUMBER[5].gates)
+
+
+async def test_skipped_task_is_never_packaged(config, cve_md):
+    from orchestrator.packager import Packager
+
+    state = TaskStateData(task_id="cf-1--base--s1", state=TaskState.SKIPPED)
+    state.terminate(Termination(kind="skipped", reason="host_prereq", stage="built"))
+    with pytest.raises(ValueError, match="skipped"):
+        Packager(config).package(config.work_dir / "CVE-2025-3248", state)

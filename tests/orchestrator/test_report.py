@@ -40,7 +40,8 @@ def test_write_report_md_rows_and_cost(tmp_path: Path):
     assert "research@10:00:00" in text
     assert "| analyzer | 20 | 10 | 2 |" in text
     assert "transcript.jsonl" in text
-    assert "题数：2；完成 `1`；提前终止 `1`；未完成 `0`" in text
+    assert "题数：2；完成 `1`；提前终止（failed / unsuitable）`1`；跳过（SKIP，不计入失败）`0`；未完成 `0`" in text
+    assert "## 跳过（SKIP，不计入失败）\n\n- 无" in text
 
 
 def test_export_transcripts_copies_existing_files(tmp_path: Path):
@@ -108,3 +109,18 @@ def test_cli_dry_run_without_gates_reports_undetermined(tmp_path: Path):
     assert code == 0  # 没有 failed 任务
     state = json.loads((repo / "work" / "CVE-2025-3248" / ".factory" / "state.json").read_text(encoding="utf-8"))
     assert state["state"] == "intake" and state["gate_results"]["check_research"]["exit_code"] == 2
+
+
+def test_cli_exit_code_ignores_skipped(tmp_path: Path):
+    import yaml
+
+    from orchestrator.run import main
+
+    repo = tmp_path / "repo"
+    (repo / "original_cves_md").mkdir(parents=True)
+    (repo / "original_cves_md" / "CVE-2025-3248.md").write_text("# CVE-2025-3248\n\nx\n", encoding="utf-8")
+    cfg_path = repo / "config.yaml"
+    cfg_path.write_text(yaml.safe_dump({"paths": {k: str(repo / v) for k, v in {"input_dir": "original_cves_md", "work_dir": "work", "dist_dir": "dist", "logs_dir": "logs"}.items()}}), encoding="utf-8")
+    # fake-workers 演示下 host_prereq 通过；此处验证 CLI 退出码不受 skipped 逻辑影响（skipped 不计入失败）
+    code = main(["--cve", "CVE-2025-3248", "--config", str(cfg_path), "--fake-workers", "--no-docker-cleanup"])
+    assert code == 0

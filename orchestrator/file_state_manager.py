@@ -35,6 +35,8 @@ OWNERSHIP_FILE = ".factory/ownership.json"
 EXCLUDED_PATHS: tuple[str, ...] = (
     ".factory/agents/",
     ".factory/gates/",
+    ".factory/templates/",  # 仓库模板 / schema 的只读副本（Intake 复制），不参与归属与指纹
+    ".factory/schemas/",
     ".factory/ownership.json",
     ".factory/state.json",
     ".factory/research/task-deps/",

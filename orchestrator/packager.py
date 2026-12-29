@@ -28,7 +28,7 @@ from typing import Any
 
 from .config import Config
 from .intake import default_batch_id
-from .models import TaskStateData, normalize_rung
+from .models import TaskState, TaskStateData, normalize_rung
 
 logger = logging.getLogger(__name__)
 
@@ -223,6 +223,8 @@ class Packager:
         design: dict[str, Any] | None = None,
     ) -> PackageResult:
         task_dir = Path(task_dir)
+        if state is not None and state.state is TaskState.SKIPPED:
+            raise ValueError(f"{state.task_id or state.cve_id}: 题目已 skipped（{state.describe()}），不进入交付包")
         if batch_dir is None:
             batch_dir = self.config.dist_dir / (self.config.batch_id or default_batch_id())
         card = card or _read_json(task_dir / ".factory" / "cve_card.json") or {}
