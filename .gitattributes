@@ -1,0 +1,6 @@
+# 统一 LF：Dockerfile / shell 脚本在 Linux 容器内运行，CRLF 会直接破坏
+* text=auto eol=lf
+*.png binary
+*.jpg binary
+*.zip binary
+*.tar.gz binary
