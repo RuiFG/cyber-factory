@@ -1,0 +1,8 @@
+# 本目录的 .env 可能含代理地址与模型凭据，不入库。
+# 根 .gitignore 的 `.env.*` 规则会连模板 .env.example 一起忽略，这里显式放行模板。
+.env
+.env.*
+!.env.example
+
+# 容器专用的 pi provider 注册表副本（见 docker-compose.pi.yaml），可能含 apiKey 字段
+pi/

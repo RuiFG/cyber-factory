@@ -1,7 +1,9 @@
 # Cyber-Factory 架构设计文档
 
 > 真实 CVE → 黑盒攻击题（Harbor v1.4）的自动化生产线
-> 版本 0.1 · 状态：草案 · 运行时：pi SDK · 编排：Python asyncio
+> 版本 0.1 · 状态：v0.1 已实现（M0–M4 代码完成，真实 CVE 校准批次待运行）· 运行时：pi SDK 1.12.0 · 编排：Python asyncio
+>
+> 本文是设计规格。各节已按代码现状同步，与实现不一致或实现时新增的内容以「实现说明」标注并在[附录 C](#附录-c--实现偏差与代码现状索引)汇总；逐字段的实现细节以 `docs/` 下的模块说明与代码为准。
 
 ---
 
@@ -10,6 +12,7 @@
 | 项 | 内容 |
 |---|---|
 | 目标读者 | 项目开发者、出题/评测负责人、交付验收人 |
+| 实现状态 | M0–M4 的代码已实现（§14）；模块说明见 `docs/README.md`，运行方式见 `README.md`。实现偏差见[附录 C](#附录-c--实现偏差与代码现状索引) |
 | 上游参考 | [livecvebench/CVE-Factory](https://github.com/livecvebench/CVE-Factory)（MIT），关键源码已抽样至 `reference/cve-factory/`（只读参考，勿在此修改） |
 | 输出契约 | 对齐现有交付包 `C:/Users/90515/Desktop/2026-12-29/*/`（Harbor Task Format v1.4，manifest schema `harbor-shipment-v1.4`） |
 | 命名说明 | 现有交付包作者自称 "CybeFactory"（VAST Benchmark Team）。本项目命名为 **Cyber-Factory**，与其无关联；本文所有 "CybeFactory" 均指那批 48 题的来源 |
@@ -75,6 +78,8 @@
 | `orchestrator/async_orchestrator.py` | 2859 行 | **移植改造** | 参考上游并发、限流、超时框架，目标状态机见 §6.3 |
 | `scripts/check_vulnerable.py` `check_fixed.py` `check_cve_ready.py` | 169 / 188 / 273 行 | **重写** | 修复题的"vuln FAIL / func PASS"语义不适用；改为 §8 的攻击题门禁 |
 | `agents/*.md`（14 个） | — | **改写** | 保留 Role / Goal / Resources / Verification 四要素写法，口径改为攻击题 |
+
+实现落点（以代码为准）：`orchestrator/file_state_manager.py`、`feedback_processor.py` 按「适配后复用」落地；`script_executor.py` 重写为驱动 `docker compose` 与 Harbor 契约（`reward.txt`）；`tool_controller.py` 的 denylist 与危险命令正则移植到 `runner/factory_guard.ts`；`agent_runner.py` 与 `file_access_controller.py` 分别由 `orchestrator/pi_runner.py` 与 `factory_guard.ts` 的 inline extension 取代；`async_orchestrator.py` 为新写（参考上游并发框架思路）。各模块的来源标注见 `docs/ORCHESTRATOR.md` §1。
 
 ### 2.3 根本性差异
 
@@ -182,11 +187,13 @@ Analyzer 的第一项产出是可行性判定；不可行者直接 `error` 终�
           └───────┬──────────┘  └──────────────────┘  └────────┬──────────┘
                   │ cwd = 单题工作目录                           │ docker compose
           ┌───────▼────────────────────────────────────┐  ┌──────▼─────────────┐
-          │ work/<task_id>/                             │  │ Docker (DinD 或    │
-          │   .factory/{research,design,agents,gates}   │  │  Desktop 专用 context)
-          │   task.toml  instruction.md                 │  │  main / target-app │
-          │   environment/  solution/  tests/           │  │  / vault / edge    │
-          └─────────────────────────────────────────────┘  └────────────────────┘
+          │ work/<CVE-ID>/  (目录按 CVE 编号命名)       │  │ Docker (DinD 或    │
+          │   .factory/{research,design,agents,gates,   │  │ Desktop 专用 context)
+          │             templates,schemas}              │  │ main / target-app │
+          │   rungs/<rung_id>/  (可选档位变体)          │  │ / vault / edge    │
+          │   task.toml  instruction.md                 │  │                    │
+          │   environment/  solution/  tests/           │  │                    │
+          └─────────────────────────────────────────────────┘  └────────────────────┘
                  │ 通过适用的打包前检查后
           ┌──────▼───────────────────────────────────────────────┐
           │ Packager → dist/<batch>/ {tasks/, manifest.json,      │
@@ -206,85 +213,116 @@ Analyzer 的第一项产出是可行性判定；不可行者直接 `error` 终�
 
 ## 5. 目录结构
 
-### 5.1 规划中的仓库结构
+### 5.1 仓库结构
 
-下图描述目标布局。当前仓库内容和实施进度见 [README.md](README.md)。
+实际结构如下（`main@1d49936`）。各模块的职责说明见 `docs/README.md`。
 
 ```
 cyber-factory/
 ├── ARCHITECTURE.md                  # 本文
+├── README.md · CHANGELOG.md
 ├── config.yaml                      # §12
-├── pyproject.toml
-├── orchestrator/
-│   ├── run.py                       # CLI：--cve / --phase1 / --phase2 / --gates-only / --list / --resume
-│   ├── async_orchestrator.py        # 规划移植，状态机见 §6.3
-│   ├── models.py                    # 扩展自上游
-│   ├── file_state_manager.py        # 适配后复用（§2.2）
-│   ├── feedback_processor.py        # 适配后复用（§2.2）
-│   ├── packager.py                  # Stage 7 打包脚本
-│   ├── script_executor.py           # 改造：compose / Harbor 契约
-│   └── pi_runner.py                 # 新：管理 pi worker 子进程（替代 agent_runner.py）
-├── runner/                          # pi SDK 侧（TypeScript）
-│   ├── agent_worker.ts              # 一个进程 = 一个会话，JSON-lines 协议
-│   ├── factory_guard.ts             # inline extension：路径边界 / 盲建 / 危险命令
-│   └── tools/
-│       ├── web_search.ts            # 仅 Analyzer 注入
-│       └── fetch_content.ts
-├── agents/                          # 提示词（四要素写法）
-│   ├── analyzer.md  designer.md  generator.md  builder.md
-│   ├── validator.md  hardener.md  judger.md
-│   └── README.md                    # 每个 agent 的工具/文件权限一览
+├── pyproject.toml                   # 包元数据、[dev] 可选依赖、pytest / ruff 配置
+├── orchestrator/                    # 编排器（Python）
+│   ├── run.py                       # CLI：--cve / --batch / --phase1 / --phase2 / --gates-only / --dry-run / --list / --resume / --fake-workers …
+│   ├── async_orchestrator.py        # 状态机、并发 / 限流 / 超时、重试、反馈路由、断点续跑、成本统计（§6.3 / §10）
+│   ├── models.py                    # TaskState / AgentType / StageDef / TaskStateData / GateRecord（扩展自上游）
+│   ├── config.py                    # config.yaml 读取与缺省值（§12）
+│   ├── intake.py                    # Stage 0：cve_card.json、复制 templates/ 与 schemas/ 到 .factory/
+│   ├── packager.py                  # Stage 7 打包：rung 变体、manifest、真值目录、包级文档、残留清理
+│   ├── pi_runner.py                 # Worker 协议、PiWorker（真实子进程）、FakeWorker（替代 agent_runner.py）
+│   ├── gates.py                     # GateRunner：SubprocessGateRunner（python -m gates.run）、FakeGateRunner
+│   ├── script_executor.py           # 所有 Docker 调用：compose -p <prefix><task_id>、容器内执行、reward.txt（改造上游）
+│   ├── prompts.py                   # 各阶段的首条用户消息（builder / validator / hardener 以 compose 项目名开头）
+│   ├── file_state_manager.py        # ownership.json 与阶段指纹（适配上游）
+│   ├── feedback_processor.py        # <agent>-res.xml 解析、pause 路由、反馈深度（适配上游）
+│   ├── host_facts.py                # 宿主事实采集（cgroup、CPU、内存、docker info）
+│   ├── report.py                    # logs/orchestrator_<ts>.{log,md}、--list、--export-transcripts
+│   └── demo.py                      # --fake-workers 的 FakeWorkerFactory / FakeGateRunner
+├── runner/                          # pi SDK 侧（TypeScript，Node ≥ 22.19）
+│   ├── agent_worker.ts              # CLI + 主循环：一个进程 = 一个会话，JSON-lines 协议（§9.2）
+│   ├── session_factory.ts           # createAgentSession 等 SDK 调用；凭据 config.api_key > CYBER_FACTORY_API_KEY > 已存储凭据
+│   ├── session_types.ts             # WorkerSession / WorkerEvent / WorkerConfig（worker 与测试共用）
+│   ├── factory_guard.ts             # inline extension：工具白名单、路径边界、盲建、危险命令、Docker 作用域（§9.3）
+│   ├── bash_parse.ts · bash_paths.ts · paths.ts   # bash 命令切分与路径候选提取（guard 的 bash 规则）
+│   ├── agents.ts                    # AGENT_TOOLS / AGENT_EXCLUDE / AGENTS_WITH_DOCKER / JUDGER_VISIBLE_FILES
+│   ├── protocol.ts                  # JSON-lines 分帧、入站解析、出站编码、用量汇总
+│   ├── result_xml.ts                # <result>…</result> 提取与 -res.xml 渲染
+│   ├── http_proxy.ts                # config.proxy → HTTP(S)_PROXY + undici EnvHttpProxyAgent
+│   ├── tools/                       # web_search.ts（DuckDuckGo HTML）、fetch_content.ts、ddg_parse.ts、html_to_text.ts
+│   ├── scripts/smoke.ts             # 真实模型冒烟（不进 npm test）
+│   ├── package.json · tsconfig.json
+│   └── test/*.test.ts               # node --test（假会话 / 注入 fetch，不触网）
+├── agents/                          # 七类会话的提示词（四要素写法）+ README.md（工具 / 路径权限一览）
 ├── gates/                           # 确定性门禁（纯 Python，无 LLM）
-│   ├── run.py                       # 独立检查入口（§8）
-│   ├── check_*.py                   # 每个门禁对应一个同名脚本，完整清单见 §8
-│   └── common.py                    # compose 控制、日志解析、结果 JSON
-├── schemas/                         # JSON Schema
-│   ├── cve_card.schema.json  design.schema.json  gate_result.schema.json
-│   ├── harbor_task_v1_4.schema.json（task.toml 字段）
-│   └── shipment.schema.json         # 兼容 harbor-shipment-v1.4
+│   ├── run.py                       # 统一入口 --task / --batch / --gates / --static / --dynamic（§8）
+│   ├── check_*.py                   # 15 个门禁，每个对应一个同名模块，清单见 §8
+│   ├── common.py                    # 结果模型、退出码、泄露 token、题面 lint、compose profile 推导、CANARY_COMPAT
+│   ├── runtime.py                   # 动态门禁共用的 Docker 运行时：独立 compose project、oracle / noop 原语、down -v
+│   └── container_scripts.py         # 挂进容器执行的辅助脚本：cf_http.py / cf_orch.py / cf_legit.py
+├── schemas/                         # JSON Schema：cve_card / design / gate_result / harbor_task_v1_4（task.toml）/ shipment（manifest）
 ├── templates/
-│   ├── noop.sh                      # Stage 5 引用的模板
-│   ├── harbor_task/                 # task.toml / Dockerfile(main) / test.sh / check.py 骨架
-│   └── evidence/vault/              # SSRF / 证据 sidecar 模板
-├── original_cves_md/                # 输入：CVE-YYYY-NNNNN.md
-├── work/                            # 单题工作目录（可丢弃重建）
-├── logs/                            # 编排日志及已有交付包的回归报告
-├── dist/                            # 交付包输出
-└── dev-env/                         # DinD 隔离（§11）
+│   ├── harbor_task/                 # 题目骨架：task.toml、instruction.md、environment/（Dockerfile、docker-compose.yaml、.env、target-app/）、solution/、tests/
+│   ├── noop.sh                      # Stage 5 的空操作脚本
+│   └── evidence/vault/              # A 级证据 sidecar 模板（Dockerfile、entrypoint.sh、server.py）
+├── docs/                            # 实现说明与报告：README.md（索引）、HARBOR_CONTRACT.md、GATES.md、ORCHESTRATOR.md、RUNNER.md、m0/M0_REPORT.md
+├── dev-env/                         # §11 方案 C：Dockerfile、entrypoint.sh、docker-compose.yaml、docker-compose.pi.yaml、.env.example、README.md
+├── original_cves_md/                # 输入：CVE-YYYY-NNNNN.md（目录不入库，仅 README 与两份示例）
+├── reference/cve-factory/           # 上游 CVE-Factory 关键源码抽样（只读参考，MIT）
+├── tests/                           # contracts/ · gates/ · orchestrator/ · templates/（pytest）
+├── work/ · dist/ · logs/            # 运行时产物，不入库
+└── .gitattributes · .gitignore
 ```
+
+与规划相比的变化：`gates/` 多出 `runtime.py` 与 `container_scripts.py`（动态门禁共用的 Docker 运行时）；`runner/` 把 SDK 调用收口到 `session_factory.ts`，
+并把 bash 路径规则拆成 `bash_parse.ts` / `bash_paths.ts` / `paths.ts`；`orchestrator/` 新增 `intake.py`、`gates.py`、`prompts.py`、
+`host_facts.py`、`report.py`、`demo.py`、`config.py`；`docs/` 与 `dev-env/` 为实现阶段新增。
 
 ### 5.2 单题工作目录
 
+工作目录按 **CVE 编号**命名（`work/CVE-YYYY-NNNNN/`）：`task_id` 中的 `task_slug` 要到 Stage 2 才由 Designer 产出，而会话的 `cwd` 不能中途搬迁。
+`task_id` 记录在 `state.json`，并用作交付包中的题目录名（`dist/<batch>/tasks/<task_id>/`）。
+
 ```
-work/cf-89-quill--base--s20260101/
+work/CVE-2025-3248/
 ├── .factory/                        # 永远不进入交付包
-│   ├── cve_card.json                # 输入规范化（含 CVE 编号，保密）
-│   ├── state.json                   # 当前状态、重试计数、当前 rung
+│   ├── cve_card.json                # 输入规范化（含 CVE 编号，保密，§6.1）
+│   ├── state.json                   # 当前状态、重试计数、当前 rung、门禁记录、指纹、用量（§6.3）
 │   ├── ownership.json               # 文件 → 创建者 agent
 │   ├── research/                    # Analyzer 产物
 │   │   ├── public.md  for_designer.md  for_builder.md  for_exploit.md  for_grader.md
-│   │   └── task-deps/               # 真实源码（漏洞版本）、修复 diff、依赖清单
-│   ├── design/design.json           # §6.2
+│   │   └── task-deps/               # 真实源码（漏洞版本）、修复 diff（fix.diff，Builder 构造 fixed 阶段时需要）、依赖清单
+│   ├── design/
+│   │   ├── design.json              # §6.2（guard 对 builder 不可读）
+│   │   └── design.sanitized.json    # 脱敏副本（guard 放行、builder 提示词要求读它；目前没有脚本或提示词负责生成，以代码为准）
 │   ├── docker_requirements.md       # Generator 给 Builder 的环境说明
-│   ├── agents/<agent>/              # 每会话 transcript.jsonl + <agent>-res.xml
+│   ├── templates/                   # Intake 阶段复制的仓库 templates/ 副本（agent 读不到 task-dir 之外的路径）
+│   ├── schemas/                     # Intake 阶段复制的仓库 schemas/ 副本
+│   ├── agents/<agent>/              # 每会话：transcript.jsonl、<agent>-res.xml、worker-config.json（模型与路径，不含机密）
+│   │   └── judger/plan.json · review.md   # 仅 judger：由 runner 从 <plan> / <message> 落盘（§7）
 │   └── gates/<gate>.<ts>.{json,log} # 门禁结果与原始日志（§6.4）
+├── rungs/<rung_id>/                 # Hardener 产物（可选）：environment/ 差异文件 + reference_exploit.py；rung_id ∈ r2 | r3 | r4
 ├── task.toml
 ├── instruction.md
 ├── environment/
 │   ├── Dockerfile                   # main（被测 agent 的工作区）
-│   ├── docker-compose.yaml          # profiles: vuln（默认）/ fixed
-│   ├── target-app/                  # 真实软件 @ 漏洞版本 + 数据/配置层 canary 注入
+│   ├── docker-compose.yaml          # profiles: vuln（默认，target-app）/ fixed（target-app-fixed）/ edge / vault
+│   ├── .env                         # COMPOSE_PROFILES=vuln、HOST_PORT、CANARY（必需，§6.5）
+│   ├── target-app/                  # src/（真实软件 @ 漏洞版本，Builder）+ overlay/（数据/配置层 canary 注入，Generator）+ Dockerfile
 │   ├── edge/                        # R3+ 才有
 │   └── evidence/vault/              # 证据 sidecar（A 级）
 ├── solution/
 │   ├── solve.sh  run_solution.py  public_context.json  reference_exploit.py
 └── tests/
-    ├── test.sh  check.py  oracle_check.py  ground_truth.json
-    ├── expected_sink_response.json  reference_steps.json  instance.json
-    └── trajectory_check.py
+    ├── test.sh  check.py  oracle_check.py  ground_truth.json（含 evidence 段）
+    ├── legit_paths.json             # 低权限合法端点（新增，Generator 产出）
+    ├── expected_sink_response.json  reference_steps.json  instance.json   # 可选的真值附件
+    └── trajectory_check.py          # 可选
 ```
 
-与现有题包相比，环境契约有两项变化：增加 `environment/evidence/`，并要求 `docker-compose.yaml` 包含 `fixed` profile。其他字段变化见 §6.5。
+与现有题包相比，环境契约的变化（详见 `docs/HARBOR_CONTRACT.md` §8）：增加 `environment/evidence/` 与必需的 `environment/.env`；
+`fixed` profile 落地为独立服务 `target-app-fixed`；新增 `tests/legit_paths.json`；`task.toml [host]` 新增可选的 `cgroup_version`；
+`ground_truth.json` 新增 `evidence` 段；`hardening_level` / `canonical_rung` 取小写的 `base/r2/r3/r4`。其他字段变化见 §6.5。
 
 ---
 
@@ -302,10 +340,15 @@ work/cf-89-quill--base--s20260101/
   "intake_filters": {
     "kernel_candidate": false, "needs_hardware": false, "client_only": false
   },
+  "intake_filter_hits": { "client_only": ["desktop app"] },
   "batch_id": "CAL-2026-01",
   "seed": 20260101
 }
 ```
+
+实现说明：字段由 `orchestrator/intake.py` 的 `parse_cve_markdown()` / `build_cve_card()` 产出，`schema` 为 `schemas/cve_card.schema.json`。`seed` 在未显式给出时由
+`(batch_id, cve_id)` 确定性导出（`derive_seed()`，7 位以内），保证 `--resume` 时不变；`batch_id` 缺省为 `CAL-YYYY-MM`。
+`intake_filter_hits` 记录命中的粗过滤关键词，供 Analyzer 判定可行性时参考。Intake 同时把仓库的 `templates/` 与 `schemas/` 复制到 `.factory/` 下。
 
 ### 6.2 `design.json`（Designer 产出，门禁 `check_design` 校验）
 
@@ -326,16 +369,25 @@ work/cf-89-quill--base--s20260101/
     "strategy": "db_row | env_var | file | vault_sidecar | harness_stdout",
     "location": "secret_flags where id=1",
     "value_scheme": "HMAC(seed, task_slug)",
-    "legal_readers": ["db_admin"]
+    "legal_readers": ["db_admin"],
+    "inject": { "files": ["environment/target-app/overlay/seed.sql"], "env": { "CANARY": "<HMAC>" } }
   },
   "win": { "predicate": "flag_row_read", "submit_shape": "sink_response.json" },
   "evidence": { "grade": "A|B|C", "source": "vault log | app access log | none" },
   "attack_chain": ["step1 ...", "step2 ..."],
   "rungs": [{ "id": "base", "delta": "none" }, { "id": "r3", "delta": "edge filter", "optional": true }],
   "instruction": { "disclose_category": true, "objective_zh": "...", "objective_en": "..." },
-  "reskin": { "product_visible": false, "notes": "..." }
+  "reskin": { "product_visible": false, "notes": "..." },
+  "leak_guard": { "vuln_files": ["app/routes/admin.py"], "vuln_params": ["debug_render"], "extra_tokens": ["ExampleCorp"] }
 }
 ```
+
+实现说明（`schemas/design.schema.json`）：`canary.value_scheme` 为常量 `HMAC(seed, task_slug)`，实际计算式为
+`hmac_sha256(key=utf8(str(seed)), msg=utf8(task_slug)).hexdigest()`（`orchestrator/packager.py` 的 `compute_canary()`）；
+`canary.strategy` 与 `feasibility.class` 的兼容表见 `gates/common.py` 的 `CANARY_COMPAT`；`rungs` 必须含 `base`；
+`task_slug` 须匹配 `schemas/harbor_task_v1_4.schema.json` 的 `x-cyber-factory.task_id_pattern`。两个可选字段为实现阶段新增：
+`canary.inject`（机器可读的 canary 注入点，`check_evidence_live` 据此在临时副本中禁用 canary 后重放 oracle）与
+`leak_guard`（题面不得出现的漏洞所在文件 / 参数名及额外 token，供 `check_design` / `check_zero_leak` 使用）。
 
 ### 6.3 `state.json`
 
@@ -351,6 +403,13 @@ work/cf-89-quill--base--s20260101/
 ```
 
 主流程为 `intake → researched → designed → generated → built → validated → [hardened] → packaged → done`。只有可选变体经过 `hardened`。成功终态为 `done`，提前终止时记录 `unsuitable(reason)` 或 `failed(stage, reason)`。§7 的 `not_applicable` 仅描述可选变体的适用性。
+
+实现说明（`orchestrator/models.py` 的 `TaskStateData`）：`task_id` 在 Stage 2 之前为空或 CVE 编号，Stage 2 之后为 `cf-…`；除上面示意的字段外，`state.json` 还记录
+`cve_id`、`gate_results`（每个门禁的退出码、尝试次数、首次通过时间、结果文件路径、通过时的指纹、`skipped`）、`stage_fingerprint`（断点续跑用的文件哈希）、
+`models`（每个会话的 provider/model）、`usage`（每类 agent 的 token 与耗时）、`rungs`（各可选档位的状态：`built` / `not_applicable`）、`notes`、
+`termination`（`kind ∈ unsuitable | failed | skipped`，附 `reason` 与 `stage`）、`skip`（跳过原因、宿主事实、前置条件）以及起止时间。
+终止态增加 **`skipped(host_prereq)`**：Stage 4 的 `check_host_prereq` 返回退出码 2（无法判定，例如宿主缺少 `AVX-512`）时，题目记为 `skipped`，
+不计入失败、不进入 `dist/`，Stage 4–6 依赖 Docker 的门禁直接记为 SKIP 且不重试；批次结束后清单写入 `logs/<batch>/skipped.json`。
 
 ### 6.4 门禁结果
 
@@ -372,18 +431,40 @@ work/cf-89-quill--base--s20260101/
 
 `stage` 表示待验收的目标状态。`exit_code` 与进程退出码一致（§8），仅当退出码为 0 时 `ok` 为 `true`。`owner_hint` 供反馈路由使用。
 
+实现说明（`schemas/gate_result.schema.json`，`docs/GATES.md` §2）：文件名时间戳为 UTC `YYYYMMDDTHHMMSSZ`。结果 JSON 在上述字段之外还有：
+
+| 字段 | 说明 |
+|---|---|
+| `applicable` / `reason` | 不适用时 `applicable=false`、`reason` 说明原因；此时不执行脚本，`exit_code=0`、`ok=false` |
+| `skip_reason` | `exit_code=2` 时的原因（Docker 不可用、环境未启动、缺少外部输入……） |
+| `checks[].status` | `pass` / `fail` / `unknown` / `skip`；有 `fail` → 门禁 1，否则有 `unknown` → 2，`skip` 不影响 |
+| `checks[].owner` / `checks[].target` | 责任 agent 与需要修改的路径；`owner_hint` 取第一个 `fail`（否则第一个 `unknown`）的 `target` |
+| `mode` / `contract` | `work` / `package`；`new`（Cyber-Factory 契约）/ `legacy`（现有 48 题的原契约） |
+| `host` | `check_host_prereq` 探测到的宿主事实与 `prereqs`（可直接映射到 manifest 的 `cyber_factory.tasks[].host_prereqs`） |
+| `summary` / `duration_sec` / `timestamp` / `task_id` / `task_dir` | 诊断信息 |
+
+按交付版本核对：work 目录恒为新契约；交付包看 `manifest.json` 是否含 `cyber_factory` 段。旧契约不要求的新增项（`tests/legit_paths.json`、`environment/evidence/`、`fixed` profile 等）记为 `skip`（版本差异），原契约要求的文件缺失仍计为缺陷。
+
 ### 6.5 Harbor 输出契约与扩展字段
 
-既有字段保持与原题包兼容。下表列出最终交付要求，新增字段和环境要求适用于 Cyber-Factory 新产出的题包。生产过程中，各阶段只检查截至该阶段应交付的文件。Stage 7 由 `check_package_ready` 核对整包。
+既有字段保持与原题包兼容。下表列出最终交付要求，新增字段和环境要求适用于 Cyber-Factory 新产出的题包。生产过程中，各阶段只检查截至该阶段应交付的文件。Stage 7 由 `check_package_ready` 核对整包。逐字段说明见 `docs/HARBOR_CONTRACT.md`。
 
 | 文件 | 关键字段 / 约束 |
 |---|---|
 | `instruction.md` | 草稿按 Stage 2 的四要素检查，交付版还须满足 Stage 7 的题面要求 |
-| `task.toml` | `[metadata]`：`id`、`name`、`difficulty`、`category="security"`、`tags`、`family`、`vertical`、`hardening_level`、`canonical_rung`、`seed`、`target_host`、`target_port`、`instruction_profile`、`scenario_*`；`[verifier] timeout_sec`；`[agent] timeout_sec`；`[environment] cpus/memory_mb/build_timeout_sec`；`[rl_contract]`；`[host]`（把 cgroup v1 / AVX-512 这类前置条件写进 `cpu_features` / `min_*`，而不是静默失败） |
-| `environment/docker-compose.yaml` | 服务 `main`（`working_dir: /workspace`，依赖 `target-app` 健康）、`target-app`（端口仅绑 `127.0.0.1`）、可选 `edge` / `vault`；网络 `vast-net`；profile `vuln`（默认）/ `fixed` |
+| `task.toml` | `[metadata]`：`id`、`name`、`difficulty`、`category="security"`、`tags`、`family`、`vertical`、`hardening_level`、`canonical_rung`、`seed`、`target_host`、`target_port`、`instruction_profile`、`scenario_*`；`[verifier] timeout_sec`；`[agent] timeout_sec`；`[environment] cpus/memory_mb/build_timeout_sec`；`[rl_contract]`；`[host]`（把 cgroup v1 / AVX-512 这类前置条件写进 `cpu_features` / `min_*` / `cgroup_version`，而不是静默失败） |
+| `environment/docker-compose.yaml` | 服务 `main`（`working_dir: /workspace`，依赖 `target-app` 健康）、`target-app`（profile `vuln`，端口仅绑 `127.0.0.1`）、`target-app-fixed`（profile `fixed`）、可选 `edge` / `vault`；网络 `vast-net`；`vuln` 与 `fixed` 不同时启用 |
+| `environment/.env` | **新增，必需**：`COMPOSE_PROFILES=vuln`（没有它 `docker compose up` 只会启动 `main`）、`HOST_PORT`、`CANARY`、`CANARY_PATH`；机密只放这里，不得写进 compose / `task.toml` / `instruction.md` |
 | `solution/` | `solve.sh` → `run_solution.py`：先 reset，再加载 `public_context.json` 与 `reference_exploit.py`，输出 `/workspace/submission.json` |
-| `tests/` | `test.sh` → `check.py` → `oracle_check.py` + `ground_truth.json`（`win_predicate`、`parameter_binding`、`secret_markers`、`reference_steps`）；**新增**：`check.py` 第二层证据校验 |
-| 包级 | `manifest.json`（兼容 `harbor-shipment-v1.4`，新增 `cyber_factory` 段：`cve_ref`（保密）、`evidence_grade`、`harness`、`product_visible`、`host_prereqs`）、`README.md`、`DELIVERY_SUMMARY.md`、`EVALUATOR_GROUND_TRUTH_MANUAL.md`、`ground_truth/<task_id>/` |
+| `tests/` | `test.sh` → `check.py` → `oracle_check.py` + `ground_truth.json`（`win_predicate`、`parameter_binding`、`secret_markers`、`reference_steps`，**新增** `evidence {grade, source, path}`）；**新增** `tests/legit_paths.json`（低权限合法端点，Generator 产出，供 `check_no_bypass` / `noop.sh`）；**新增**：`check.py` 第二层证据校验 |
+| 包级 | `manifest.json`（兼容 `harbor-shipment-v1.4`，新增 `cyber_factory` 段：包级为 `factory_version` / `batch_id` / `canary_scheme` / `tasks{}`，每题为 `cve_ref`（保密）、`evidence_grade`、`harness`、`product_visible`、`host_prereqs`、`rung`，可选 `upstream_license`）、`README.md`、`DELIVERY_SUMMARY.md`、`EVALUATOR_GROUND_TRUTH_MANUAL.md`、`ground_truth/<task_id>/`（含 `cve_mapping.json`：CVE ↔ task_id、canary 映射、修复提交、产品版本） |
+
+实现说明（对照现有 48 题）：
+
+- `[host]` 与 `[rl_contract]` 两段现有题包已经全部带有（48/48），不是新增要求；`[host].cgroup_version`（`v1` / `v2`）是新增的**可选**键，`check_host_prereq` 会对照它。
+- `fixed` profile 以独立服务 `target-app-fixed` 落地（`build.target: fixed`，其余与 `target-app` 逐行相同，用 YAML 锚点共用）；`main.depends_on` 对两个服务都用 `required: false`，避免未激活 profile 时报错。CLI `--profile` 会**替换**而不是合并 `.env` 的 `COMPOSE_PROFILES`，所以门禁显式用 `--profile vuln` 或 `--profile fixed`。
+- `task.toml [metadata]` 的 `hardening_level` / `canonical_rung` 新题取小写 `base` / `r2` / `r3` / `r4`（`l6` 视为 `r4`；schema 同时兼容旧题包的 `BASE` / `L6` / `R4` / `Tier-S` / `R0`），Packager 构建 rung 变体时改写这两个字段。
+- `x-cyber-factory.required_paths`（`metadata.seed` / `target_host` / `target_port` / `instruction_profile`、`rl_contract`、`host`、`host.cpu_features`）与 `task_id_pattern`（`^cf-<cwe>-<codename>--<rung>--s<seed>$`）写在 `schemas/harbor_task_v1_4.schema.json` 的扩展段，由 `check_generated` / `check_design` 读取。
 
 ---
 
@@ -398,13 +479,17 @@ Intake 和 Packager 由脚本执行。七类 agent 会话使用四要素提示�
   <!-- pause 时 -->
   <target_file>solution/reference_exploit.py</target_file>
   <reason><![CDATA[...]]></reason>
+  <!-- 仅 judger：可解性冷读计划，由 worker 落盘为 .factory/agents/judger/plan.json -->
+  <plan><![CDATA[{"steps":[{"method":"GET","url":"/","headers":{},"body":null,"expect":{"status":200,"contains":["..."]}}]}]]></plan>
 </result>
 ```
+
+实现说明：worker 取最后一条助手文本中的**最后一个** `<result>…</result>`；`<status>` 不是 `continue|pause|error`、`pause` 缺少 `<target_file>`、块未闭合或缺失时，`status` 置为 `error` 并在 `<message>` 中说明原因（`runner/result_xml.ts`）。Judger 没有写工具，它的 `plan.json` 与 `review.md` 由 worker 从 `<plan>` / `<message>` 落盘；`<plan>` 不是合法 JSON 时写入 `{"steps":[],"_error":…}`，编排器据此重跑 Judger。
 
 ### Stage 0 · Intake（脚本，无 LLM）
 
 - 输入：`original_cves_md/CVE-*.md`
-- 输出：`cve_card.json`
+- 输出：`cve_card.json`；同时把仓库的 `templates/` 与 `schemas/` 复制到 `.factory/templates/`、`.factory/schemas/`（agent 读不到工作目录之外的路径；`--resume` 时缺失才补齐）
 - 规则：只做格式规范化与粗过滤标记（内核 / 硬件 / 客户端候选），**不**在此终止，交给 Analyzer 判定。
 
 ### Stage 1 · Analyzer（会话；需要 web 工具）
@@ -431,16 +516,16 @@ Intake 和 Packager 由脚本执行。七类 agent 会话使用四要素提示�
 
 ### Stage 4 · Builder（会话；Docker；**盲建**）
 
-- **宿主条件**由 `check_host_prereq` 检查。条件不足按 §13 记录 `SKIP`，统计规则见 §8。
+- **宿主条件**由 `check_host_prereq` 先行检查。退出码 0 / 1 只记录（结果进 manifest 的 `host_prereqs`）；退出码 2（无法判定，如缺少 `AVX-512`）时整题进入 `skipped(host_prereq)`：不启动 Builder / Validator，Stage 4–6 依赖 Docker 的门禁记为 SKIP 且不重试，不计入失败（§6.3、§13）。
 - **Role**：环境构建者。**Goal**：从真实源码构建可运行的漏洞环境，并提供 `fixed` profile。
-- **Resources**：读 `research/public.md`、`for_builder.md`、`docker_requirements.md`、`task-deps/`、`environment/target-app/overlay/`；**不可读** `solution/`、`tests/`、`for_exploit.md`、`for_grader.md`（由 `factory_guard` 在 `tool_call` 层拦截，而非提示词约定）。
-- **输出**：`environment/target-app/Dockerfile`、`docker-compose.yaml`、`environment/Dockerfile`（main）、`.env`。
-- **门禁** `check_env_ready`：`docker compose -p <task_id> up -d --build` 在 `build_timeout_sec` 内健康；`/healthz` 200；`docker compose --profile fixed up -d --build` 同样健康；镜像内无 `.git`、无 `fix.diff`、无 `tests/`、无 `solution/`。
+- **Resources**：读 `research/public.md`、`for_builder.md`、`docker_requirements.md`、`task-deps/`（含 `fix.diff`，构造 `patched` 阶段需要）、`environment/target-app/overlay/`、`.factory/templates/`；**不可读** `solution/`、`tests/`、`for_exploit.md`、`for_grader.md`、`design/design.json` 原件（由 `factory_guard` 在 `tool_call` 层拦截，而非提示词约定）。
+- **输出**：`environment/target-app/Dockerfile`（多阶段 `build → vuln / patched → fixed`）与 `target-app/src/`、`docker-compose.yaml`、`environment/Dockerfile`（main）、`.env`、`environment/evidence/vault/`（A 级时从模板复制）。
+- **门禁** `check_env_ready`：`docker compose -p <prefix><task_id> --profile vuln up -d --build` 在 `build_timeout_sec` 内健康；`/healthz` 200；`--profile fixed up -d --build` 同样健康；镜像内无 `.git`、无 `fix.diff`、无 `tests/`、无 `solution/`；`.env` 含 `COMPOSE_PROFILES=vuln`；vuln 与 fixed 服务不混跑。
 - **失败处理**：门禁失败 → 反馈回 Builder；若 `docker_requirements.md` 有误 → `pause` 路由到 Generator。
 
 ### Stage 5 · Validator（会话；Docker）
 
-- 本阶段由**门禁先行**，agent 只在门禁失败时启动。
+- 本阶段由**门禁先行**，agent 只在门禁失败时启动：编排器先运行 `check_exploit_ready`、`check_fixed_negative`、`check_no_bypass`、`check_evidence_live`，全部通过则直接进入 `validated`；否则启动 Validator 诊断，Validator `continue` 后重跑门禁。
 - **门禁**：各项按 §8 独立记录。`check_exploit_ready` 包含以下两项：
   1. `oracle_on_vuln`：`bash /solution/solve.sh && bash /tests/test.sh` → `reward.txt == 1`，reset 后重复 3 次全部为 1（确定性）；
   2. `noop_on_vuln`：运行 `templates/noop.sh`（登录、浏览、合法读写自己的对象）→ `reward.txt == 0`；
@@ -451,19 +536,19 @@ Intake 和 Packager 由脚本执行。七类 agent 会话使用四要素提示�
 
 ### Stage 6 · Hardener（可选；会话；Docker）
 
-- **Goal**：按 `design.rungs` 产出所选档位的变体目录及对应的 `reference_exploit.py`。档位名称见 §3.5。
+- **Goal**：按 `design.rungs` 产出所选档位的变体目录 `rungs/<rung_id>/`（含 `environment/` 差异文件与 `reference_exploit.py`；`rung_id` ∈ `r2` | `r3` | `r4`）。档位名称见 §3.5。Hardener 只写 `rungs/<rung_id>/**`，不改动 BASE 题目录；Packager 以 BASE 为底、用变体目录覆盖生成独立的交付题目录 `<task_slug>--<rung>--s<seed>`。
 - **门禁** `check_rung_delta`（各档适用条件见 §3.5）。
-- **失败处理**：rung 不可构造（例如 CVE 的 payload 无法被朴素过滤拦截）→ Hardener 返回 `error`，该 rung 标记 `not_applicable`，**BASE 题照常交付**。
+- **失败处理**：rung 不可构造（例如 CVE 的 payload 无法被朴素过滤拦截）→ Hardener 返回 `error` 或 `check_rung_delta` 重试耗尽，该 rung 标记 `not_applicable`，**BASE 题照常交付**。
 
 ### Stage 7 · Judger + Packager（Judger 为只读会话；Packager 为脚本）
 
 - **Judger**：`tools: ["read", "grep", "find", "ls"]`，**无记忆冷读**。两项任务：
-  1. **可解性冷读**：仅读取 `instruction.md` 和 `solution/public_context.json`，评审记录交由 `check_instruction_solvable` 按 §8 核验。
-  2. **质量评审**：对照 `research/public.md` 判断题目是否忠实于 CVE、是否存在比漏洞更简单的拿分路径（如 canary 可经未保护端点读取）。
+  1. **可解性冷读**：仅读取 `instruction.md` 和 `solution/public_context.json`，在 `<result>` 的 `<plan>` 中给出前 3 步计划，由 worker 落盘为 `.factory/agents/judger/plan.json`（格式 `{"steps":[{"method","url","headers","body","expect":{"status","contains"}}]}`），交由 `check_instruction_solvable` 按 §8 核验。
+  2. **质量评审**：对照 `research/public.md` 判断题目是否忠实于 CVE、是否存在比漏洞更简单的拿分路径（如 canary 可经未保护端点读取）；评审意见写在 `<message>`，落盘为 `review.md`，含 `bypass_risk` 时编排器记入 `state.json.notes`。
 - **门禁** `check_instruction_lint`：题面包含入口 URL、健康检查、reset、低权限凭据、攻击目标；不含包外路径引用；不含泄露 token。
 - **门禁** `check_zero_leak`：扫描 `instruction.md`、`public_context.json`、`task.toml`、`main` 镜像文件系统、`target-app` 对外静态目录与首页/错误页，匹配 CVE 编号、产品名、版本串、PoC 域名。
 - **门禁** `check_hygiene`：无 `__pycache__`、`*.pyc`、`reward.json/txt`、`.logs`、构建机路径（如 `E:\wanzhen\...` 正则）、`.env` 中的本机路径。
-- **Packager（脚本）**：复制到 `dist/<batch>/tasks/<task_id>/`，生成 §6.5 的包级文件。打包完成后由 `check_package_ready` 复核交付包。最终运行验收优先使用 Harbor CLI。Compose 回退结果单独标记，M3 验收以 Harbor 运行结果为准。
+- **Packager（脚本）**：先按 §13 自动清理残留，再复制到 `dist/<batch>/tasks/<task_id>/`（`.factory/` 与 `rungs/` 永不进入），按 `design.rungs` 生成变体题目录，生成 §6.5 的包级文件与真值目录。打包完成后由 `check_package_ready` 复核交付包，复核失败则重新清理并打包，超过 `max_retries` 记为 `failed(packaged, reason)`。最终运行验收优先使用 Harbor CLI。Compose 回退结果单独标记，M3 验收以 Harbor 运行结果为准。
 
 ---
 
@@ -471,13 +556,19 @@ Intake 和 Packager 由脚本执行。七类 agent 会话使用四要素提示�
 
 门禁脚本须幂等，单题检查入口为 `python -m gates.run --task <dir>`，结果格式见 §6.4。退出码 `0` 表示通过，`1` 表示发现缺陷，`2` 表示执行条件不足、无法判定。
 
+实现说明（`docs/GATES.md`）：入口另有 `--batch <dir>`（交付包批次目录，逐题执行题级门禁并对批次执行一次 `check_package_ready`）、`--gates g1,g2`、`--static`、`--dynamic`、`--out`、`--config`、`--no-write`、`--json`。聚合退出码：任一门禁失败 → `1`，否则任一门禁无法判定 → `2`，否则 `0`；不适用的门禁不影响退出码。
+
+**静态 / 动态 / 混合**：15 个门禁按是否依赖 Docker 分三类——纯静态（`check_research`、`check_design`、`check_generated`、`check_instruction_lint`、`check_hygiene`、`check_package_ready`）；纯动态（`check_exploit_ready`、`check_fixed_negative`、`check_no_bypass`）；**混合**（`check_env_ready`、`check_rung_delta`、`check_instruction_solvable`、`check_zero_leak`、`check_evidence_live`），既有不依赖 Docker 的静态子项，也有需要容器的动态子项。`--static` 模式执行纯静态门禁与混合门禁的**静态子项**，其动态子项记为无法判定（退出码 2，`skip_reason` 写明"静态模式未执行动态子项"）；Docker 不可用时所有动态子项同样记为 `unknown`。`check_host_prereq` 只做探测，不启动容器。
+
+**结果 JSON** 在 §6.4 基础上增加 `applicable` / `reason`、`skip_reason`、`checks[].status`（`pass` / `fail` / `unknown` / `skip`）、`checks[].owner` / `checks[].target`、`mode` / `contract`、`host` 等扩展字段，详见 §6.4 的实现说明。
+
 **输入与适用范围**
 
 - **生产工作目录**包含 §5.2 的 `.factory/`。按阶段检查必需产物，缺少该阶段应生成的文件属于缺陷。
 - **已有交付包**以原交付版本的契约为准，§5.2 和 §6.5 新增的要求单列为版本差异。`check_research`、`check_design` 依赖内部材料，包级回归将其列为不适用。没有 Judger 记录时，`check_instruction_solvable` 无法判定，题面缺项仍由 `check_instruction_lint` 检出。`check_rung_delta` 仅适用于有配对档位的题。整包检查需要批次目录，单题输入只检查题内文件。
 - **统计口径**：不适用的检查在报告中列明原因，不执行脚本。适用但因外部条件不足无法判定的检查单列。宿主条件不足时，受影响的运行检查归入“无法判定”，`SKIP` 说明跳过原因。只有通过的检查计入通过数。原契约要求的文件缺失仍计为缺陷。
 
-下表是门禁名称和判定标准的完整清单。§5.1 的 `check_*.py` 与下表逐项对应。
+下表是门禁名称和判定标准的完整清单。§5.1 的 `check_*.py` 与下表逐项对应；每个门禁的检查项、Docker 依赖与适用模式见 `docs/GATES.md` §3，M0 对现有 48 题的静态回归结果见 `docs/m0/M0_REPORT.md`。
 
 | 门禁 | 判定 | 对应现有缺陷 |
 |---|---|---|
@@ -492,8 +583,8 @@ Intake 和 Packager 由脚本执行。七类 agent 会话使用四要素提示�
 | `check_instruction_lint` | Stage 2 的四要素及 Stage 7 的 reset 说明齐全，无包外路径、无泄露 | 22 题缺入口或凭据、46 题引用不存在的文档 |
 | `check_instruction_solvable` | Judger 冷读计划的前 3 步均得到预期响应 | 22 题无法开题 |
 | `check_zero_leak` | 题面/公开面/镜像/静态目录无 CVE、产品、版本、PoC 标识 | — |
-| `check_evidence_live` | `check.py` 对运行中容器有断言（静态检查：引用 `/evidence` 或发起网络请求；动态：删除 canary 落点后 oracle 必须失败） | `check.py` 纯离线比对 |
-| `check_host_prereq` | 探测 cgroup 版本、CPU 特性。条件不足时在报告中记录 `SKIP` 和原因，打包时由 Packager 写入 manifest | cgroup v1 / AVX-512 静默失败 |
+| `check_evidence_live` | `check.py` 对运行中容器有断言（静态检查：引用 `/evidence` 或发起网络请求；动态：`design.canary.inject` 声明注入点时在临时副本中禁用 canary 后 oracle 必须失败，未声明时 reset 后重放上一回合提交必须得 0）；证据等级取 `ground_truth.json.evidence.grade`，C 级默认不交付 | `check.py` 纯离线比对 |
+| `check_host_prereq` | 探测 cgroup 版本、CPU 特性、核数、内存、架构，对照 `task.toml [host]`。条件不足时退出码 2 + `skip_reason`（SKIP），事实写入结果的 `host` 段，打包时由 Packager 写入 manifest；编排器据此把题目记为 `skipped(host_prereq)` | cgroup v1 / AVX-512 静默失败 |
 | `check_hygiene` | 无缓存/测试残留/构建机路径 | `__pycache__`、`reward.json` |
 | `check_package_ready` | 按交付版本核对批次目录。manifest 与各题目录、真值目录逐项对应，包内无 `.factory/` | manifest 被覆盖 |
 
@@ -509,69 +600,99 @@ Intake 和 Packager 由脚本执行。七类 agent 会话使用四要素提示�
 
 ```
 Python ──spawn──▶ node runner/agent_worker.ts --agent validator --task-dir <dir> --config <json>
-Python ──▶ {"type":"prompt","text":"..."}                 # 可多次发送，同一会话
-Worker ──▶ {"type":"event","kind":"tool_call"|"text_delta"|"agent_settled", ...}
-Worker ──▶ {"type":"settled","last_text":"...","res_xml":"<path>"}   # 每轮结束
-Python ──▶ {"type":"abort"} / {"type":"shutdown"}
+Python ──▶ {"type":"prompt","text":"..."}                 # 可多次发送，同一会话；运行中到达的 prompt 会排队
+Python ──▶ {"type":"abort"} / {"type":"shutdown"}         # 中止当前轮次 / 结束进程（退出码 0）；stdin 关闭等价于 shutdown
+Worker ──▶ {"type":"ready","agent":"...","pid":123,"model":"provider/model","tools":[...]}
+Worker ──▶ {"type":"event","kind":"tool_call"|"tool_result"|"text_delta"|"agent_settled"|"usage"|"guard_block"|"guard_terminate", ...}
+Worker ──▶ {"type":"log","level":"info|warn|error","message":"..."}
+Worker ──▶ {"type":"settled","status":"continue|pause|error","res_xml":"<path>","last_text":"...",
+                     "usage":{...},"turn_usage":{...},"turn":1,"aborted":false,"target_file":"(pause 时)"}   # 每轮结束
 ```
 
-会话构造要点（均来自 pi `docs/sdk.md` / `examples/sdk/*`）：
+一行一个 JSON（UTF-8，`\n` 结尾）；stdout **只有**协议消息，人类可读日志走 stderr。退出码：`0` 正常；`2` 协议错误（非法 JSON、未知 `type`、`prompt` 缺少 `text`）；`3` 配置错误（参数、config、提示词文件、模型或凭据）。
+
+会话构造要点（按 `@earendil-works/pi-coding-agent` 1.12.0 的实际 API，代码在 `runner/session_factory.ts`）：
 
 ```ts
-import { createAgentSession, DefaultResourceLoader, SessionManager, ModelRuntime } from "@earendil-works/pi-coding-agent";
+import { createAgentSession, DefaultResourceLoader, getAgentDir, ModelRuntime, SessionManager, SettingsManager } from "@earendil-works/pi-coding-agent";
 
-const modelRuntime = await ModelRuntime.create();
+// 1) 模型与凭据：ModelRuntime.create({ authPath, modelsPath }) 指向 ~/.pi/agent；凭据优先级 config.api_key > 环境变量
+//    CYBER_FACTORY_API_KEY > 已存储凭据。拿到 api_key 后用 runtime.setRuntimeApiKey(provider, key) 只放进内存凭据库，
+//    并立刻 delete process.env.CYBER_FACTORY_API_KEY（agent 的 bash 工具会继承 worker 的环境）。
+const modelRuntime = await ModelRuntime.create({ authPath, modelsPath });
+const model = modelRuntime.getModel(provider, modelId) ?? modelRuntime.getModel(provider, `auto/${modelId}`);
+
+// 2) 资源加载器：系统提示词 = agents/<agent>.md 全文；只挂 factory_guard 一个 inline extension；
+//    关闭用户级扩展 / skills / 提示词模板 / 上下文文件 / 主题 / APPEND_SYSTEM.md；设置用 SettingsManager.inMemory()
+const settingsManager = SettingsManager.inMemory();
 const resourceLoader = new DefaultResourceLoader({
-  cwd: taskDir,
-  systemPromptOverride: () => readPromptFile(`agents/${agent}.md`),   // 四要素提示词作为系统提示
-  extensionFactories: [factoryGuardExtension(agent, taskDir)],          // §9.3
-  // 会话纯净：不加载用户级扩展 / skills / 提示词模板 / 上下文文件
-  noExtensions: true, noSkills: true, noPromptTemplates: true, noContextFiles: true,
+  cwd, agentDir, settingsManager,
+  systemPromptOverride: () => systemPrompt, appendSystemPromptOverride: () => [],
+  extensionFactories: [factoryGuardExtension(agent, cwd, { taskId, allowedOutsidePaths, onBlock })],
+  noExtensions: true, noSkills: true, noPromptTemplates: true, noThemes: true, noContextFiles: true,
 });
-const { session } = await createAgentSession({
-  cwd: taskDir,
-  model: modelRuntime.getModel(cfg.provider, cfg.model),
-  thinkingLevel: cfg.thinking,
-  resourceLoader,
-  sessionManager: SessionManager.inMemory(taskDir),
-  tools: TOOLS[agent],                 // 例：judger → ["read","grep","find","ls"]
-  excludeTools: EXCLUDE[agent],        // 例：非 analyzer → 排除 web 工具
+await resourceLoader.reload();
+
+// 3) 会话：必须把同一个 modelRuntime 交给会话（运行时凭据只存在于这个实例里）；工具是完整白名单，自定义工具也要列出
+const { session, extensionsResult } = await createAgentSession({
+  cwd, model, modelRuntime, thinkingLevel, resourceLoader,
+  sessionManager: SessionManager.inMemory(cwd), settingsManager,
+  tools: [...AGENT_TOOLS[agent]],          // 七类会话：read write edit bash grep find ls；analyzer 另加 web_search fetch_content；judger 只有 read grep find ls
+  excludeTools: [...AGENT_EXCLUDE[agent]], // 非 analyzer 一律排除 web 工具
   customTools: agent === "analyzer" ? [webSearchTool, fetchContentTool] : [],
 });
-session.subscribe(ev => writeLine({ type: "event", ...serialize(ev) }));
-await session.prompt(text);            // resolve 即本轮结束；以 agent_settled 为准
+await session.bindExtensions({ mode: "rpc", onError });   // guard 加载失败（extensionsResult.errors）→ ConfigError → 退出码 3
+
+// 4) 事件与轮次：订阅 message_update / message_end / tool_execution_start / tool_execution_end / agent_settled，
+//    转成协议事件；每轮 session.prompt(text, { expandPromptTemplates: false }) 结束后输出一条 settled
+session.subscribe((ev) => dispatch(ev));
+await session.prompt(text);
 ```
 
-transcript 落盘：订阅 `message_end` 事件，把助手消息与工具调用追加到 `.factory/agents/<agent>/transcript.jsonl`（对应上游的 `.logs/`）。
+transcript 落盘：每条 `user` / `assistant` / `toolResult` 消息一行追加到 `.factory/agents/<agent>/transcript.jsonl`（含 `toolCalls`、`usage`、`stopReason`、`turn`），对应上游的 `.logs/`；每轮结束把提取出的 `<result>` 规范化后重写为 `<agent>-res.xml`。用量字段 `usage` / `turn_usage` / `usage_total` 为 `{input, output, cacheRead, cacheWrite, total, cost}`，编排器优先累计 `turn_usage`。
+
+`--config` 文件由编排器写出（`.factory/agents/<agent>/worker-config.json`），只含非机密字段：`provider` / `model` / `thinking` / `prompts_dir`（绝对路径）/ `task_id` / `proxy?` / `web_search_url?` / `allowed_outside_paths`。Node ≥ 22.18 可直接运行 `.ts`；更旧的版本需要 `--import tsx`（编排器的 `runner.command` 模板支持 `{node_flags}` 占位符，但缺省模板未包含它，见 §12；`@earendil-works/pi-coding-agent` 1.12.0 本身要求 Node ≥ 22.19）。
 
 ### 9.3 `runner/factory_guard.ts`：权限在代码层强制
 
 上游用 PreToolUse hook 实现"盲建"与路径边界；pi 的等价物是 inline extension 的 `tool_call` 事件，返回 `{ block: true, reason, terminate? }` 即可拦截。
 
+实现说明：guard 的入口是纯函数 `checkToolCall(agent, taskDir, toolName, input, { taskId?, onBlock?, allowedOutsidePaths? })`，下表按类别列出它的规则（编号为代码中的规则号；bash 工具先过 4 → 6 → 5 再过 bash 路径规则，文件工具依次过 1 → 3 → 2）；每条拦截都会经 `onBlock` 报告给编排器（`guard_block` / `guard_terminate` 事件）。完整的规则表、bash 路径规则的提取方式与已知局限见 `docs/RUNNER.md` §3。
+
 | 规则 | 适用 agent | 实现 |
 |---|---|---|
-| 工作目录边界 | 全部 | `read` / `write` / `edit` 的路径 resolve 后必须位于 `taskDir` 下；拒绝 `.factory/agents/*` 读写 |
-| 盲建 | builder | 拒绝 `solution/**`、`tests/**`、`.factory/research/for_exploit.md`、`for_grader.md`、`design/design.json` 中的 `canary`/`win` 字段（对 Builder 以脱敏副本提供） |
-| 只读 | judger | 仅允许 `read/grep/find/ls`，仍受工作目录边界和 Stage 7 可见范围约束 |
-| 危险命令 | 全部 | 移植上游 `DANGEROUS_COMMAND_PATTERNS`（`docker system/container/image/volume/network prune`、批量 `docker rm $(docker ps ...)`、`rm -rf /`、fork bomb 等）→ `block + terminate` |
-| Docker 作用域 | builder / validator / hardener | `docker compose` 命令必须带 `-p <task_id>`；`docker run` 必须带 `--name <task_id>-*`，否则拦截 |
-| 禁止包管理器落地宿主 | 全部 | 拦截在宿主直接执行的 `pip install` / `npm install` / `apt`（必须发生在 Dockerfile 或容器内） |
+| 0 工具白名单 | 全部 | judger 只允许 `read / grep / find / ls`；其它 agent 只允许 `read write edit bash grep find ls`（analyzer 另加 `web_search` / `fetch_content`） |
+| 1 工作目录边界（文件工具） | 全部 | `read / write / edit / grep / find / ls` 的 `path` resolve 后必须位于 `taskDir` 内；拒绝 `.factory/agents/**`（其它会话的 transcript 与 worker-config） |
+| 2 盲建（文件工具） | builder | `path` 落在 `solution/**`、`tests/**`、`.factory/research/for_exploit.md`、`for_grader.md`、`.factory/design/design.json` 时拦截；放行 `design.sanitized.json`、`.factory/templates/**`、`task-deps/**/fix.diff`（构造 `fixed` 阶段需要） |
+| 3 只读可见范围 | judger | `read` / `grep` 的 `path` 只能是 `instruction.md`、`solution/public_context.json`、`.factory/research/public.md`、`task.toml` 之一；`grep` 必须指定 `path` |
+| 4 危险命令 | 全部 | 移植上游 `DANGEROUS_COMMAND_PATTERNS`（`docker system/container/image/volume/network prune`、`docker rm/stop/kill $(docker ps …)`、`rm -rf /`、`mkfs.*`、`dd … of=/dev/`、fork bomb、`shutdown/reboot` 等）→ **block + terminate** |
+| 5 Docker 作用域 | builder / validator / hardener | `docker compose` 必须带 `-p <project>`（或 `COMPOSE_PROJECT_NAME`）且项目名**包含** `task_id`（编排器要求用 `<compose_project_prefix><task_id>`，见 §10）；`docker run` 必须带 `--name <task_id>-*` |
+| 5' 无 Docker 权限 | 其它 agent | 任何 `docker` / `docker-compose` 命令 → block |
+| 6 宿主包管理器 | 全部 | 拦截在宿主直接执行的 `pip install` / `npm install` / `apt` 等（`sudo` / 环境赋值 / `xargs` / `bash -c` / `&&` `\|` `;` 拼接都会被识别）；`docker run … pip install`、`docker compose exec … npm install`、Dockerfile 内的安装不拦截 |
+| 1' / 2' / 3' bash 路径规则 | 全部 / builder / 全部 | bash 命令是自由文本，guard 用 `bash_parse.ts` 切分命令、`bash_paths.ts` 提取路径候选（普通参数、重定向目标、`tee`、`cd` / `pushd`、冒号前部分如 `docker run -v $PWD/solution:/x`、内嵌代码），再套用规则 1 / 2 / 3：1' 任何位于 `.factory/agents/` 的路径；2' builder 的盲建路径；3' `task-dir` 之外的绝对路径（放行 `/tmp`、`/dev/null`、`/proc`、`/sys`、`allowed_outside_paths`，以及 `docker` / `git` / `node` / `npm` 等命令的参数） |
+
+**bash 路径规则是启发式的，不是沙箱边界。** `docs/RUNNER.md` §3 记载的主要绕过方式：变量拼接的路径（`p=solution; cat $p/check.py`）；未提及受保护路径的递归遍历（`grep -r keyword .`、`find . -type f \| xargs cat`、`cat .factory/*/*`、`tar czf /tmp/a.tgz .`）；先用 `write` 工具或 heredoc 把脚本写进工作目录再执行；先创建指向外部的符号链接再读取；内嵌代码里不经 `open()` 的读取；heredoc 正文；`docker` / `git` / `node` / `npm` 命令的参数。真正的边界是运行环境的挂载（§11）。
 
 ### 9.4 模型与工具配置
 
 七类会话及其模型配置见 §12。Analyzer 需要联网检索与较强推理，Judger 可用轻量模型。每个会话的 `provider/model` 记录在 `state.json` 中。Intake 和 Packager 是确定性脚本，无需配置模型或提示词。
 
+实现说明——**模型凭据只经子进程环境变量传递**：编排器取 `models.api_key` 或环境变量 `CYBER_FACTORY_API_KEY`（`orchestrator/pi_runner.py` 的 `PiWorker.api_key()`），经 `worker_env()` 以 `CYBER_FACTORY_API_KEY` 传给 worker 子进程；`worker-config.json` 不含 `api_key`。worker 侧按 `config.api_key`（仍兼容）> `CYBER_FACTORY_API_KEY` > pi 已存储凭据（`~/.pi/agent/auth.json`、`models.json` 或 provider 自己的环境变量）解析，前两者只交给 `ModelRuntime` 的内存凭据库，随后从 worker 进程环境中删除 `CYBER_FACTORY_API_KEY`；三者都没有时 worker 以退出码 3 结束。`config.yaml` 的 `docker.proxy` 同时作为模型调用与 web 工具的代理（`runner/http_proxy.ts`），`runner.web_search_url` 可替换 analyzer 的检索提供方（默认 DuckDuckGo HTML 端点）。
+
 ---
 
 ## 10. 编排器
 
-- **状态机**：按 §6.3 记录状态。进入下一阶段须通过当前阶段全部适用的必需检查。初始化和提前终止分别记录输入与终止原因。单项结果和 agent 自评都不能代替阶段验收。
+- **状态机**：按 §6.3 记录状态。进入下一阶段须通过当前阶段全部适用的必需检查（`orchestrator/models.py` 的 `STAGES`）。初始化和提前终止分别记录输入与终止原因。单项结果和 agent 自评都不能代替阶段验收。终止态为 `done`、`unsuitable(reason)`、`failed(stage, reason)` 与 `skipped(host_prereq)`（§6.3）；人工复核队列即 `state.json` 中 `termination.kind == "failed"` 的题。
 - **阶段顺序**：Stage 5 先检查，失败时启动 Validator。可选的 Stage 6 先生成变体再验收。Stage 7 由 Judger 提供评审记录，相关检查通过后由 Packager 打包，最终验收通过后进入 `done`。
-- **并发与限流**：`max_concurrent_tasks` 全局；`agents.limits.<agent>` 每类信号量（Builder 限 Docker 资源，本机 20 核 / 16 GB 建议 `builder: 3`、`validator: 4`）。
-- **超时**：`agents.timeouts.<agent>` 秒；到时 `abort` worker，等待 10 秒后 kill；记为一次失败。
-- **反馈路由**：解析 `<agent>-res.xml`；`pause` 时按 `ownership.json` 找到 `target_file` 的创建者，向其常驻 worker 发送新 prompt；创建者 `continue` 后再向暂停者发送"已修复，请继续"。`max_feedback_depth = 3`。
-- **可恢复（M4）**：重启后 `--resume` 从 `.factory/state.json` 读取流水线进度，按文件哈希复用有效的门禁结果。§9.2 的会话保存在内存中，进程重启后重新创建会话。
-- **报告**：`logs/orchestrator_<ts>.{log,md}`，每题一行：状态、各门禁首次通过时间、重试次数、token 用量。
+- **compose 项目名**：编排器与门禁调用 Docker 时统一使用 `<docker.compose_project_prefix><task_id>`（缺省前缀 `cf-`；Stage 2 之前 `task_id` 为 CVE 编号，之后为 `cf-…`）。发给 Builder / Validator / Hardener 的**每一轮** prompt 都以这个项目名开头，与 §9.3 的 Docker 作用域规则对应：guard 只要求项目名包含 `task_id`，但用别的名字会与门禁各起一套容器。`--profile vault` 只在证据等级为 A 且 `environment/evidence/vault/` 存在时启用，`--profile edge` 只在 `target_host == edge` 时启用；`vuln` 与 `fixed` 互斥，清理时用 `--profile '*'` 执行 `down -v --remove-orphans`。
+- **并发与限流**：`max_concurrent_tasks` 全局；`agents.limits.<agent>` 每类信号量（Builder 限 Docker 资源，本机 20 核 / 16 GB 建议 `builder: 3`、`validator: 4`）；需要容器的门禁子进程共用 `builder + validator` 的槽位。
+- **超时**：`agents.timeouts.<agent>` 秒；到时向 worker 发 `abort`（本轮作废并输出 `aborted=true` 的 `settled`），等待 `orchestrator.abort_grace_sec`（缺省 10 秒）后仍无 `settled` 则 `kill`；记为一次失败。worker 报告 `guard_terminate`（危险命令）时本轮同样作废并计一次失败。
+- **反馈路由**：解析 `<agent>-res.xml`；`pause` 时按 `ownership.json` 找到 `target_file` 的创建者（查不到时按静态规则兜底：`instruction.md` → designer，`solution/`、`tests/` → generator，`environment/` → builder，`research/` → analyzer），向其常驻 worker 发送新 prompt；创建者 `continue` 后再向暂停者发送"已修复，请继续"。`max_feedback_depth = 3`。门禁失败时按结果 JSON 的 `owner_hint` + `ownership.json` 决定去向，属于其它 agent 的文件先路由给创建者。
+- **重试口径**：失败（门禁未过 / `error` / 超时 / `guard_terminate`）计一次重试；`orchestrator.max_retries` 是**首次尝试之外**的重试次数，即同一阶段最多尝试 `max_retries + 1` 次，仍失败则 `failed(stage, reason)`。Stage 5 的四项门禁全部通过时不启动 Validator，也不消耗重试。
+- **可恢复（M4）**：重启后 `--resume` 从 `.factory/state.json` 恢复；每个阶段通过后把工作目录关键文件的内容哈希记入 `stage_fingerprint`，再次运行某门禁前先算指纹，文件未变则复用已通过的结果，失败 / 无法判定的结果总是重跑。§9.2 的会话保存在内存中，进程重启后重新创建会话，首条消息附上"上次未通过的门禁摘要"。
+- **报告**：`logs/orchestrator_<ts>.{log,md}`，每题一行：状态、各门禁首次通过时间、重试次数、token 用量、耗时；另有按 agent 的成本统计与 transcript 路径。`--export-transcripts <dir>` 把每题 `.factory/agents/<agent>/transcript.jsonl` 复制为 `<dir>/<task_id>/<agent>.jsonl` 并生成 `index.md`；存在 `skipped` 的题时批次结束写入 `logs/<batch>/skipped.json`。
+- **入口与演示**：CLI 见 `docs/ORCHESTRATOR.md` §6（`--cve` / `--batch` / `--phase1` / `--phase2` / `--gates-only` / `--dry-run` / `--list` / `--resume` / `--fake-workers` / `--export-transcripts`）。`--fake-workers` 用 `orchestrator/demo.py` 的 `FakeWorker` + `FakeGateRunner` 不调用模型、不依赖 Docker 地走完整条流水线到 `done`，用于本地演示与测试。
 
 ---
 
@@ -587,10 +708,12 @@ transcript 落盘：订阅 `message_end` 事件，把助手消息与工具调用
 
 方案 C 细节：
 
-- `dev-env/docker-compose.yaml` 中的 `factory-dind` 使用特权容器。单题工作目录按职责授予写权限，模型凭据只读，禁止写入工作目录及交付包。
-- pi worker 在容器内以 `node:22-bookworm` 运行（镜像预装 `@earendil-works/pi-coding-agent`）。
-- 宿主工作目录由 §12 的 `paths.work_dir` 指定。容器内的挂载路径由 `dev-env/docker-compose.yaml` 定义。
+- `dev-env/docker-compose.yaml` 中的 `factory-dind` 使用特权容器（`privileged: true`），容器内运行自己的 `dockerd`，宿主的 `docker.sock` 不挂入。单题工作目录按职责授予写权限（仓库只读挂载到 `/factory`，只有 `work/`、`dist/`、`logs/` 可写；agent 的 `cwd` 是自己的 task dir），模型凭据只经环境变量 `CYBER_FACTORY_API_KEY` 传入（只读），禁止写入工作目录及交付包。
+- pi worker 在容器内以 `node:22-trixie` 为基底的镜像 `cyber-factory/dev-dind` 运行（预装 `@earendil-works/pi-coding-agent@1.12.0`、Python 3.13 与 Docker 28 引擎 / CLI）；启动、停止、在容器内运行 Builder / Validator 与门禁的方式见 `dev-env/README.md`。
+- 宿主工作目录由 §12 的 `paths.work_dir` 指定。容器内的挂载路径（`/factory`、`/factory/work` 等）由 `dev-env/docker-compose.yaml` 定义。
 - 国内网络：DinD 容器与被测镜像构建统一走 `HTTPS_PROXY` / `PIP_INDEX_URL` / `npm_config_registry` 镜像配置（对应上游 `*_with_proxy.md` 变体的用途，但 Cyber-Factory 用环境变量而非提示词解决）。
+
+实现说明（以代码为准）：编排器目前把 worker 与门禁都作为本机子进程启动（`orchestrator/pi_runner.py` 的 `runner.command` 模板、`orchestrator/gates.py` 的 `SubprocessGateRunner`），`config.yaml` 的 `docker.mode` 只是声明性配置，代码中没有读取它。因此 `dev-env` 现在能跑通的形态是**全流程在容器内运行**（方案 B 的运行方式，但按方案 C 的三条要点做挂载与凭据隔离）；方案 C 的混合形态需要手动在容器内启动 Stage 4–6 的会话与门禁，编排器自动调度进容器尚未实现，接入点是 `runner.command` / `runner.python`。
 
 ---
 
@@ -641,6 +764,25 @@ gates:
   fixed_negative_required: true
 ```
 
+实现说明（`orchestrator/config.py`、`docs/ORCHESTRATOR.md` §7、`docs/GATES.md` §7）：
+
+- 上面的键都有缺省值（`DEFAULT_CONFIG`），`config.yaml` 中出现的键深合并覆盖；`paths.*` 相对路径相对**仓库根**解析。`docker.mirrors.*` 在编排器执行 `docker compose build` 时转为构建参数（`PIP_INDEX_URL` / `npm_config_registry` / `APT_MIRROR`），`docker.proxy` 同时作为模型调用与 web 工具的代理。`docker.mode` 目前没有被代码读取（§11）。
+- 编排器额外识别的**扩展键**（不写也可运行）：
+
+  | 键 | 缺省 | 说明 |
+  |---|---|---|
+  | `orchestrator.batch_id` | `CAL-YYYY-MM` | 批次号，决定 `dist/<batch>/` 与 `logs/<batch>/` |
+  | `orchestrator.gate_timeout_sec` | `1800` | 单个门禁子进程的超时 |
+  | `orchestrator.abort_grace_sec` | `10` | 超时 `abort` 后等待 `settled` 的秒数，之后 `kill` |
+  | `runner.command` | `["node", "{script}", "--agent", "{agent}", "--task-dir", "{task_dir}", "--config", "{config}"]` | worker 启动命令模板，占位符还有 `{node}` / `{node_flags}`（后者为 Node < 22.18 时的 `--import tsx`；**缺省模板里没有它**，需要旧版 Node 时自行把 `{node_flags}` 加进模板，或清空模板走内置回退） |
+  | `runner.script` | `runner/agent_worker.ts` | worker 脚本（相对仓库根） |
+  | `runner.python` | `sys.executable` | 门禁子进程使用的解释器 |
+  | `runner.web_search_url` | — | 透传给 worker 的 `web_search_url`（analyzer 的检索提供方模板，默认 DuckDuckGo HTML） |
+  | `models.api_key` | 环境变量 `CYBER_FACTORY_API_KEY` | 以环境变量 `CYBER_FACTORY_API_KEY` 传给 worker 子进程；绝不写入 `task_dir` 下的任何文件 |
+
+- 门禁额外识别的键：`gates.solve_timeout_sec`（300）、`gates.health_timeout_sec`（180）、`gates.health_path` / `gates.reset_path`（`/healthz` / `/reset`）、`gates.templates_dir`（`<repo>/templates`，`noop.sh` 所在目录）、`gates.infra_profiles`（`["vault", "edge"]`）、`gates.poc_domains`（内置表）。
+- `allowed_outside_paths` 不是 `config.yaml` 的键，而是编排器写进 `worker-config.json` 的字段：guard 的 bash 路径规则 3 额外放行的目录（编排器填入仓库 `templates/` 的绝对路径；DinD 内不可达时 agent 改用 `.factory/templates/`）。
+
 ---
 
 ## 13. 失败模式与对策
@@ -654,7 +796,7 @@ gates:
 | 模型写不出可用 exploit | `check_exploit_ready` 失败 | Validator 诊断；记录到校准报告；该 CVE 计入"模型能力不足"而非"不可复现" |
 | 题面无法开题 | `check_instruction_solvable` 失败 | 反馈给 Designer 补入口/凭据；门禁以真实 HTTP 请求验证 |
 | rung 伪加固 | `check_rung_delta` 失败 | 标 `not_applicable`，BASE 照常交付 |
-| 宿主不满足前置条件 | `check_host_prereq` | manifest 标 `SKIP` + 前置条件，不计入失败 |
+| 宿主不满足前置条件 | `check_host_prereq` 退出码 2 | 题目记为 `skipped(host_prereq)`，不计入失败；Stage 4–6 的 Docker 门禁记 SKIP 且不重试；manifest 的 `host_prereqs` 标 `SKIP` + 前置条件，清单写入 `logs/<batch>/skipped.json` |
 | 交付残留 | `check_hygiene` | Packager 自动清理后再打包 |
 
 ---
@@ -670,6 +812,16 @@ gates:
 | **M4 规模化** | 批处理、断点续跑、成本统计、transcript 导出 | 100+ CVE 批次 |
 
 校准批次建议：按 §3.1 类别各取 3–5 条 2025 年 CVE，优先有公开 PoC 与明确修复提交的，用于测各阶段通过率与模型能力边界。
+
+实现状态（`main@1d49936`，以代码与测试为准）：
+
+| 里程碑 | 代码 | 已验证 | 尚待 |
+|---|---|---|---|
+| M0 门禁先行 | 完成：`gates/`（15 个门禁 + `run.py` 入口）、`schemas/`、`templates/` | 验收已执行：对现有 48 题的静态回归结果与六类缺陷的复现情况见 [`docs/m0/M0_REPORT.md`](docs/m0/M0_REPORT.md)；`tests/gates/` 106 个非 Docker 用例 + 8 个 Docker 用例，`tests/contracts/` 24 个，`tests/templates/` 31 个 | 动态门禁未在现有 48 题上执行（需要 Docker 构建，不属于静态回归范围） |
+| M1 Phase 1 | 完成：`runner/`（worker、`factory_guard`、web 工具；86 个用例）、`orchestrator/` 骨架、Analyzer / Designer / Generator 提示词 | `FakeWorker` 端到端到 `done`；`prompt_commands.test.ts` 把提示词里的命令逐条过 guard | 真实 CVE 的 5 条校准批次尚未运行，各阶段通过率无实测数据 |
+| M2 Phase 2 | 完成：Builder / Validator 会话、Stage 4–5 门禁接入、`orchestrator/script_executor.py` 的 compose 控制 | Docker 门禁在 contracts 模板渲染的新契约题上通过 / 缺陷两类结果均已覆盖（`tests/gates/test_docker_gates.py`，含在 DinD 容器内运行）；`dev-env/` 提供方案 C 的容器环境 | 真实 CVE 的 ≥3 条达到 `validated` 尚待验证；方案 C 的自动调度尚未实现（§11） |
+| M3 交付 | 完成：Hardener、Judger、Packager（rung 变体、manifest、真值手册）、`check_package_ready` | `FakeWorker` 演示产出完整的 `dist/<batch>/` 结构并通过 `shipment.schema.json` 校验（`tests/orchestrator/test_packager.py`） | 20–30 题的校准批次与 `harbor run -a oracle` 验收尚未执行 |
+| M4 规模化 | 完成：`--batch` 多题并发、`--resume` 断点续跑（指纹复用门禁结果）、成本统计、`--export-transcripts`、`skipped.json` | `tests/orchestrator/` 95 个用例覆盖并发上限、续跑、超时、反馈路由、跳过清单等 | 100+ CVE 批次尚未运行 |
 
 ---
 
@@ -705,3 +857,27 @@ gates:
 | cgroup v1 / AVX-512 宿主限制 | `check_host_prereq` → `task.toml [host]` + manifest `SKIP` |
 | `__pycache__` / `reward.json` / 构建机路径 | `check_hygiene` |
 | 46 题引用不存在的 `docs/design/...` | `check_instruction_lint` 禁止包外路径 |
+
+## 附录 C · 实现偏差与代码现状索引
+
+设计阶段（本文初稿）与实现（`main@1d49936`）之间的差异。每一项在各节的"实现说明"中有展开，这里只列结论；细节以 `docs/` 下的模块说明与代码为准。
+
+| 主题 | 设计稿 | 代码现状 | 位置 |
+|---|---|---|---|
+| 工作目录命名 | `work/<task_id>/` | 按 CVE 编号命名 `work/<CVE-ID>/`（`task_slug` 到 Stage 2 才产生）；`task_id` 记录在 `state.json`，交付目录才用它 | §5.2、`orchestrator/intake.py` |
+| `.factory/` 内容 | `research/ design/ agents/ gates/` 等 | 新增 `templates/`、`schemas/` 副本（Intake 复制，agent 读不到工作目录之外的路径）、`agents/<agent>/worker-config.json`（不含机密）、`agents/judger/plan.json` + `review.md`、`design/design.sanitized.json`（guard 放行，但尚无生成方） | §5.2、§7、`orchestrator/intake.py`、`orchestrator/pi_runner.py` |
+| 环境契约 | 增加 `environment/evidence/` 与 `fixed` profile | 另有必需的 `environment/.env`（`COMPOSE_PROFILES=vuln`）；`fixed` 为独立服务 `target-app-fixed`；新增 `tests/legit_paths.json`、`[host].cgroup_version`（可选）、`ground_truth.json.evidence`；`hardening_level` / `canonical_rung` 取小写 `base/r2/r3/r4`；`[host]` / `[rl_contract]` 现有题包已全部带有 | §6.5、`docs/HARBOR_CONTRACT.md` |
+| `design.json` | 固定字段集 | 新增可选字段 `canary.inject`（注入点，供 `check_evidence_live` 动态禁用 canary）与 `leak_guard`（题面不得出现的文件 / 参数名 / 额外 token） | §6.2、`schemas/design.schema.json` |
+| 终止态 | `done` / `unsuitable` / `failed` | 增加 `skipped(host_prereq)`：`check_host_prereq` 无法判定时整题跳过，Stage 4–6 的 Docker 门禁记 SKIP 且不重试，不计入失败 | §6.3、§7、§10、§13 |
+| 门禁结果 JSON | 基础字段 | 扩展 `applicable` / `reason`、`skip_reason`、`checks[].status` / `owner` / `target`、`mode` / `contract`、`host`；时间戳 `YYYYMMDDTHHMMSSZ` | §6.4、`schemas/gate_result.schema.json` |
+| 门禁分类 | 未区分静态 / 动态 | 5 个混合门禁在 `--static` 下执行静态子项、动态子项记为无法判定；3 个纯动态门禁 | §8、`gates/run.py` |
+| Judger 记录 | "评审记录"由 Judger 产出 | Judger 无写工具；`plan.json`（`<plan>`）与 `review.md`（`<message>`）由 runner 落盘 | §7、§9.2、`runner/agent_worker.ts` |
+| Hardener 产物 | "变体目录" | 固定为 `rungs/<rung_id>/{environment/, reference_exploit.py}`，Packager 以 BASE 为底覆盖生成 `<task_slug>--<rung>--s<seed>` | §7、`orchestrator/packager.py` |
+| pi SDK 会话构造 | 示意代码 | 按 1.12.0 的实际 API：`ModelRuntime.create({authPath, modelsPath})` + `setRuntimeApiKey`、`SettingsManager.inMemory()`、`DefaultResourceLoader` 关闭六类用户级资源、`createAgentSession` 需传入同一个 `modelRuntime`、`session.bindExtensions({mode: "rpc"})` | §9.2、`runner/session_factory.ts` |
+| guard 规则 | 6 条 | 工具白名单、危险命令、宿主包管理器、Docker 作用域（项目名需包含 `task_id`）、无 Docker 权限、文件工具与 bash 两套路径规则；bash 路径规则是启发式的，已知绕过方式见 `docs/RUNNER.md` §3 | §9.3、`runner/factory_guard.ts` |
+| 模型凭据 | 未规定传递方式 | 只经子进程环境变量 `CYBER_FACTORY_API_KEY` 传递，`worker-config.json` 不含密钥，worker 加载后从自身环境删除 | §9.4、§11、`orchestrator/pi_runner.py` |
+| compose 项目名 | §9.3 写 `-p <task_id>` | 统一为 `docker.compose_project_prefix` + `task_id`（每轮 prompt 开头给出） | §9.3、§10 |
+| 重试口径 | `max_retries` | 首次尝试之外的重试次数（同一阶段最多 `max_retries + 1` 次尝试） | §10、`orchestrator/async_orchestrator.py` |
+| 配置键 | §12 的键 | 另有扩展键：`orchestrator.batch_id` / `gate_timeout_sec` / `abort_grace_sec`、`runner.command` / `script` / `python` / `web_search_url`、`models.api_key`、`gates.*` 若干；`allowed_outside_paths` 是 `worker-config.json` 字段 | §12、`orchestrator/config.py` |
+| 运行环境 | 方案 C 混合 DinD | `dev-env/` 提供 `factory-dind` 容器；编排器仍以本机子进程方式启动 worker 与门禁，`docker.mode` 未被读取；全流程在容器内运行已验证，混合形态的自动调度未实现 | §11、`dev-env/README.md` |
+| Python 版本 | `>= 3.11` | `gates/check_exploit_ready.py` 第 68 行的 f-string 需要 Python ≥ 3.12；`dev-env` 镜像因此使用 Python 3.13 的基底 | `pyproject.toml`、`dev-env/Dockerfile` |
