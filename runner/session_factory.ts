@@ -8,6 +8,7 @@
 
 import path from "node:path";
 import type { ThinkingLevel } from "@earendil-works/pi-agent-core";
+import type { Api, Model } from "@earendil-works/pi-ai/compat";
 import {
   createAgentSession,
   DefaultResourceLoader,
@@ -24,6 +25,7 @@ import {
   ConfigError,
   type SessionContext,
   type TranscriptEntry,
+  type WorkerConfig,
   type WorkerEvent,
   type WorkerSession,
 } from "./session_types.ts";
@@ -35,6 +37,99 @@ const THINKING_LEVELS: readonly string[] = ["off", "minimal", "low", "medium", "
 export interface PiSessionDeps {
   /** 覆盖 pi 的 agent 目录（默认 ~/.pi/agent，用于读取 auth.json / models.json）。 */
   agentDir?: string;
+  /** 读取 CYBER_FACTORY_API_KEY 的环境（默认 process.env）。 */
+  env?: NodeJS.ProcessEnv;
+  /** 覆盖 ModelRuntime 的创建方式（测试注入假实现）。 */
+  createModelRuntime?: (options: { authPath: string; modelsPath: string }) => Promise<ModelRuntimePort>;
+}
+
+/** 模型凭据环境变量：config.api_key 缺省时从这里读取（§11：凭据不得写入工作目录）。 */
+export const API_KEY_ENV = "CYBER_FACTORY_API_KEY";
+
+/**
+ * 解析模型凭据：config.api_key 优先，其次环境变量 CYBER_FACTORY_API_KEY；都没有返回 undefined。
+ */
+export function resolveApiKey(config: Pick<WorkerConfig, "api_key">, env: NodeJS.ProcessEnv = process.env): string | undefined {
+  const fromConfig = config.api_key?.trim();
+  if (fromConfig) return fromConfig;
+  const fromEnv = env[API_KEY_ENV]?.trim();
+  return fromEnv || undefined;
+}
+
+/** prepareModelRuntime 需要用到的 ModelRuntime 子集（测试可用假实现替换）。 */
+export interface ModelRuntimePort {
+  setRuntimeApiKey(providerId: string, apiKey: string, options?: { signal?: AbortSignal }): Promise<void>;
+  getModel(providerId: string, modelId: string): unknown;
+  getModels(providerId?: string): readonly { id: string }[];
+  getProviders(): readonly { id: string }[];
+  hasConfiguredAuth(providerId: string): boolean;
+  dispose(): Promise<void>;
+}
+
+export interface PreparedModel<T extends ModelRuntimePort = ModelRuntime> {
+  runtime: T;
+  model: unknown;
+  /** 实际使用的凭据来源。 */
+  apiKeySource: "config" | "env" | "stored";
+}
+
+/**
+ * 创建 ModelRuntime 并解析模型与凭据（不发网络请求）。
+ *
+ * 凭据来源优先级：config.api_key > 环境变量 CYBER_FACTORY_API_KEY > pi 已存储的凭据（auth.json / provider 环境变量）。
+ * 使用 api_key 时只把它交给 ModelRuntime 的内存凭据库，并从进程环境中删除 CYBER_FACTORY_API_KEY：
+ * agent 的 bash 工具会继承 worker 的环境变量，不删除的话模型就能通过 `env` 读到凭据。
+ */
+export async function prepareModelRuntime<T extends ModelRuntimePort = ModelRuntime>(
+  config: SessionContext["config"],
+  deps: PiSessionDeps = {},
+): Promise<PreparedModel<T>> {
+  validateModelConfig(config);
+  const agentDir = deps.agentDir ?? getAgentDir();
+  const env = deps.env ?? process.env;
+  const runtimeFactory = deps.createModelRuntime ?? ((o: { authPath: string; modelsPath: string }) => ModelRuntime.create(o));
+  const runtime = (await runtimeFactory({
+    authPath: path.join(agentDir, "auth.json"),
+    modelsPath: path.join(agentDir, "models.json"),
+  })) as unknown as T;
+  try {
+    const fromConfig = config.api_key?.trim();
+    const fromEnv = env[API_KEY_ENV]?.trim();
+    const apiKey = fromConfig || fromEnv || undefined;
+    if (apiKey) {
+      await runtime.setRuntimeApiKey(config.provider, apiKey);
+    }
+    // 无论凭据来自哪里，都不要让它留在 agent 可继承的环境里
+    delete env[API_KEY_ENV];
+    // config.yaml §12 写的是短名（如 glm-5.4）；pi 的 models.json 可能把它登记为 auto/glm-5.4，两种写法都接受
+    const model = runtime.getModel(config.provider, config.model) ?? runtime.getModel(config.provider, `auto/${config.model}`);
+    if (!model) {
+      const providers = runtime
+        .getProviders()
+        .map((p) => p.id)
+        .join(", ");
+      const candidates = runtime
+        .getModels(config.provider)
+        .map((m) => m.id)
+        .join(", ");
+      throw new ConfigError(
+        `找不到模型 ${config.provider}/${config.model}（${path.join(agentDir, "models.json")} 与内置目录中均无；` +
+          `该 provider 可用模型：${candidates || "无"}；可用 provider：${providers || "无"}）`,
+      );
+    }
+    if (!runtime.hasConfiguredAuth(config.provider)) {
+      throw new ConfigError(
+        `provider "${config.provider}" 未配置凭据：请设置环境变量 ${API_KEY_ENV}，或在 ${path.join(agentDir, "auth.json")} 登录，` +
+          `或在 config 中提供 api_key`,
+      );
+    }
+    return { runtime, model, apiKeySource: fromConfig ? "config" : fromEnv ? "env" : "stored" };
+  } catch (err) {
+    await runtime.dispose().catch(() => {});
+    if (err instanceof ConfigError) throw err;
+    const message = err instanceof Error ? err.message : String(err);
+    throw new ConfigError(`创建模型运行时失败：${message}`);
+  }
 }
 
 interface PiUsage {
@@ -128,35 +223,19 @@ export async function createPiSession(ctx: SessionContext, deps: PiSessionDeps =
     for (const l of listeners) l(event);
   };
 
-  let modelRuntime: ModelRuntime | undefined;
+  // 模型与凭据：api_key / 环境变量 / 已存储凭据（见 prepareModelRuntime）
+  const prepared = await prepareModelRuntime(config, deps);
+  const modelRuntime = prepared.runtime;
   try {
-    modelRuntime = await ModelRuntime.create({
-      authPath: path.join(agentDir, "auth.json"),
-      modelsPath: path.join(agentDir, "models.json"),
-    });
-    if (config.api_key) await modelRuntime.setRuntimeApiKey(config.provider, config.api_key);
-    // config.yaml §12 写的是短名（如 glm-5.4）；pi 的 models.json 可能把它登记为 auto/glm-5.4，两种写法都接受
-    const model =
-      modelRuntime.getModel(config.provider, config.model) ?? modelRuntime.getModel(config.provider, `auto/${config.model}`);
-    if (!model) {
-      const providers = modelRuntime.getProviders().map((p) => p.id).join(", ");
-      const candidates = modelRuntime
-        .getModels(config.provider)
-        .map((m) => m.id)
-        .join(", ");
-      throw new ConfigError(
-        `找不到模型 ${config.provider}/${config.model}（${path.join(agentDir, "models.json")} 与内置目录中均无；` +
-          `该 provider 可用模型：${candidates || "无"}；可用 provider：${providers || "无"}）`,
-      );
-    }
-    if (!modelRuntime.hasConfiguredAuth(config.provider)) {
-      throw new ConfigError(
-        `provider "${config.provider}" 未配置凭据：请在 ${path.join(agentDir, "auth.json")} 登录，或设置对应环境变量，或在 config 中提供 api_key`,
-      );
-    }
+    const model = prepared.model as Model<Api>;
+    log?.(
+      "info",
+      `model ${config.provider}/${config.model} (thinking ${config.thinking ?? "default"}), credentials: ${prepared.apiKeySource}`,
+    );
 
     const guard = factoryGuardExtension(agent, cwd, {
       taskId: config.task_id,
+      allowedOutsidePaths: config.allowed_outside_paths,
       onBlock: (info: GuardBlockInfo) => {
         log?.("warn", `[factory_guard] blocked ${info.toolName}: ${info.reason}${info.terminate ? " (terminate)" : ""}`);
         dispatch({ type: "guard_block", info });
@@ -182,9 +261,11 @@ export async function createPiSession(ctx: SessionContext, deps: PiSessionDeps =
     const customTools =
       agent === "analyzer" ? [createWebSearchTool({ searchUrl: config.web_search_url }), createFetchContentTool()] : [];
 
+    // 必须把同一个 modelRuntime 交给会话：运行时凭据只存在于这个实例里，不传的话会话会另建一个没有凭据的实例
     const { session, extensionsResult } = await createAgentSession({
       cwd,
       model,
+      modelRuntime,
       thinkingLevel: config.thinking as ThinkingLevel | undefined,
       resourceLoader,
       sessionManager: SessionManager.inMemory(cwd),

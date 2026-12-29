@@ -6,10 +6,15 @@
  *   4. 危险命令（全部 agent）→ block + terminate   —— 移植自上游 tool_controller.py 的 DANGEROUS_COMMAND_PATTERNS
  *   6. 宿主包管理器（全部 agent）→ block             —— pip/npm/apt 必须在 Dockerfile 或容器内执行
  *   5. Docker 作用域（builder/validator/hardener）→ block；无 Docker 权限的 agent 一律拦截 docker 命令
- *   1. 工作目录边界（全部 agent）→ block             —— read/write/edit/grep/find/ls 的路径必须位于 task-dir 内，且不得触及 .factory/agents/*
- *   2. 盲建（builder）→ block                        —— solution/**、tests/**、for_exploit.md、for_grader.md、design.json 原件
- *      （task-deps/fix.diff 对 builder 可见：fixed profile 的 patched 阶段需要应用它，见 templates/harbor_task）
+ *   1. 工作目录边界（全部 agent）→ block             —— read/write/edit/grep/find/ls 的路径必须位于 task-dir 内，且不得触及 .factory/agents/*；
+ *                                                      bash 命令中的路径参数、重定向目标、tee 目标与内嵌代码同样受检（bash_paths.ts）
+ *   2. 盲建（builder）→ block                        —— solution/**、tests/**、for_exploit.md、for_grader.md、design.json 原件（文件工具与 bash 同样受限）
+ *   3'. bash 外部绝对路径（全部 agent）→ block         —— bash 参数若是 task-dir 之外的绝对路径或 ../ 逃逸则拦截；
+ *                                                      /tmp、系统临时目录、/dev 常见设备、/proc、/sys、node 可执行文件、runner 自身路径例外，
+ *                                                      docker / git / node / npm 等命令不受限
  *   3. 只读可见范围（judger）→ block                 —— 仅可见 instruction.md、solution/public_context.json、research/public.md、task.toml
+ *
+ * task-deps/fix.diff 对 builder 可见（fixed profile 的 patched 阶段需要应用它，见 templates/harbor_task）。
  *
  * 核心是纯函数 checkToolCall()，便于单元测试；factoryGuardExtension() 只是把它挂到 pi 的 tool_call 事件上。
  */
@@ -23,6 +28,8 @@ import type {
 } from "@earendil-works/pi-coding-agent";
 import { AGENT_TOOLS, AGENTS_WITH_DOCKER, JUDGER_VISIBLE_FILES, type AgentName } from "./agents.ts";
 import { inlineScriptOf, splitBashSegments, stripHeredocBodies, type BashSegment } from "./bash_parse.ts";
+import { extractPathCandidates, isAllowedOutside } from "./bash_paths.ts";
+import { isInside, pathRuleMatches, relativePosix, resolveInTask, type ResolvedPath } from "./paths.ts";
 
 export interface GuardDecision {
   block: boolean;
@@ -35,6 +42,8 @@ export interface GuardOptions {
   taskId?: string;
   /** 每次拦截时的回调（worker 用它写日志 / 事件）。 */
   onBlock?: (info: GuardBlockInfo) => void;
+  /** bash 规则 3 额外放行的 task-dir 之外目录（绝对路径），例如编排器挂进来的模板目录。 */
+  allowedOutsidePaths?: readonly string[];
 }
 
 export interface GuardBlockInfo {
@@ -45,8 +54,6 @@ export interface GuardBlockInfo {
   reason: string;
   terminate: boolean;
 }
-
-const IS_WINDOWS = process.platform === "win32";
 
 /* ------------------------------------------------------------------------------------ */
 /* 规则 4：危险命令（移植自 reference/cve-factory/orchestrator/tool_controller.py，MIT） */
@@ -223,45 +230,10 @@ function dockerScopeReason(seg: BashSegment, taskId: string): string | null {
 }
 
 /* ------------------------------------------------------------------------------------ */
-/* 路径工具                                                                                */
+/* 路径工具（实现在 paths.ts，这里再导出以便测试与外部使用）                                  */
 /* ------------------------------------------------------------------------------------ */
 
-function fold(p: string): string {
-  return IS_WINDOWS ? p.toLowerCase() : p;
-}
-
-/** resolve 后判断是否位于 root 之内（含 root 本身）。 */
-export function isInside(root: string, candidate: string): boolean {
-  const r = fold(root);
-  const c = fold(candidate);
-  return c === r || c.startsWith(r.endsWith(path.sep) ? r : r + path.sep);
-}
-
-export interface ResolvedPath {
-  abs: string;
-  /** 相对 taskDir 的 posix 风格路径；位于目录之外时为 null。 */
-  rel: string | null;
-}
-
-/** 把工具参数里的路径解析为绝对路径与相对 taskDir 的路径（纯词法解析，不访问文件系统）。 */
-export function resolveInTask(taskDir: string, target: string): ResolvedPath {
-  const root = path.resolve(taskDir);
-  const abs = path.resolve(root, target);
-  if (!isInside(root, abs)) return { abs, rel: null };
-  const rel = path.relative(root, abs).split(path.sep).join("/");
-  return { abs, rel: rel === "" ? "." : rel };
-}
-
-/** 规则形如 "solution/**"（目录及其内容）或 "instruction.md"（精确文件）。 */
-function pathRuleMatches(rel: string, rule: string): boolean {
-  const r = fold(rel);
-  const n = fold(rule);
-  if (n.endsWith("/**")) {
-    const base = n.slice(0, -3);
-    return r === base || r.startsWith(`${base}/`);
-  }
-  return r === n;
-}
+export { isInside, resolveInTask, type ResolvedPath };
 
 const FACTORY_AGENTS_RULE = ".factory/agents/**";
 
@@ -287,14 +259,59 @@ function builderBlindPathReason(rel: string): string | null {
   return null;
 }
 
-/** Builder 盲建：bash 命令中对不可见路径的引用（尽力而为）。 */
-const BUILDER_BLIND_TOKENS: readonly RegExp[] = [
-  /(^|[\s'"`(;$])(\.\/)?(solution|tests)(\/|(?=[\s'"`;$]|$))/i,
-  /(^|[\s'"`(;$])(\.\/)?for_(exploit|grader)\.md/i,
-  /\.factory\/research\/for_(exploit|grader)\.md/i,
-  /\.factory\/design\/design\.json/i,
-];
-const FACTORY_AGENTS_TOKEN = /(^|[\s'"`(;$])(\.\/)?\.factory\/agents(\/|(?=[\s'"`;$]|$))/;
+/**
+ * bash 侧的路径规则（规则 1 / 2 / 3）。路径解析见 bash_paths.ts。
+ *
+ * 规则 1（全部）：任何位置出现解析后位于 <task-dir>/.factory/agents/ 的路径（相对、绝对或 ../ 回绕）→ block
+ * 规则 2（builder）：解析后位于 solution/**、tests/**、for_exploit.md、for_grader.md、design.json 原件 → block
+ * 规则 3（全部）：task-dir 之外的绝对路径（/x、C:/x、~、$HOME）或 ../ 逃逸 → block，
+ *                除非命令属于 docker / git / node / npm 等，或位置在放行名单内（/tmp、临时目录、/dev/null、/proc、node、runner 自身）
+ */
+function bashPathReason(agent: AgentName, taskDir: string, command: string, options: GuardOptions): GuardDecision {
+  const root = path.resolve(taskDir);
+  const candidates = extractPathCandidates(command, root);
+
+  // 规则 1：会话目录
+  for (const c of candidates) {
+    if (c.rel !== null && pathRuleMatches(c.rel, FACTORY_AGENTS_RULE)) {
+      return {
+        block: true,
+        reason:
+          `禁止访问会话目录 .factory/agents/（其它会话的 transcript、结果文件与 worker 配置由 worker 维护，agent 不可读写）：bash 命令引用了 "${c.raw}"。`,
+      };
+    }
+  }
+
+  // 规则 2：builder 盲建
+  if (agent === "builder") {
+    for (const c of candidates) {
+      if (c.rel === null) continue;
+      const blind = builderBlindPathReason(c.rel);
+      if (blind) {
+        return {
+          block: true,
+          reason: `bash 命令引用了 "${c.raw}"。${blind}`,
+        };
+      }
+    }
+  }
+
+  // 规则 3：task-dir 之外的绝对路径
+  const extra = options.allowedOutsidePaths ?? [];
+  for (const c of candidates) {
+    if (c.source === "inline" || !c.outside || !c.absoluteForm || c.exemptCommand) continue;
+    if (isAllowedOutside(c, extra)) continue;
+    const shown = c.rel === null ? c.abs : relativePosix(root, c.abs);
+    return {
+      block: true,
+      reason:
+        `路径越界：bash 命令 ${c.command} 的参数 "${c.raw}"（解析为 ${shown}）位于单题工作目录之外。` +
+        "只允许访问 task-dir 内的路径；例外：/tmp 与系统临时目录、/dev/null 等设备、/proc 与 /sys、node 可执行文件、runner 自身路径；" +
+        "docker / git / node / npm 等命令不受此限制。",
+    };
+  }
+  return { block: false };
+}
 
 /* ------------------------------------------------------------------------------------ */
 /* 主入口                                                                                  */
@@ -361,21 +378,8 @@ export function checkToolCall(
       if (scope) return { block: true, reason: `Docker 作用域违规：${scope}` };
     }
 
-    // 规则 1（bash 侧）：任何 agent 不得读取其它会话的 transcript
-    if (FACTORY_AGENTS_TOKEN.test(noHeredoc)) {
-      return { block: true, reason: "禁止访问 .factory/agents/（其它会话的 transcript 与结果文件）。" };
-    }
-
-    // 规则 2（bash 侧）：builder 盲建
-    if (agent === "builder" && BUILDER_BLIND_TOKENS.some((re) => re.test(noHeredoc))) {
-      return {
-        block: true,
-        reason:
-          "盲建规则：builder 的命令不得引用 solution/、tests/、for_exploit.md、for_grader.md 或 design.json 原件。" +
-          "请只依据 public.md、for_builder.md、docker_requirements.md、design.sanitized.json 与 task-deps/ 构建。",
-      };
-    }
-    return { block: false };
+    // 规则 1 / 2 / 3（bash 侧）：解析命令中的路径参数、重定向目标、tee 目标与内嵌代码（尽力而为的启发式）
+    return bashPathReason(agent, path.resolve(taskDir), command, options);
   }
 
   if (FILE_TOOLS.has(toolName)) {

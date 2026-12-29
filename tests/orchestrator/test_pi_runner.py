@@ -1,0 +1,198 @@
+"""PiWorker：JSON-lines 协议、usage 统计、超时 → abort → 等待 → kill。"""
+
+from __future__ import annotations
+
+import json
+import sys
+import textwrap
+from pathlib import Path
+
+import pytest
+
+from orchestrator.config import Config
+from orchestrator.models import AgentType, Settled, Usage
+from orchestrator.pi_runner import FakeWorker, PiWorker, normalize_settled
+
+# 假 worker：按 JSON-lines 协议工作。prompt 文本含 "hang" 时永久挂起；
+# 含 "abortable" 时挂起但收到 abort 会结束；否则立刻 settled。
+FAKE_WORKER = textwrap.dedent(
+    """
+    import json, sys
+    last_text = ""
+    hang = False
+    for line in sys.stdin:
+        line = line.strip()
+        if not line:
+            continue
+        msg = json.loads(line)
+        t = msg.get("type")
+        if t == "prompt":
+            last_text = msg.get("text", "")
+            print(json.dumps({"type": "event", "kind": "tool_call", "tool": "read"}), flush=True)
+            print(json.dumps({"type": "event", "kind": "usage", "usage": {"input_tokens": 10, "output_tokens": 2}}), flush=True)
+            if "hang" in last_text or "abortable" in last_text:
+                hang = True
+                continue
+            print(json.dumps({"type": "event", "kind": "guard_block", "tool": "bash", "reason": "pip install blocked"}), flush=True)
+            print(json.dumps({"type": "ready", "agent": "builder", "pid": 1, "model": "magpie/glm-5.4", "tools": ["read"]}), flush=True)
+            print(json.dumps({"type": "log", "level": "warn", "message": "hello from worker"}), flush=True)
+            print(json.dumps({"type": "settled", "status": "continue", "res_xml": ".factory/agents/builder/builder-res.xml",
+                              "last_text": "ok: " + last_text[:20], "turn": 1, "aborted": False,
+                              "usage": {"input": 100, "output": 50, "cacheRead": 0, "cacheWrite": 0, "total": 150, "cost": 0.01},
+                              "turn_usage": {"input": 100, "output": 50, "cacheRead": 10, "cacheWrite": 0, "total": 150, "cost": 0.01}}), flush=True)
+        elif t == "abort":
+            if hang and "abortable" in last_text:
+                print(json.dumps({"type": "settled", "status": "continue", "last_text": "aborted"}), flush=True)
+                hang = False
+        elif t == "shutdown":
+            break
+    """
+)
+
+
+@pytest.fixture
+def worker_script(tmp_path: Path) -> Path:
+    p = tmp_path / "fake_worker.py"
+    p.write_text(FAKE_WORKER, encoding="utf-8")
+    return p
+
+
+def make_worker(config: Config, tmp_path: Path, script: Path, **kw) -> PiWorker:
+    task_dir = tmp_path / "task"
+    task_dir.mkdir(exist_ok=True)
+    command = kw.pop("command", [sys.executable, str(script)])
+    return PiWorker(config, AgentType.BUILDER, task_dir, command=command, **kw)
+
+
+@pytest.mark.asyncio
+async def test_prompt_returns_settled_and_accumulates_usage(config: Config, tmp_path: Path, worker_script: Path):
+    config.data["orchestrator"]["abort_grace_sec"] = 0.5
+    w = make_worker(config, tmp_path, worker_script)
+    await w.start()
+    assert w.alive and w.pid
+    assert w.worker_config_path.exists()
+    cfg = json.loads(w.worker_config_path.read_text(encoding="utf-8"))
+    # 字段与 runner/agent_worker.ts loadConfig() 一致；不含任何机密
+    assert set(cfg) == {"provider", "model", "thinking", "prompts_dir", "task_id"}
+    assert cfg["provider"] == "magpie" and cfg["model"] == "glm-5.4" and cfg["thinking"] == "medium"
+    assert Path(cfg["prompts_dir"]).is_absolute() and cfg["task_id"] == "task"
+    s = await w.prompt("do the thing")
+    assert s.status == "continue" and s.ok
+    assert s.res_xml == tmp_path / "task" / ".factory" / "agents" / "builder" / "builder-res.xml"
+    assert s.usage["total"] == 150 and s.turn == 1 and s.aborted is False
+    assert s.session_usage["total"] == 150
+    # 成本以 settled.turn_usage 为准：usage 事件不重复累计
+    assert w.usage.total_tokens == 150 and w.usage.prompt_count == 1 and w.usage.cost == pytest.approx(0.01)
+    assert w.usage.cache_read_tokens == 10
+    assert w.ready and w.ready_info["model"] == "magpie/glm-5.4" and w.guard_blocks == 1
+    await w.shutdown()
+    assert not w.alive
+
+
+@pytest.mark.asyncio
+async def test_timeout_sends_abort_waits_then_kills(config: Config, tmp_path: Path, worker_script: Path):
+    config.data["orchestrator"]["abort_grace_sec"] = 0.4
+    w = make_worker(config, tmp_path, worker_script)
+    s = await w.prompt("please hang forever", timeout=0.3)
+    assert s.status == "timeout" and s.timed_out
+    assert w.proc is not None and w.proc.returncode is not None  # 已被 kill
+    assert not w.alive
+
+
+@pytest.mark.asyncio
+async def test_timeout_with_cooperative_worker_returns_after_abort(config: Config, tmp_path: Path, worker_script: Path):
+    config.data["orchestrator"]["abort_grace_sec"] = 2.0
+    w = make_worker(config, tmp_path, worker_script)
+    s = await w.prompt("abortable hang", timeout=0.3)
+    assert s.status == "timeout" and s.timed_out
+    assert w.alive  # abort 被接受，无需 kill
+    await w.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_dead_worker_is_restarted_on_next_prompt(config: Config, tmp_path: Path, worker_script: Path):
+    w = make_worker(config, tmp_path, worker_script)
+    await w.start()
+    await w.kill()
+    assert not w.alive
+    s = await w.prompt("again")
+    assert s.status == "continue" and w.alive
+    await w.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_send_failure_yields_crashed(config: Config, tmp_path: Path, worker_script: Path):
+    w = make_worker(config, tmp_path, worker_script, command=[sys.executable, str(tmp_path / "missing.py")])
+    with pytest.raises(RuntimeError):
+        await w.start()
+
+
+def test_normalize_settled_variants(tmp_path: Path):
+    s = normalize_settled(AgentType.JUDGER, {"status": "pause", "target_file": "instruction.md", "reason": "x"}, tmp_path, 0.0)
+    assert s.status == "pause" and s.target_file == "instruction.md" and s.reason == "x"
+    s = normalize_settled(AgentType.JUDGER, "error", tmp_path, 0.0)
+    assert s.status == "error"
+    s = normalize_settled(AgentType.JUDGER, None, tmp_path, 0.0)
+    assert s.status == "continue"
+    s = normalize_settled(AgentType.JUDGER, Settled(status="continue"), tmp_path, 0.0)
+    assert s.status == "continue"
+
+
+def test_usage_add_merges_token_naming_variants():
+    u = Usage()
+    u.add({"prompt_tokens": 5, "completion_tokens": 3, "duration_ms": 250})
+    u.add({"input_tokens": 1, "output_tokens": 1, "total_tokens": 4})
+    assert (u.input_tokens, u.output_tokens, u.total_tokens) == (6, 4, 12)
+    assert u.prompt_count == 2
+    assert u.duration_sec == pytest.approx(0.25)
+
+
+@pytest.mark.asyncio
+@pytest.mark.asyncio
+async def test_fake_worker_scripts_and_transcript(tmp_path: Path):
+    w = FakeWorker(AgentType.VALIDATOR, tmp_path, [{"status": "pause", "target_file": "environment/docker-compose.yaml", "reason": "needs fixed"}])
+    s = await w.prompt("go")
+    assert s.status == "pause" and s.res_xml.exists()
+    assert "environment/docker-compose.yaml" in s.res_xml.read_text(encoding="utf-8")
+    s2 = await w.prompt("go again")  # 最后一项重复
+    assert s2.status == "pause"
+    assert w.prompts == ["go", "go again"] and w.turn == 2
+    assert w.transcript_path.exists()
+
+
+DUMP_ENV_WORKER = textwrap.dedent(
+    """
+    import json, os, sys
+    # 把环境变量 dump 到 task_dir 之外的文件，然后像正常 worker 一样应答一次 prompt
+    with open(sys.argv[1], "w", encoding="utf-8") as fh:
+        json.dump({"CYBER_FACTORY_API_KEY": os.environ.get("CYBER_FACTORY_API_KEY")}, fh)
+    for line in sys.stdin:
+        if line.strip():
+            print(json.dumps({"type": "settled", "status": "continue", "last_text": "ok"}), flush=True)
+    """
+)
+
+
+@pytest.mark.asyncio
+async def test_api_key_never_written_under_task_dir_but_passed_via_env(config: Config, tmp_path: Path):
+    """§11：模型凭据只读，禁止写入工作目录 / 交付包 —— 密钥只能经子进程环境变量传递。"""
+    secret = "sk-test-SECRET-0123456789"
+    config.data["models"]["api_key"] = secret
+    dump = tmp_path / "env_dump.json"
+    script = tmp_path / "dump_worker.py"
+    script.write_text(DUMP_ENV_WORKER, encoding="utf-8")
+    task_dir = tmp_path / "task"
+    w = PiWorker(config, AgentType.ANALYZER, task_dir, command=[sys.executable, str(script), str(dump)])
+    w.write_worker_config()
+    await w.start()
+    settled = await w.prompt("hello")
+    assert settled.status == "continue"
+    # 1) task_dir 下任何文件都不得包含密钥
+    hits = [p for p in task_dir.rglob("*") if p.is_file() and secret in p.read_text(encoding="utf-8", errors="replace")]
+    assert hits == [], f"密钥泄漏到工作目录: {hits}"
+    # 2) 子进程 env 中包含密钥
+    assert json.loads(dump.read_text(encoding="utf-8"))["CYBER_FACTORY_API_KEY"] == secret
+    await w.shutdown()
+    # 未配置密钥时不下发
+    config.data["models"]["api_key"] = None
+    assert "CYBER_FACTORY_API_KEY" not in PiWorker(config, AgentType.ANALYZER, task_dir, command=[sys.executable, str(script), str(dump)]).worker_env() or not PiWorker(config, AgentType.ANALYZER, task_dir, command=[sys.executable, str(script), str(dump)]).api_key()

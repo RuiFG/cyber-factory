@@ -6,10 +6,12 @@
 ```
 runner/
 ├── agent_worker.ts      # CLI + 主循环（协议、transcript、<result> 提取、退出码）
-├── session_factory.ts   # 真实 pi 会话工厂（createAgentSession 等 SDK 调用收口于此）
+├── session_factory.ts   # 真实 pi 会话工厂（createAgentSession 等 SDK 调用收口于此；凭据：config.api_key > CYBER_FACTORY_API_KEY > 已存储凭据）
 ├── session_types.ts     # WorkerSession 接口 / WorkerEvent / WorkerConfig（worker 与测试共用）
 ├── factory_guard.ts     # §9.3 六条规则：纯函数 checkToolCall + inline extension
-├── bash_parse.ts        # bash 命令切分（&& | ; 换行、引号、$(...)、heredoc）
+├── bash_parse.ts        # bash 命令切分（&& | ; 换行、引号、$(...)、heredoc、内嵌代码）
+├── bash_paths.ts        # bash 命令中的路径候选提取（参数 / 重定向 / tee / cd / 内嵌代码）
+├── paths.ts             # 路径词法工具（isInside / resolveInTask / pathRuleMatches）
 ├── agents.ts            # AGENT_TOOLS / AGENT_EXCLUDE / AGENTS_WITH_DOCKER / JUDGER_VISIBLE_FILES
 ├── protocol.ts          # JSON-lines 分帧、入站解析、出站编码、用量汇总
 ├── result_xml.ts        # <result>…</result> 提取与 -res.xml 渲染
@@ -71,7 +73,7 @@ Worker ──▶ {"type":"settled","status":"continue|pause|error","res_xml":"<p
   "proxy": "",
   "web_search_url": "https://html.duckduckgo.com/html/?q={query}",
   "task_id": "cf-89-quill--base--s20260101",
-  "api_key": ""
+  "allowed_outside_paths": []
 }
 ```
 
@@ -80,7 +82,15 @@ Worker ──▶ {"type":"settled","status":"continue|pause|error","res_xml":"<p
 - `proxy`：写入 `HTTP_PROXY` / `HTTPS_PROXY` 并给全局 fetch 装上 undici `EnvHttpProxyAgent`（模型调用与 web 工具都走代理）。
 - `web_search_url`：提供方模板，`{query}` 会被 URL 编码后替换。
 - `task_id`：覆盖 docker 作用域校验使用的 id（默认取 `--task-dir` 的目录名）。
-- `api_key`：DinD 容器内没有 `~/.pi/agent/auth.json` 时直接注入凭据。
+- `allowed_outside_paths`：bash 路径规则 3 额外放行的目录（绝对路径），例如编排器挂给 agent 的仓库级模板目录。
+- 凭据（§11：模型凭据不得写入工作目录）按以下优先级解析，config 文件里**不要**写 `api_key`：
+  1. `config.api_key`（仍兼容，优先级最高）；
+  2. 子进程环境变量 `CYBER_FACTORY_API_KEY`（推荐：编排器经 `env=` 传给 worker，`--config` 文件只含非机密字段）；
+  3. pi 已存储的凭据（`~/.pi/agent/auth.json`、`models.json` 或 provider 自己的环境变量）。
+
+  使用 1 或 2 时，密钥只交给 pi `ModelRuntime` 的内存凭据库（不落盘），worker 随即从进程环境中删除
+  `CYBER_FACTORY_API_KEY`——agent 的 bash 工具会继承 worker 的环境变量，不删除的话模型一条 `env` 就能读到凭据。
+  三者都没有时 worker 以退出码 3 结束，并在 stderr 提示设置 `CYBER_FACTORY_API_KEY`。
 
 ```bash
 # 编排器视角（Python）
@@ -99,7 +109,7 @@ Node ≥ 22.18 可直接运行 `.ts`（原生类型剥离）；更旧的 Node �
 
 ## 3. factory_guard 规则表（§9.3）
 
-入口 `checkToolCall(agent, taskDir, toolName, input, { taskId?, onBlock? }) -> { block, reason, terminate? }`，按顺序：
+入口 `checkToolCall(agent, taskDir, toolName, input, { taskId?, onBlock?, allowedOutsidePaths? }) -> { block, reason, terminate? }`，按顺序：
 
 | # | 规则 | 适用 | 拦截条件 | 结果 |
 |---|---|---|---|---|
@@ -108,13 +118,48 @@ Node ≥ 22.18 可直接运行 `.ts`（原生类型剥离）；更旧的 Node �
 | 6 | 宿主包管理器 | 全部 | 命令位置的 `pip/pip3 install`、`python -m pip install`、`npm install/i/add/ci`、`pnpm/yarn …`、`apt`、`apt-get`；`sudo` / 环境赋值 / `xargs` / `bash -c "…"` / `&&` `\|` `;` 拼接都会被识别 | block |
 | 5 | Docker 作用域 | builder / validator / hardener | `docker compose` 缺 `-p <task_id>`（或 `COMPOSE_PROJECT_NAME`）；`docker run` / `docker container run` 缺 `--name <task_id>-*` | block |
 | 5' | 无 Docker 权限 | 其它 agent | 任何 `docker` / `docker-compose` 命令 | block |
-| 1 | 工作目录边界 | 全部 | `read / write / edit / grep / find / ls` 的 `path` resolve 后不在 `task-dir` 内；或落在 `.factory/agents/**`；bash 中引用 `.factory/agents/` | block |
-| 2 | 盲建 | builder | 上述工具的 `path` 落在 `solution/**`、`tests/**`、`.factory/research/for_exploit.md`、`for_grader.md`、`.factory/design/design.json`（放行 `design.sanitized.json`）；bash 命令中引用这些路径（尽力而为） | block |
+| 1 | 工作目录边界 | 全部 | `read / write / edit / grep / find / ls` 的 `path` resolve 后不在 `task-dir` 内；或落在 `.factory/agents/**` | block |
+| 2 | 盲建 | builder | 上述工具的 `path` 落在 `solution/**`、`tests/**`、`.factory/research/for_exploit.md`、`for_grader.md`、`.factory/design/design.json`（放行 `design.sanitized.json`） | block |
 | 3 | 只读可见范围 | judger | `read` / `grep` 的 `path` 不是 `instruction.md`、`solution/public_context.json`、`.factory/research/public.md`、`task.toml` 之一；`grep` 未指定 `path` | block |
+| 1' | bash：会话目录 | 全部 | bash 命令中任何位置的路径解析后位于 `<task-dir>/.factory/agents/`（相对、绝对或 `../` 回绕） | block |
+| 2' | bash：盲建 | builder | bash 命令中的路径解析后位于 `solution/**`、`tests/**`、`.factory/research/for_exploit.md`、`for_grader.md`、`.factory/design/design.json`；放行 `design.sanitized.json`、`templates/**`、`task-deps/**/fix.diff` | block |
+| 3' | bash：目录之外的绝对路径 | 全部 | 参数是 `task-dir` 之外的绝对路径（`/x`、`C:/x`、`~`、`$HOME`）或以 `../` 开头的逃逸，且命令不是 docker / git / node / npm 等；放行 `/tmp`、`/var/tmp`、系统临时目录、`/dev/null` 等设备、`/proc` 与 `/sys`（`*/environ` 除外）、node 可执行文件、runner 自身路径、`allowedOutsidePaths` | block |
 
 放行说明：`task-deps/` 内的 `fix.diff` 对 builder **可见**（`fixed` profile 的 `patched` 阶段需要它，
 见 `templates/harbor_task/`）；`docker run … pip install`、`docker compose exec … npm install`、`cat > Dockerfile <<EOF … RUN pip install` 等
 容器内 / Dockerfile 内的安装不被规则 6 拦截；路径解析是纯词法的，不解析符号链接。
+
+### bash 路径规则（1' / 2' / 3'）如何工作
+
+文件工具的路径受 SDK 参数约束，bash 命令却是自由文本，所以 guard 用 `bash_parse.ts` 把命令切成片段与词，
+再用 `bash_paths.ts` 提取"路径候选"，逐个套用规则 1 / 2 / 3（`factory_guard.ts` 的 `bashPathReason()`）：
+
+| 检查对象 | 说明 |
+|---|---|
+| 普通参数 | `cat`、`head`、`sed`、`awk`、`cp`、`tar`、`find -path`、`docker cp` 的宿主路径等；`--opt=/abs` 与 `key=/abs` 取值 |
+| 重定向目标 | `>`、`>>`、`<`、`2>`、`&>`（含 `>file` 粘连写法）；`2>&1` 这类文件描述符复制不算路径 |
+| `tee` / `sponge` 的目标 | 规则 1' / 2' / 3' 同样适用 |
+| `cd` / `pushd` | 目标本身受检，并作为后续相对路径的基准（`cd .factory/design && cat design.json` 能被识别） |
+| 冒号前部分 | `docker run -v $PWD/solution:/x`、`tests:ro` 这类写法取宿主路径 |
+| 内嵌代码 | `bash -c` / `eval` 按命令行递归；`python -c`、`perl -e`、`node -e` 等只扫描其中的路径片段，且只套用规则 1' / 2'；其中 `open('/x')`、`readFileSync('/x')`、`require('/x')`、`Path('/x')` 的参数另套用规则 3' |
+| 拼接 | `&&`、`\|`、`;`、`\|\|`、`$(...)`、反引号拆出的每个片段都会检查；docker 片段内的 `sh -c "…"` 继承 docker 的规则 3' 豁免 |
+| 变量 | 只识别 `$PWD`、`${PWD}`、`$HOME`、`${HOME}` 与 `$(pwd)` 占位符；含其它 `$VAR` 的词一律跳过 |
+
+规则 3' 的豁免命令：`docker`、`docker-compose`、`git`、`node`、`npm`、`npx`、`yarn`、`pnpm`、`bun`、`deno`、`corepack`、
+`which`、`whereis`、`where`、`command`、`type`。`echo`、`printf`、`export` 等纯文本命令的参数不当路径检查（重定向目标仍检查）。
+形似正则或表达式的词（含 `^`、`\|`、`{}`、`<>`、引号、`$`）不当作路径——规则 3' 以"拿不准时放行"为原则。
+
+### 已知局限（bash 路径规则是尽力而为的启发式）
+
+以下写法**不会**被拦截，编排器不应把 guard 当作沙箱边界：
+
+- 变量拼接的路径：`p=solution; cat $p/check.py`、`d=.factory/agents; cat "$d/judger/plan.json"`、`cat $(echo .factory)/agents/x`；
+- 未提及受保护路径的递归遍历：`grep -r keyword .`、`find . -type f | xargs cat`、`cat .factory/*/*`、`tar czf /tmp/a.tgz .`；
+- 先用 `write` 工具或 heredoc 把脚本写进工作目录再执行（`python3 scripts/build_helper.py`），命令行本身没有可疑路径；
+- 在工作目录内创建指向外部的符号链接后再读取（路径解析不跟随符号链接）；
+- 内嵌代码里不经 `open()` 的读取（如 `os.path.join` 拼接、`subprocess` 调用 `cat`、`pathlib.Path(base) / name`）不受规则 3' 约束；
+- heredoc 正文（被视为写入文件的数据，不检查）；
+- docker / git / node / npm 命令的参数不受规则 3' 限制（它们本来就要访问系统路径）。
 
 ## 4. 用假会话跑测试
 
@@ -138,7 +183,7 @@ node runner/scripts/smoke.ts --agent judger --task-dir <dir> --config <cfg.json>
 ```
 
 脚本像编排器一样 spawn worker，发一轮 prompt，打印全部 stdout 行；`--tool-check` 再让模型尝试一个应被 guard
-拦截的 `read tests/ground_truth.json`，用于确认 guard 生效。凭据来自 `~/.pi/agent/auth.json`（或 config 的 `api_key`）。
+拦截的 `read tests/ground_truth.json`，用于确认 guard 生效。凭据优先取环境变量 `CYBER_FACTORY_API_KEY`，其次 pi 已存储的凭据。
 
 ## 6. 集成注意事项
 
