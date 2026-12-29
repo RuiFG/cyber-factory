@@ -9,7 +9,8 @@
 |---|---|---|
 | `config.py` | 读取仓库根 `config.yaml`（contracts 提供，与 §12 一致）并与缺省值深合并；`paths.*` 相对路径相对**仓库根**解析；`--config` 可指定其它文件 | 新写 |
 | `models.py` | `TaskState` 状态枚举、`AgentType`（7 类）、`StageDef` / 阶段→门禁映射、`TaskStateData`（`state.json`）、`GateOutcome` / `GateRecord`、`Settled` / `Usage` | 扩展自上游 `models.py`（MIT） |
-| `intake.py` | Stage 0：`CVE-*.md` → `work/<CVE-ID>/.factory/cve_card.json`，只做规范化与粗过滤标记（内核 / 硬件 / 客户端），**不终止** | 新写 |
+| `intake.py` | Stage 0：`CVE-*.md` → `work/<CVE-ID>/.factory/cve_card.json`，只做规范化与粗过滤标记（内核 / 硬件 / 客户端），**不终止**；同时把仓库 `templates/`、`schemas/` 复制到 `.factory/templates/`、`.factory/schemas/`（agent 读不到 task-dir 之外的路径；`--resume` 缺失补齐） | 新写 |
+| `host_facts.py` | 宿主事实采集（cgroup 版本、CPU 数、内存、`docker info`）与 task.toml `[host]` 前置条件整理，供 SKIP 记录 | 新写 |
 | `file_state_manager.py` | `ownership.json`（文件 → 创建者 agent）；每轮 `settled` 后按内容哈希更新新增 / 修改；提供阶段指纹 `snapshot_fingerprint()` | 适配上游（MIT） |
 | `feedback_processor.py` | 解析 `<agent>-res.xml`（`xml.etree`，支持 CDATA，兼容 §7 与上游两种格式）；`pause` 路由 `RouteAction`；`FeedbackTracker` 维护 `max_feedback_depth` | 适配上游（MIT） |
 | `pi_runner.py` | `Worker` 协议、`PiWorker`（真实子进程）、`FakeWorker` / `FakeWorkerFactory`（测试 / 演示） | 替代上游 `agent_runner.py` |
@@ -47,8 +48,9 @@
 - **Stage 6 可选**：`orchestrator.rungs` 含 `r2/r3/r4`（`l6` 视为 `r4`）且 `design.rungs` 声明了对应档位时才进入；Hardener `error` 或 `check_rung_delta` 重试耗尽 → 该 rung `not_applicable`，BASE 照常交付。
 - **Stage 7**：Judger 只读评审（`plan.json` + 评审意见）→ `check_instruction_lint` / `check_instruction_solvable` / `check_zero_leak` / `check_hygiene` → Packager（自动清理 §13 残留）→ `check_package_ready` → `done`。
 - **终止态**：`unsuitable(reason)`（仅 Analyzer `error`）、`failed(stage, reason)`（stage 为该阶段的目标状态名，如 `failed(validated, ...)`），人工复核队列即 `state.json` 中 `termination.kind == "failed"` 的题。
+- **跳过（§13）**：`skipped(host_prereq)`，与 `unsuitable` / `failed` 并列但**不计入失败**。Stage 4 的 `check_host_prereq` 返回退出码 2（无法判定）时，记录 `skip_reason`、宿主事实（cgroup 版本、CPU 数、内存、`docker info`）与 task.toml `[host]` 的要求及未满足项；Stage 4–6 依赖 Docker 的门禁（`check_env_ready`、`check_exploit_ready`、`check_fixed_negative`、`check_no_bypass`、`check_evidence_live`、`check_rung_delta`）直接记为 SKIP（`attempts=0`，不重试），不启动 Builder / Validator；题目不进入 `dist/`。批次结束后清单写入 `logs/<batch>/skipped.json`（task_id、CVE、skip_reason、宿主事实、所需前置条件、未满足项），报告 md 中单列。
 
-`state.json`（`work/<CVE-ID>/.factory/state.json`）主要字段：`task_id`、`state`、`rung`、`retries`、`feedback_depth`、`history`、`stage_fingerprint`、`gate_results`、`models`（每个会话的 provider/model）、`usage`（每 agent token 与耗时）、`rungs`、`termination`。
+`state.json`（`work/<CVE-ID>/.factory/state.json`）主要字段：`task_id`、`state`、`rung`、`retries`、`feedback_depth`、`history`、`stage_fingerprint`、`gate_results`（每条含 `skipped` / `detail`）、`models`（每个会话的 provider/model）、`usage`（每 agent token 与耗时）、`rungs`、`termination`、`skip`（跳过原因、宿主事实、前置条件）。
 
 > 工作目录按 CVE 编号命名（`work/CVE-YYYY-NNNNN/`）：`task_id` 中的 `task_slug` 在 Stage 2 之后才由 Designer 产出，而会话 `cwd` 不能中途搬迁。`task_id` 记录在 `state.json`，并用作交付包目录名。
 
@@ -63,6 +65,8 @@
 | 危险命令 | — | worker 报告 `guard_terminate`（`factory_guard` 规则 4）时本轮作废，记为一次失败并提示 agent 重新继续 |
 | 重试 | `orchestrator.max_retries` | 失败（门禁未过 / error / 超时）计一次；超过上限 → `failed(stage, reason)` |
 | 反馈深度 | `orchestrator.max_feedback_depth` | `pause` 路由次数；超过 → `failed(stage, feedback depth exceeded)` |
+
+发给 builder / validator / hardener 的**每一轮** prompt 都以 `compose 项目名：<docker.compose_project_prefix><task_id>` 开头（task_id 取 `state.json` 当前值：Stage 2 之前为 CVE 编号，之后为 `cf-...`），并提示 `docker compose -p`、`docker run --name <task_id>-*` 的作用域要求——`worker-config.json` 位于 `.factory/agents/` 下，agent 读不到，只能在提示文本中给出。
 
 ## 4. 反馈路由
 
@@ -111,7 +115,20 @@ python -m orchestrator.run --cve CVE-2025-3248 --fake-workers        # 本地演
 - `--resume` 从 `state.json` 恢复状态；再次运行某门禁前先算指纹，**文件未变则复用已通过的结果**（不启动子进程），失败 / 无法判定的结果总是重跑。
 - 会话不持久化：重启后按需重新创建（`worker_factory.create`），首条消息会附上"上次未通过的门禁摘要"。
 
-### 6.2 报告与成本（M4）
+### 6.2 跳过清单与报告（M4）
+
+`--resume` 与报告之外，批次结束时若存在 `skipped` 的题，编排器把清单写到 `logs/<batch>/skipped.json`：
+
+```json
+{ "batch_id": "CAL-2026-01", "total_skipped": 1,
+  "skipped": [ { "task_id": "...", "cve_id": "CVE-...", "skip_reason": "host_prereq", "skip_detail": "...",
+                 "host_facts": { "cgroup_version": "v2", "cpu_count": 20, "memory_mb": 16384, "docker": { "...": "..." } },
+                 "requirements": { "cpu_features": ["avx512vbmi"], "cgroup_version": "v2" },
+                 "unmet": [ { "check": "cpu_features: avx512vbmi", "detail": "avx512vbmi missing" } ],
+                 "skipped_gates": ["check_env_ready", "..."], "at": "..." } ] }
+```
+
+### 6.3 报告与成本（M4）
 
 `logs/orchestrator_<ts>.log`（logging）与同名 `.md`：每题一行（状态、各门禁首次通过时间、重试次数、token in/out/total、耗时、工作目录），另有终止原因、按 agent 的成本统计和 transcript 路径。`--export-transcripts <dir>` 把每题 `.factory/agents/<agent>/transcript.jsonl` 复制为 `<dir>/<task_id>/<agent>.jsonl` 并生成 `index.md`。
 
@@ -180,4 +197,4 @@ Packager 自动清理（§13）：`__pycache__/`、`*.pyc`、`reward.json|txt`�
 python -m pytest tests/orchestrator -q
 ```
 
-82 个用例（pytest + pytest-asyncio，strict 模式；`ruff check orchestrator tests/orchestrator` 通过），覆盖 Intake 规范化、主路径到 `done`、Stage 5 门禁先行、`pause` 经 ownership 路由并回到暂停者、`owner_hint` 路由、反馈深度超限、重试耗尽 → `failed`、超时计失败、`guard_terminate` 计失败、Analyzer `error` → `unsuitable`、Hardener `error` → rung `not_applicable`、rung 变体构建、每类 agent 并发上限、`--resume` 复用门禁结果、Judger 计划非法重跑、`PiWorker` 协议 / 超时 → abort → kill / worker 配置字段、`SubprocessGateRunner` 退出码映射、`ScriptExecutor` profile 互斥与 reward 读取、Packager 输出结构（含真实 `shipment.schema.json` 校验）、报告生成与 CLI 端到端。
+82 个用例（pytest + pytest-asyncio，strict 模式；`ruff check orchestrator tests/orchestrator` 通过），覆盖 Intake 规范化、主路径到 `done`、Stage 5 门禁先行、`pause` 经 ownership 路由并回到暂停者、`owner_hint` 路由、反馈深度超限、重试耗尽 → `failed`、超时计失败、`guard_terminate` 计失败、Analyzer `error` → `unsuitable`、Hardener `error` → rung `not_applicable`、rung 变体构建、每类 agent 并发上限、`--resume` 复用门禁结果、Judger 计划非法重跑、`PiWorker` 协议 / 超时 → abort → kill / worker 配置字段、`SubprocessGateRunner` 退出码映射、`ScriptExecutor` profile 互斥与 reward 读取、Packager 输出结构（含真实 `shipment.schema.json` 校验）、Intake 复制 templates / schemas、compose 项目名提示、宿主前置条件不足 → `skipped(host_prereq)`（不启动 Validator、不消耗重试、`skipped.json` 与报告）、报告生成与 CLI 端到端。
