@@ -36,10 +36,20 @@ send crafted HTTP requests to execute arbitrary code.
 """
 
 
+def pytest_configure(config: pytest.Config) -> None:
+    config.addinivalue_line("markers", "docker: 需要宿主 Docker 与 dev-env 镜像；不可用时 skip")
+    config.addinivalue_line("markers", "slow: 较慢的用例")
+
+
 @pytest.fixture
 def config(tmp_path: Path) -> Config:
-    """paths.* 指向临时目录的配置（repo_root = tmp_path）。"""
+    """paths.* 指向临时目录的配置（repo_root = tmp_path）。
+
+    单元测试验证的是宿主子进程行为，固定为 ``docker.mode: host``；混合形态（hybrid-dind）的用例见 test_dind.py，
+    它们用 mock 的命令执行器注入 ``DevEnv``。
+    """
     cfg = load_config(None, repo_root=tmp_path)
+    cfg.data["docker"]["mode"] = "host"
     cfg.data["orchestrator"]["abort_grace_sec"] = 0.3
     return cfg
 

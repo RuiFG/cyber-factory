@@ -6,10 +6,12 @@
 #   DOCKER_DATA_ROOT  dockerd 的 --data-root（默认 /var/lib/docker；docker-compose.yaml 把它挂成命名卷，
 #                     底层文件系统为 ext4，overlay2 存储驱动可直接使用）
 #   DOCKERD_OPTS      追加给 dockerd 的参数（如 --registry-mirror=https://<mirror>）
+#   CF_SYNC_RUNNER    =0 时跳过 runner 源码同步（/factory/runner → /opt/runner，见 sync-runner.sh）
 set -eu
 
 : "${DOCKER_DATA_ROOT:=/var/lib/docker}"
 : "${DOCKERD_OPTS:=}"
+: "${CF_SYNC_RUNNER:=1}"
 mkdir -p "${DOCKER_DATA_ROOT}"
 
 echo "[dev-env] 启动 dockerd（data-root=${DOCKER_DATA_ROOT}${DOCKERD_OPTS:+ opts=${DOCKERD_OPTS}}）"
@@ -37,6 +39,11 @@ done
 
 echo "[dev-env] dockerd 就绪：server $(docker version --format '{{.Server.Version}}')，存储驱动 $(docker info --format '{{.Driver}}')，cgroup $(docker info --format '{{.CgroupVersion}}')"
 echo "[dev-env] node $(node --version)，python $(python3 --version 2>&1)，pi $(pi --version 2>/dev/null || echo '?')"
+
+# runner 源码同步到 /opt/runner（依赖卷为空时 npm ci；失败不阻塞容器——门禁不依赖 runner，编排器启动 worker 前会重试同步）
+if [ "${CF_SYNC_RUNNER}" = "1" ] && [ -f /usr/local/bin/dev-env-sync-runner.sh ]; then
+    dev-env-sync-runner.sh || echo "[dev-env] runner 同步 / npm ci 失败（见上方日志）" >&2
+fi
 
 # 执行 CMD；收到 TERM / INT 时先结束 CMD，再优雅停止 dockerd
 "$@" &

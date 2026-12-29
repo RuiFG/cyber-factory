@@ -244,6 +244,16 @@ def dig(cfg: dict[str, Any], dotted: str, default: Any = None) -> Any:
     return cur
 
 
+#: 标记执行位置的环境变量（编排器在 dev-env 容器内运行门禁时由 orchestrator/dind.py 设置为 dind）
+EXEC_LOCATION_ENV = "CF_EXEC_LOCATION"
+
+
+def exec_location() -> str:
+    """本进程的执行位置：dind（dev-env 的 factory-dind 容器内）或 host。写入门禁结果 JSON 的 exec_location。"""
+    loc = str(os.environ.get(EXEC_LOCATION_ENV, "") or "").strip().lower()
+    return loc if loc in ("host", "dind") else "host"
+
+
 class SchemaMissing(RuntimeError):
     """schemas/<name>.schema.json 不存在（由其他工作包提供，尚未合入）。"""
 
@@ -399,6 +409,8 @@ class GateResult:
     log_text: str = ""
     result_path: Path | None = None
     log_path: Path | None = None
+    #: 执行位置：host（宿主子进程）或 dind（dev-env 的 factory-dind 容器内，混合形态）；缺省取环境变量 CF_EXEC_LOCATION
+    exec_location: str = field(default_factory=exec_location)
 
     def add(self, *checks: Check) -> None:
         self.checks.extend(checks)
@@ -475,6 +487,7 @@ class GateResult:
             d["host"] = self.host
         if self.summary:
             d["summary"] = self.summary
+        d["exec_location"] = self.exec_location
         return d
 
     def write(self, out_dir: Path, log_text: str = "") -> tuple[Path, Path | None]:

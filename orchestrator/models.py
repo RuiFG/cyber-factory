@@ -300,6 +300,7 @@ class GateOutcome:
     stderr: str = ""
     from_cache: bool = False
     ran: bool = True
+    exec_location: str = "host"  # host：宿主子进程；dind：dev-env 的 factory-dind 容器内（docker.mode=hybrid-dind）
 
     @property
     def ok(self) -> bool:
@@ -355,6 +356,7 @@ class GateOutcome:
             "ok": self.ok,
             "result_path": str(self.result_path) if self.result_path else None,
             "owner_hint": self.owner_hint,
+            "exec_location": self.exec_location,
         }
 
 @dataclass
@@ -373,6 +375,7 @@ class GateRecord:
     stage: str | None = None
     skipped: bool = False  # 宿主前置条件不足等外部原因未执行（§13 SKIP，不计入失败）
     detail: str | None = None
+    exec_location: str = "host"  # 最近一次实际执行的位置：host | dind（混合形态，§11）
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -388,6 +391,7 @@ class GateRecord:
             "stage": self.stage,
             "skipped": self.skipped,
             "detail": self.detail,
+            "exec_location": self.exec_location,
         }
 
     @classmethod
@@ -405,6 +409,7 @@ class GateRecord:
             stage=d.get("stage"),
             skipped=bool(d.get("skipped", False)),
             detail=d.get("detail"),
+            exec_location=str(d.get("exec_location") or "host"),
         )
 
     @classmethod
@@ -534,6 +539,7 @@ class TaskStateData:
             fingerprint=None,
             owner_hint=outcome.owner_hint,
             stage=stage,
+            exec_location=outcome.exec_location,
         )
         self.gate_results[gate] = rec
         self.updated_at = rec.at

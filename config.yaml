@@ -52,7 +52,9 @@ models:
     judger: { provider: "magpie", model: "glm-5.4", thinking: "low" }
 
 docker:
-  mode: "hybrid-dind"                 # host | dind | hybrid-dind（§11）
+  mode: "hybrid-dind"                 # host | dind | hybrid-dind（§11）。host：全部在宿主；hybrid-dind：编排器与无 Docker 的 agent 在宿主，
+                                        # Builder / Validator / Hardener 的 worker 与 Docker 门禁在 dev-env 的 factory-dind 容器内（自动 up -d 并等待 healthy）；
+                                        # dind：整条流水线在容器内（宿主进程经 docker compose exec 转发自身）。扩展键 docker.dind.* 见 docs/ORCHESTRATOR.md §7
   build_timeout_sec: 600
   compose_project_prefix: "cf-"
   mirrors: { pip: "...", npm: "...", apt: "..." }   # 国内镜像源，构建时注入 PIP_INDEX_URL / npm_config_registry

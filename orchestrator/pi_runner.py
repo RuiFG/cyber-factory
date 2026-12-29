@@ -19,8 +19,15 @@
 - ``guard_terminate``（危险命令触发 terminate）：runner 仍输出本轮 ``settled``，编排器按"终止本轮并计入一次失败"处理。
 - Judger 的 ``plan.json`` / ``review.md`` 由 runner 落盘，本模块不生成。
 - 启动配置 ``--config``：``{provider, model, thinking, prompts_dir(绝对路径), proxy?, web_search_url?, task_id,
-  allowed_outside_paths: [仓库 templates/ 绝对路径]}``，
+  allowed_outside_paths: [仓库 templates/ 绝对路径]}``,
   只含非机密字段；模型凭据**不写入**工作目录（§11），而是通过子进程环境变量 ``CYBER_FACTORY_API_KEY`` 传递。
+- 混合形态（``docker.mode: hybrid-dind``，§11）：builder / validator / hardener 的 worker 在 dev-env 的 ``factory-dind`` 容器内
+  运行。``PiWorker`` 用 ``orchestrator/dind.py`` 把启动命令改写为 ``docker compose ... exec -T factory-dind node /opt/runner/agent_worker.ts ...``：
+  ``--task-dir`` / ``--config`` 映射为容器内路径，另写一份容器路径的 ``worker-config.dind.json``；JSON-lines 协议经 ``exec -T``
+  的 stdin / stdout 透传；worker 报告的 ``res_xml`` 是容器内绝对路径，映射回宿主路径后再交给编排器；凭据经
+  ``exec -e CYBER_FACTORY_API_KEY``（不带值）从编排器子进程的环境透传，不出现在命令行；超时后的 kill 先结束容器内的整棵
+  进程树（``DevEnv.kill``），再结束宿主侧的 ``docker compose exec`` 客户端。analyzer / designer / generator / judger 不需要 Docker，
+  始终在宿主运行。
 
 危险命令拦截、路径边界与盲建由 ``runner/factory_guard.ts`` 在 worker 内强制（§9.3），本模块不重复实现。
 """
@@ -40,8 +47,9 @@ from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
 
 from .config import Config
+from .dind import DIND_LOCATION, HOST_LOCATION, DevEnv
 from .feedback_processor import FeedbackProcessor
-from .models import AgentType, Settled, TaskStateData, Usage
+from .models import DOCKER_AGENTS, AgentType, Settled, TaskStateData, Usage
 
 logger = logging.getLogger(__name__)
 
@@ -141,6 +149,7 @@ class PiWorker:
         env: dict[str, str] | None = None,
         on_event: Callable[[dict[str, Any]], None] | None = None,
         task_id: str = "",
+        dev_env: DevEnv | None = None,
     ):
         self.config = config
         self.agent = agent
@@ -163,28 +172,41 @@ class PiWorker:
         self.guard_blocks = 0  # 累计被 guard 拦截的工具调用数
         self.model_cfg = config.agent_model(agent.value)
         self.session_dir = self.task_dir / ".factory" / "agents" / agent.value
-        self.worker_config_path = self.session_dir / "worker-config.json"
-        # worker-config.json 路径就位后再渲染启动命令（命令模板引用该路径）
+        # 混合形态：只有需要 Docker 的会话（builder / validator / hardener）进入 dev-env 容器；其余 agent 忽略 dev_env
+        self.dev_env = dev_env if (dev_env is not None and agent in DOCKER_AGENTS) else None
+        self.exec_location = DIND_LOCATION if self.dev_env is not None else HOST_LOCATION
+        # 容器内 worker 读的是容器路径的配置副本（prompts_dir / allowed_outside_paths 已映射）
+        self.worker_config_path = self.session_dir / ("worker-config.dind.json" if self.dev_env is not None else "worker-config.json")
+        self._exec_id = DevEnv.new_exec_id()
+        # worker-config.json 路径就位后再渲染启动命令（命令模板引用该路径）；混合形态下 command 是**容器内**命令，宿主命令见 start()
         self.command = list(command) if command else self._render_command()
+        self.host_command: list[str] = list(self.command)
 
     # ------------------------------------------------------------------ 配置
-    def _render_command(self) -> list[str]:
-        template = list(self.config.get("runner.command", []) or [])
-        script = Path(str(self.config.get("runner.script", "runner/agent_worker.ts")))
+    def _script_path(self) -> Path:
+        script = self.config.runner_script()
         if not script.is_absolute():
             script = self.config.repo_root / script
+        return script
+
+    def _render_command(self) -> list[str]:
+        template = list(self.config.get("runner.command", []) or [])
+        script = self._script_path()
         self.worker_config_path.parent.mkdir(parents=True, exist_ok=True)
-        node = shutil.which("node") or "node"
+        in_dind = self.dev_env is not None
+        node = "node" if in_dind else (shutil.which("node") or "node")
         values = {
-            "script": str(script),
+            # 容器内：runner 源码位于 /opt/runner（依赖卷挂在其 node_modules 下），task dir / 配置文件按挂载关系映射
+            "script": self.dev_env.runner_script(script) if in_dind else str(script),
             "agent": self.agent.value,
-            "task_dir": str(self.task_dir),
-            "config": str(self.worker_config_path),
+            "task_dir": self.dev_env.to_container(self.task_dir) if in_dind else str(self.task_dir),
+            "config": self.dev_env.to_container(self.worker_config_path) if in_dind else str(self.worker_config_path),
             "node": node,
-            "node_flags": " ".join(self.node_flags(node)),
+            # 容器内 Node ≥ 22.18（镜像以 node:22 为基底），不需要 --import tsx（依赖卷里也没有 tsx）
+            "node_flags": "" if in_dind else " ".join(self.node_flags(node)),
         }
         cmd = []
-        flags = self.node_flags(node)
+        flags = [] if in_dind else self.node_flags(node)
         for part in template:
             if "{node_flags}" in part:
                 # {node_flags} 可能是多个 argv 元素（["--import", "tsx"]）或空：不能塞进同一个参数里
@@ -232,8 +254,15 @@ class PiWorker:
     API_KEY_ENV = "CYBER_FACTORY_API_KEY"
 
     def api_key(self) -> str:
-        """模型凭据：``models.api_key`` 或环境变量 ``CYBER_FACTORY_API_KEY`` / ``CF_API_KEY``；只经子进程 env 传递。"""
-        return str(self.config.get("models.api_key") or os.environ.get(self.API_KEY_ENV) or os.environ.get("CF_API_KEY") or "")
+        """模型凭据：``models.api_key`` 或环境变量 ``CYBER_FACTORY_API_KEY`` / ``CF_API_KEY``；只经子进程 env 传递。
+
+        混合形态下容器内的 worker 读不到宿主的 ``auth.json`` / ``models.json`` 凭据，最后一道回落是宿主 ``models.json`` 中
+        该 provider 的 ``apiKey``（与宿主形态下 worker 使用的"已存储凭据"相同，仍只经 ``exec -e`` 透传）。
+        """
+        key = str(self.config.get("models.api_key") or os.environ.get(self.API_KEY_ENV) or os.environ.get("CF_API_KEY") or "")
+        if not key and self.dev_env is not None:
+            key = self.dev_env.stored_api_key(str(self.model_cfg.get("provider", "")))
+        return key
 
     def worker_env(self) -> dict[str, str]:
         """子进程环境：宿主环境 + 调用方覆盖 + 凭据（``CYBER_FACTORY_API_KEY``）。"""
@@ -249,28 +278,44 @@ class PiWorker:
         """写 worker 启动配置（``--config``），内容为该会话的模型与路径。
 
         只写非机密字段：工作目录会挂载给 agent 容器（§11），任何落在 ``task_dir`` 下的文件都必须视为可被 agent 读到。
+        混合形态下写的是容器路径的副本（``prompts_dir`` / ``allowed_outside_paths`` 映射到容器内挂载路径）。
         """
-        # 字段与 runner/agent_worker.ts loadConfig() 一致；prompts_dir 必须是绝对路径
+        in_dind = self.dev_env is not None
+        map_path = (lambda p: self.dev_env.to_container(p)) if in_dind else (lambda p: str(p))
+        # 字段与 runner/agent_worker.ts loadConfig() 一致；prompts_dir 必须是绝对路径（容器内进程看到的是容器路径）
         payload: dict[str, Any] = {
             "provider": self.model_cfg.get("provider", ""),
             "model": self.model_cfg.get("model", ""),
             "thinking": self.model_cfg.get("thinking", "medium"),
-            "prompts_dir": str(self.config.agents_dir.resolve()),
+            "prompts_dir": map_path(self.config.agents_dir.resolve()),
             "task_id": self.task_id,
         }
         proxy = str(self.config.get("docker.proxy", "") or "")
         if proxy and proxy != "...":
-            payload["proxy"] = proxy
+            payload["proxy"] = _proxy_for_container(proxy) if in_dind else proxy
         web_search_url = self.config.get("runner.web_search_url")
         if web_search_url:
             payload["web_search_url"] = str(web_search_url)
         # 宿主模式下的只读补充：bash 路径规则 3 额外放行仓库 templates/（DinD 内不可达时 agent 用 .factory/templates/）
         templates_dir = self.config.templates_dir
-        payload["allowed_outside_paths"] = [str(templates_dir.resolve())] if templates_dir.is_dir() else []
+        payload["allowed_outside_paths"] = [map_path(templates_dir.resolve())] if templates_dir.is_dir() else []
         self.worker_config_path.parent.mkdir(parents=True, exist_ok=True)
         with open(self.worker_config_path, "w", encoding="utf-8", newline="\n") as fh:
             json.dump(payload, fh, ensure_ascii=False, indent=2)
         return self.worker_config_path
+
+    def _host_path(self, value: Any) -> Path | None:
+        """worker 报告的路径 → 宿主路径：容器内绝对路径按挂载关系映射回宿主；相对路径相对 task dir。
+
+        必须先对**字符串**做映射：Windows 上 ``Path('/factory/...')`` 不是绝对路径，会被当成当前盘符下的路径。
+        """
+        if not value:
+            return None
+        if self.dev_env is not None:
+            mapped = self.dev_env.to_host(str(value))
+            if mapped is not None:
+                return mapped
+        return _resolve_path(value, self.task_dir)
 
     # ------------------------------------------------------------------ 属性
     @property
@@ -304,10 +349,20 @@ class PiWorker:
         self._closed = False
         self.write_worker_config()
         env = self.worker_env()
-        logger.info("[%s] 启动 worker: %s", self.agent.value, " ".join(self.command))
+        self._exec_id = DevEnv.new_exec_id()
+        if self.dev_env is not None:
+            # 混合形态：确保容器内 runner 就绪（首次会同步源码 / npm ci），再把容器内命令封装为 docker compose exec
+            await self.dev_env.ensure_runner()
+            pass_env = [self.API_KEY_ENV] if env.get(self.API_KEY_ENV) else []
+            self.host_command = self.dev_env.wrap(self.command, exec_id=self._exec_id, pass_env=pass_env, pidfile=True)
+            cwd = str(self.dev_env.cwd)
+        else:
+            self.host_command = list(self.command)
+            cwd = str(self.cwd)
+        logger.info("[%s] 启动 worker（%s）: %s", self.agent.value, self.exec_location, " ".join(self.host_command))
         self.proc = await asyncio.create_subprocess_exec(
-            *self.command,
-            cwd=str(self.cwd),
+            *self.host_command,
+            cwd=cwd,
             stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
@@ -326,7 +381,7 @@ class PiWorker:
         if self.proc.returncode is not None:
             await self._drain_tasks()
             tail = "\n".join(self._last_stderr[-5:])
-            raise RuntimeError(f"worker 进程启动后立即退出（code={self.proc.returncode}）: {' '.join(self.command)}\n{tail}")
+            raise RuntimeError(f"worker 进程启动后立即退出（code={self.proc.returncode}）: {' '.join(self.host_command)}\n{tail}")
 
     def _base_env(self) -> dict[str, str]:
         import os
@@ -398,7 +453,7 @@ class PiWorker:
                 Settled(
                     status=str(msg.get("status", "continue")),
                     agent=self.agent.value,
-                    res_xml=_resolve_path(msg.get("res_xml"), self.task_dir),
+                    res_xml=self._host_path(msg.get("res_xml")),
                     last_text=str(msg.get("last_text", "") or ""),
                     usage=dict(msg.get("turn_usage") or msg.get("usage") or {}),
                     session_usage=dict(msg["usage"]) if isinstance(msg.get("usage"), dict) else None,
@@ -483,6 +538,12 @@ class PiWorker:
 
     async def kill(self) -> None:
         if self.proc and self.proc.returncode is None:
+            if self.dev_env is not None:
+                # 先结束容器内的整棵进程树（worker 的 bash 工具可能还挂着 docker compose 等子进程），再结束宿主侧客户端
+                try:
+                    await self.dev_env.kill(self._exec_id)
+                except Exception as exc:  # noqa: BLE001 - 结束失败也要继续结束宿主进程
+                    logger.warning("[%s] 结束容器内的 worker 失败: %s", self.agent.value, exc)
             try:
                 self.proc.kill()
             except ProcessLookupError:
@@ -522,15 +583,29 @@ class PiWorker:
 
 
 class PiWorkerFactory:
-    """为每个 (agent, task_dir) 创建 :class:`PiWorker`。"""
+    """为每个 (agent, task_dir) 创建 :class:`PiWorker`。
+
+    ``docker.mode: hybrid-dind`` 时持有共享的 :class:`DevEnv`，builder / validator / hardener 的 worker 在容器内运行，
+    其余 agent 的 worker 在宿主运行（与 ``PiWorker(dev_env=None)`` 相同）。
+    """
 
     def __init__(self, config: Config, **worker_kwargs: Any):
         self.config = config
         self.worker_kwargs = worker_kwargs
+        self.dev_env: DevEnv | None = None
+        if config.hybrid:
+            self.dev_env = worker_kwargs.pop("dev_env", None) or DevEnv(config)
+        elif "dev_env" in worker_kwargs:
+            self.dev_env = worker_kwargs.pop("dev_env")
 
     def create(self, agent: AgentType, task_dir: Path, state: TaskStateData | None = None) -> Worker:
         task_id = (state.task_id if state is not None and state.task_id else "") or task_dir.name
-        return PiWorker(self.config, agent, task_dir, task_id=task_id, **self.worker_kwargs)
+        return PiWorker(self.config, agent, task_dir, task_id=task_id, dev_env=self.dev_env, **self.worker_kwargs)
+
+
+def _proxy_for_container(proxy: str) -> str:
+    """宿主本地代理地址（``127.0.0.1`` / ``localhost``）在容器内应改为 ``host.docker.internal``（dev-env 已加 host-gateway 映射）。"""
+    return re.sub(r"(://)(127\.0\.0\.1|localhost)([:/])", r"\1host.docker.internal\3", proxy)
 
 
 # =============================================================================

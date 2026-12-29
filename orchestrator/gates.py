@@ -21,6 +21,7 @@ import logging
 import os
 import re
 import sys
+import uuid
 from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
@@ -30,6 +31,23 @@ from .config import Config
 from .models import GATE_STAGE, GateOutcome
 
 logger = logging.getLogger(__name__)
+
+#: 混合形态（``docker.mode: hybrid-dind``）下在 dev-env 容器内执行的门禁（§11）：依赖 Docker 的门禁，
+#: 以及既有静态子项又有动态子项的混合门禁（整模块在容器内运行，静态子项只读挂载的工作目录）。
+#: 其余门禁（check_research / check_design / check_generated / check_instruction_lint / check_hygiene /
+#: check_host_prereq / check_package_ready）始终在宿主执行。
+DIND_GATES: frozenset[str] = frozenset(
+    {
+        "check_env_ready",
+        "check_exploit_ready",
+        "check_fixed_negative",
+        "check_no_bypass",
+        "check_evidence_live",
+        "check_rung_delta",
+        "check_instruction_solvable",
+        "check_zero_leak",
+    }
+)
 
 GATES_DIR = ".factory/gates"
 EXIT_PASS = 0
@@ -188,7 +206,13 @@ class GateRunner(Protocol):
 
 
 class SubprocessGateRunner:
-    """真实实现：``python -m gates.run --task <dir> --gates <gate>``。"""
+    """真实实现：``python -m gates.run --task <dir> --gates <gate>``。
+
+    ``docker.mode: hybrid-dind`` 时，:data:`DIND_GATES` 中的门禁改为在 dev-env 的 ``factory-dind`` 容器内执行：
+    宿主命令被改写为 ``docker compose -p <项目> -f dev-env/docker-compose.yaml exec -T factory-dind python3 -m gates.run ...``，
+    ``--task`` / ``--config`` 映射为容器内路径，结果 JSON 仍写在挂载的工作目录里，由宿主侧按原有方式读取
+    （结果 JSON 的 ``exec_location`` 为 ``dind``）。超时后先结束容器内的进程树，再结束宿主侧的 ``docker compose exec`` 客户端。
+    """
 
     def __init__(
         self,
@@ -200,6 +224,7 @@ class SubprocessGateRunner:
         env: dict[str, str] | None = None,
         module: str = "gates.run",
         pass_config: bool = True,
+        dev_env: Any | None = None,
     ):
         self.config = config
         self.python_exe = python_exe or (config.get("runner.python") if config else None) or sys.executable
@@ -210,6 +235,17 @@ class SubprocessGateRunner:
         # 把编排器使用的 config.yaml 原样交给门禁子进程：否则用户改过的 gates.* / docker.* 对门禁不生效
         self.pass_config = pass_config
         self.calls: list[tuple[Path, str]] = []
+        # 混合形态：依赖 Docker 的门禁在 dev-env 容器内执行；显式传入 dev_env（测试）或由配置推导
+        if dev_env is not None:
+            self.dev_env = dev_env
+        else:
+            self.dev_env = _dev_env_for(config)
+        self.exec_locations: dict[str, str] = {}
+
+    # ------------------------------------------------------------------ 执行位置与命令
+    def location_for(self, gate: str) -> str:
+        """某门禁的执行位置：``dind``（容器内）或 ``host``。"""
+        return "dind" if self.dev_env is not None and gate in DIND_GATES else "host"
 
     def command(self, task_dir: Path, gate: str) -> list[str]:
         cmd = [self.python_exe, "-m", self.module, "--task", str(task_dir), "--gates", gate]
@@ -217,6 +253,30 @@ class SubprocessGateRunner:
         if self.pass_config and source is not None and Path(source).is_file():
             cmd += ["--config", str(source)]
         return cmd
+
+    def container_command(self, task_dir: Path, gate: str) -> list[str]:
+        """容器内的命令行：解释器固定用 ``docker.dind.python``（宿主的 sys.executable / venv 不能给 Linux 容器复用），路径映射为容器内路径。
+
+        ``--config`` 只在配置文件位于挂载目录之下时传递（否则容器内不可见，改用门禁内置缺省值并记录警告）。
+        """
+        assert self.dev_env is not None
+        dev = self.dev_env
+        python = str(self.config.get("docker.dind.python", "python3")) if self.config else "python3"
+        cmd = [python, "-m", self.module, "--task", dev.to_container(task_dir), "--gates", gate]
+        source = self.config.source_path if self.config else None
+        if self.pass_config and source is not None and Path(source).is_file():
+            if dev.path_map.mappable(str(source)):
+                cmd += ["--config", dev.to_container(str(source))]
+            else:
+                logger.warning("config.yaml（%s）不在 dev-env 的挂载目录之下，容器内的门禁使用内置缺省配置", source)
+        return cmd
+
+    def host_command(self, task_dir: Path, gate: str, exec_id: str) -> list[str]:
+        """实际在宿主执行的命令行：容器内门禁经 ``docker compose ... exec`` 封装，其余与 :meth:`command` 相同。"""
+        if self.location_for(gate) != "dind":
+            return self.command(task_dir, gate)
+        env = {"PYTHONIOENCODING": "utf-8", "PYTHONUTF8": "1", **(self.env or {})}
+        return self.dev_env.wrap(self.container_command(task_dir, gate), exec_id=exec_id, env=env, pidfile=True)
 
     def child_env(self) -> dict[str, str]:
         """门禁子进程的环境：继承宿主 + 调用方覆盖 + 强制 UTF-8 输出。
@@ -231,34 +291,51 @@ class SubprocessGateRunner:
             env.update(self.env)
         return env
 
+    async def kill(self, gate: str, exec_id: str, proc: asyncio.subprocess.Process | None) -> None:
+        """结束门禁进程：容器内的门禁先结束容器内的整棵进程树（否则 ``docker compose up`` 等子进程会继续运行），再结束宿主客户端。"""
+        if self.location_for(gate) == "dind":
+            try:
+                await self.dev_env.kill(exec_id)
+            except Exception as exc:  # noqa: BLE001 - 结束失败也要继续结束宿主进程
+                logger.warning("结束容器内的门禁进程失败: %s", exc)
+        if proc is not None and proc.returncode is None:
+            try:
+                proc.kill()
+            except ProcessLookupError:
+                pass
+
     async def run(self, task_dir: Path, gate: str) -> GateOutcome:
         task_dir = Path(task_dir)
         logs_dir = self.config.logs_dir if self.config else None
         before = latest_result_path(task_dir, gate, logs_dir)
         before_sig = _result_signature(before) if before else None
-        cmd = self.command(task_dir, gate)
+        location = self.location_for(gate)
+        exec_id = uuid.uuid4().hex[:12]
+        if location == "dind":
+            await self.dev_env.ensure_ready()
+        cmd = self.host_command(task_dir, gate, exec_id)
+        cwd = self.dev_env.cwd if location == "dind" else self.cwd
+        env = self.dev_env.host_env() if location == "dind" else self.child_env()
         self.calls.append((task_dir, gate))
-        logger.info("[%s] 运行门禁 %s", task_dir.name, gate)
+        self.exec_locations[gate] = location
+        logger.info("[%s] 运行门禁 %s（%s）", task_dir.name, gate, location)
         proc = None
         try:
             proc = await asyncio.create_subprocess_exec(
                 *cmd,
-                cwd=str(self.cwd),
+                cwd=str(cwd),
                 stdin=asyncio.subprocess.DEVNULL,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
-                env=self.child_env(),
+                env=env,
             )
             stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=self.timeout)
             exit_code: int = proc.returncode if proc.returncode is not None else -1
             out = stdout.decode("utf-8", errors="replace")
             err = stderr.decode("utf-8", errors="replace")
         except TimeoutError:
-            if proc and proc.returncode is None:
-                try:
-                    proc.kill()
-                except ProcessLookupError:
-                    pass
+            await self.kill(gate, exec_id, proc)
+            if proc is not None:
                 await proc.communicate()
             exit_code, out, err = -1, "", f"gate timed out after {self.timeout}s"
         except (OSError, ValueError) as exc:
@@ -282,10 +359,19 @@ class SubprocessGateRunner:
             exit_code = EXIT_UNDETERMINED
         if exit_code == -1:
             logger.error("[%s] 门禁 %s 执行失败: %s", task_dir.name, gate, err[-500:])
-        outcome = GateOutcome(gate=gate, exit_code=exit_code, result_path=result_path, result=result, stdout=out, stderr=err)
+        outcome = GateOutcome(gate=gate, exit_code=exit_code, result_path=result_path, result=result, stdout=out, stderr=err, exec_location=location)
         if not outcome.ok:
             logger.info("[%s] 门禁 %s 未通过（exit=%s）: %s", task_dir.name, gate, exit_code, outcome.summary()[:300])
         return outcome
+
+
+def _dev_env_for(config: Config | None) -> Any | None:
+    """按 ``docker.mode`` 决定门禁是否需要 dev-env 封装层：仅 hybrid-dind（且当前进程不在容器内）时创建。"""
+    if config is None or not config.hybrid:
+        return None
+    from .dind import DevEnv
+
+    return DevEnv(config)
 
 
 GateScript = int | Callable[[Path, str], int] | None
@@ -367,6 +453,7 @@ class FakeGateRunner:
 
 
 __all__ = [
+    "DIND_GATES",
     "EXIT_FAIL",
     "EXIT_PASS",
     "EXIT_UNDETERMINED",

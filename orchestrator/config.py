@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import copy
 import logging
+import os
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -32,6 +33,18 @@ AGENT_NAMES: tuple[str, ...] = (
     "hardener",
     "judger",
 )
+
+#: ``docker.mode`` 的三种取值（§11）：宿主 Docker / 全流程在 dev-env 容器内 / 混合（宿主编排 + 容器内 Stage 4–6）
+DOCKER_MODES: tuple[str, ...] = ("host", "hybrid-dind", "dind")
+
+#: ``dind`` 模式下编排器在容器内重新启动自身时设置的环境变量：存在即表示当前进程已经在 dev-env 容器内
+DIND_FORWARD_ENV = "CF_DIND_FORWARD"
+
+#: 容器内进程据以记录执行位置的环境变量（结果 JSON 的 ``exec_location``）
+EXEC_LOCATION_ENV = "CF_EXEC_LOCATION"
+
+#: 标记当前编排器进程运行在 dev-env 容器内（由 dind.py 的 exec / 转发命令设置）
+DEV_ENV_ENV = "CF_DEV_ENV"
 
 # §12 的缺省配置。键名、缺省值均以 ARCHITECTURE.md §12 为准。
 DEFAULT_CONFIG: dict[str, Any] = {
@@ -106,6 +119,27 @@ EXTENSION_DEFAULTS: dict[str, Any] = {
         "command": ["node", "{node_flags}", "{script}", "--agent", "{agent}", "--task-dir", "{task_dir}", "--config", "{config}"],
         "script": "runner/agent_worker.ts",  # 相对仓库根
         "python": None,  # 门禁子进程使用的 Python 解释器；None → sys.executable
+    },
+    # 方案 C（混合 DinD）的 dev-env 封装层（orchestrator/dind.py）；只在 docker.mode 为 hybrid-dind / dind 时使用
+    "docker": {
+        "dind": {
+            "compose_file": "dev-env/docker-compose.yaml",  # 相对仓库根
+            "project": "",  # compose 项目名；空 → 取 compose 文件的 name:
+            "service": "factory-dind",
+            "container_root": "/factory",  # 仓库根在容器内的挂载路径
+            "runner_dir": "/opt/runner",  # runner 源码在容器内的位置（依赖卷挂在其 node_modules 下）
+            "python": "python3",  # 容器内运行门禁的解释器
+            "compose_bin": "docker",
+            "build": False,  # up -d 时是否强制 --build
+            "start_timeout_sec": 900,  # 等待容器 healthy 的上限（首次需要构建镜像时较长）
+            "health_poll_sec": 2,
+            "pi_overlay": "off",  # on | off：是否叠加 docker-compose.pi.yaml（把宿主 models.json 只读挂进容器；编排器默认改写一份不含 apiKey 的副本，见下）
+            "pi_agent_dir": "/opt/cf-pi",  # 容器内 worker 的 pi agent 目录：ensure_runner 写入去掉 apiKey、回环地址改为 host.docker.internal 的 models.json
+            "npm_ci": True,  # 依赖卷为空时在容器内执行 npm ci
+            "runner_sync_timeout_sec": 900,
+            "down_on_finish": False,  # 全部题目结束后是否关闭 dev-env（CLI --down-dev-env 覆盖）
+            "env": {},  # 追加给容器内进程的环境变量（非机密）
+        },
     },
 }
 
@@ -266,6 +300,47 @@ class Config:
     def abort_grace_sec(self) -> float:
         return float(self.get("orchestrator.abort_grace_sec", 10))
 
+    # ------------------------------------------------------------------ docker.mode（§11）
+    @property
+    def docker_mode(self) -> str:
+        """``docker.mode`` 的配置值：``host`` / ``hybrid-dind`` / ``dind``（加载时已校验）。"""
+        return str(self.get("docker.mode", "host"))
+
+    @property
+    def in_dev_env(self) -> bool:
+        """当前进程是否运行在 dev-env 的 ``factory-dind`` 容器内（由 dind.py 设置 ``CF_DEV_ENV=1``）。"""
+        return os.environ.get(DEV_ENV_ENV, "") == "1"
+
+    @property
+    def effective_docker_mode(self) -> str:
+        """实际生效的形态。
+
+        ``dind`` 模式下编排器在宿主只是把自身转发进容器（``orchestrator/run.py``），容器内的那次运行面对的是容器内的
+        Docker 引擎，行为与 ``host`` 相同；因此在容器内时 ``dind`` 等价于 ``host``，不会再套一层 exec。
+        """
+        if self.docker_mode == "dind" and self.in_dev_env:
+            return "host"
+        return self.docker_mode
+
+    @property
+    def hybrid(self) -> bool:
+        return self.effective_docker_mode == "hybrid-dind"
+
+    def runner_script(self) -> Path:
+        """worker 脚本（``runner.script``）在本进程视角下的路径。
+
+        在 dev-env 容器内（``dind`` 转发或手动在容器内运行）runner 源码位于 ``docker.dind.runner_dir``（依赖卷挂在其
+        ``node_modules`` 下，仓库的 ``/factory`` 只读且不能创建挂载点）；容器内存在该副本时优先使用。
+        """
+        script = Path(str(self.get("runner.script", "runner/agent_worker.ts")))
+        if not script.is_absolute():
+            script = self.repo_root / script
+        if self.in_dev_env:
+            inner = Path(str(self.get("docker.dind.runner_dir", "/opt/runner"))) / script.name
+            if inner.is_file():
+                return inner
+        return script
+
 
 DEFAULT_CONFIG_PATH: Path = REPO_ROOT / "config.yaml"
 
@@ -315,3 +390,8 @@ def _validate(cfg: Config) -> None:
     level = str(cfg.get("logging.level", "INFO")).upper()
     if level not in {"DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"}:
         raise ValueError(f"logging.level 非法: {level}")
+    mode = str(cfg.get("docker.mode", "host"))
+    if mode not in DOCKER_MODES:
+        raise ValueError(f"docker.mode 非法: {mode!r}（可选 {' / '.join(DOCKER_MODES)}）")
+    if mode == "dind" and cfg.in_dev_env:
+        logger.info("检测到运行在 dev-env 容器内（%s=1）：docker.mode=dind 在容器内按 host 形态执行", DEV_ENV_ENV)

@@ -28,6 +28,12 @@ class FakeRunner:
         ok = not any(" ".join(cmd).startswith(prefix) for prefix in self.fail_on)
         return {"success": ok, "returncode": 0 if ok else 1, "stdout": "", "stderr": "" if ok else "boom", "command": cmd}
 
+def host_config(root: Path):
+    """宿主形态的配置（docker.mode=host）：本文件验证宿主侧的清理命令；混合形态的清理见 test_dind.py。"""
+    cfg = load_config(None, repo_root=root)
+    cfg.data["docker"]["mode"] = "host"
+    return cfg
+
 
 def _task(tmp_path: Path, name: str = "cf-1--base--s1") -> Path:
     task = tmp_path / name
@@ -37,7 +43,7 @@ def _task(tmp_path: Path, name: str = "cf-1--base--s1") -> Path:
 
 
 def test_project_name_is_shared_with_gates_and_sanitized(tmp_path: Path):
-    cfg = load_config(None, repo_root=tmp_path)
+    cfg = host_config(tmp_path)
     ex = ScriptExecutor(cfg, runner=FakeRunner())
     assert ex.project_name("cf-1--base--s1") == "cf-cf-1--base--s1" == docker_project_name("cf-", "cf-1--base--s1")
     # Stage 2 之前 task_id 为 CVE 编号（含大写）：compose 项目名必须只含 [a-z0-9_-]，与门禁的 TaskContext.project 一致
@@ -61,7 +67,7 @@ def test_compose_file_lookup_is_delegated_to_gates(tmp_path: Path):
 @pytest.mark.asyncio
 async def test_compose_down_uses_all_profiles_and_volumes(tmp_path: Path):
     """清理必须是 ``--profile "*" down --remove-orphans -v``（共享约定 7 / docs/GATES.md §5），命令行与门禁同源。"""
-    cfg = load_config(None, repo_root=tmp_path)
+    cfg = host_config(tmp_path)
     runner = FakeRunner()
     ex = ScriptExecutor(cfg, runner=runner)
     task = _task(tmp_path)
@@ -80,7 +86,7 @@ async def test_compose_down_uses_all_profiles_and_volumes(tmp_path: Path):
 
 @pytest.mark.asyncio
 async def test_cleanup_task_reports_failure_and_tolerates_missing_compose(tmp_path: Path):
-    cfg = load_config(None, repo_root=tmp_path)
+    cfg = host_config(tmp_path)
     task = _task(tmp_path)
     failing = ScriptExecutor(cfg, runner=FakeRunner(fail_on=("docker compose",)))
     result = await failing.cleanup_task(task, "cf-1--base--s1")
@@ -91,7 +97,7 @@ async def test_cleanup_task_reports_failure_and_tolerates_missing_compose(tmp_pa
 
 @pytest.mark.asyncio
 async def test_run_command_injects_proxy_env_and_decodes_utf8(tmp_path: Path, caplog):
-    cfg = load_config(None, repo_root=tmp_path)
+    cfg = host_config(tmp_path)
     cfg.data["docker"]["proxy"] = "http://127.0.0.1:7890"
 
     class _R:
