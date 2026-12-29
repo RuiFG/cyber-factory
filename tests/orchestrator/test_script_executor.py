@@ -46,7 +46,7 @@ def test_project_name_and_compose_file_lookup(tmp_path: Path):
     cmd = ex.compose_base(task, "cf-1--base--s1", ["vuln", "vault"])
     assert cmd[:6] == ["docker", "compose", "-p", "cf-cf-1--base--s1", "-f", str(task / "environment" / "docker-compose.yaml")]
     assert cmd[6:] == ["--profile", "vuln", "--profile", "vault"]
-    assert ex.compose_base(task, "cf-1--base--s1")[6:] == []  # 不传 --profile → 由 .env 决定
+    assert ex.compose_base(task, "cf-1--base--s1")[6:] == ["--profile", "vuln"]  # 不传 → 显式 vuln，不依赖 .env
 
 
 def test_vuln_and_fixed_profiles_cannot_be_combined():
@@ -121,3 +121,34 @@ async def test_run_oracle_once_copies_trees_resets_and_clears_reward(tmp_path: P
     assert res["reward"] == 1
     env_cmd = next(c for c in runner.commands if "bash /tmp/noop.sh && bash /tests/test.sh" in " ".join(c))
     assert "PUBLIC_CONTEXT=/solution/public_context.json" in env_cmd and "LEGIT_PATHS=/tmp/legit_paths.json" in env_cmd and "BASE_URL=http://target-app:8080" in env_cmd
+
+
+def test_compose_profiles_follow_contract_rules(tmp_path: Path):
+    """vuln / fixed 显式互斥；vault 仅 A 级且目录存在；edge 仅 target_host=edge 且 nginx.conf 存在。"""
+    cfg = load_config(None, repo_root=tmp_path)
+    ex = ScriptExecutor(cfg, runner=FakeRunner())
+    task = _task(tmp_path)
+    (task / "tests").mkdir()
+    (task / "task.toml").write_text('[metadata]\nid = "cf-1--base--s1"\ntarget_host = "target-app"\n', encoding="utf-8")
+    (task / "tests" / "ground_truth.json").write_text(json.dumps({"evidence": {"grade": "B"}}), encoding="utf-8")
+    assert ex.compose_profiles(task) == ["vuln"]
+    assert ex.compose_profiles(task, variant="fixed") == ["fixed"]
+    with pytest.raises(ValueError):
+        ex.compose_profiles(task, variant="base")
+    # A 级但无 vault 目录 → 不启用
+    (task / "tests" / "ground_truth.json").write_text(json.dumps({"evidence": {"grade": "A"}}), encoding="utf-8")
+    assert ex.compose_profiles(task) == ["vuln"]
+    (task / "environment" / "evidence" / "vault").mkdir(parents=True)
+    assert ex.compose_profiles(task) == ["vuln", "vault"]
+    assert ex.compose_profiles(task, variant="fixed") == ["fixed", "vault"]
+    # target_host=edge 但无 nginx.conf → 不启用；有则附加
+    (task / "task.toml").write_text('[metadata]\nid = "cf-1--base--s1"\ntarget_host = "edge"\n', encoding="utf-8")
+    assert ex.compose_profiles(task) == ["vuln", "vault"]
+    (task / "environment" / "edge").mkdir()
+    (task / "environment" / "edge" / "nginx.conf").write_text("server {}\n", encoding="utf-8")
+    assert ex.compose_profiles(task) == ["vuln", "vault", "edge"]
+    # 显式传入 vuln+fixed 仍被拒绝
+    with pytest.raises(ValueError):
+        ex.normalize_profiles(["vuln", "fixed"])
+    # compose_down 使用 --profile '*' 清理全部 profile
+    assert ex.compose_base(task, "x", ["*"])[6:] == ["--profile", "*"]

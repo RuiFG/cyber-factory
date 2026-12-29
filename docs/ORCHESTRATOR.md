@@ -84,7 +84,7 @@
 | Judger 记录 | `.factory/agents/judger/plan.json`、`review.md` | 由 runner 从 `<plan>` / `<message>` 落盘，编排器**不生成**；`plan.json` 的 `steps` 为空或带 `_error` 时视为需要重跑 Judger（计入重试）；`review.md` 作为质量评审记录，含 `bypass_risk` 时写入 `state.json.notes` |
 | 阶段 → 门禁 | 见 `models.STAGES` | Stage 4 先跑 `check_host_prereq`（只记录，结果进 manifest 的 `host_prereqs`：exit 0 → `satisfied: true`，exit 1 → `false`，exit 2 → 省略 `satisfied` 并给 `skip_reason`） |
 | manifest | `schemas/shipment.schema.json` | `Packager.validate_manifest` 写出前用 jsonschema 校验；`tasks[].cyber_factory` 只含 `cve_ref` / `evidence_grade` / `harness` / `product_visible` / `host_prereqs` / `rung`（可选 `upstream_license`），包级 `cyber_factory` 为 `factory_version` / `batch_id` / `canary_scheme` / `tasks` |
-| compose profile | `vuln`（默认，`environment/.env` 的 `COMPOSE_PROFILES`）与 `fixed`（独立服务 `target-app-fixed`）互斥 | `ScriptExecutor.normalize_profiles` 拒绝同时启用；`reward.txt` 为准并与 `reward.json` 交叉核对 |
+| compose profile | 调用一律显式 `--profile vuln` 或 `--profile fixed`（`fixed` 为独立服务 `target-app-fixed`），二者互斥；`--profile vault` 仅 A 级证据且 `environment/evidence/vault/` 存在；`--profile edge` 仅 `target_host == edge` 且 `environment/edge/nginx.conf` 存在 | `ScriptExecutor.compose_profiles` 推导，`normalize_profiles` 拒绝 vuln+fixed；`compose_down` 用 `--profile '*'` 清理；`reward.txt` 为准并与 `reward.json` 交叉核对 |
 
 ## 6. CLI
 

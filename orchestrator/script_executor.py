@@ -31,6 +31,7 @@ from pathlib import Path
 from typing import Any, Protocol
 
 from .config import Config
+from .packager import read_task_toml
 
 logger = logging.getLogger(__name__)
 
@@ -83,13 +84,60 @@ class ScriptExecutor:
         return out
 
     def compose_base(self, task_dir: Path, task_id: str, profile: str | list[str] | None = None) -> list[str]:
+        """compose 命令前缀。``profile=None`` 时显式使用 ``vuln``（不依赖 ``.env`` 的 ``COMPOSE_PROFILES``）。"""
         compose_file = self.compose_file(task_dir)
         if compose_file is None:
             raise FileNotFoundError(f"{task_dir} 下未找到 docker-compose.yaml")
         cmd = ["docker", "compose", "-p", self.project_name(task_id), "-f", str(compose_file)]
-        for p in self.normalize_profiles(profile):
+        for p in self.normalize_profiles(["vuln"] if profile is None else profile):
             cmd += ["--profile", p]
         return cmd
+
+    @staticmethod
+    def evidence_grade(task_dir: Path) -> str:
+        """证据等级：优先 ``tests/ground_truth.json`` 的 ``evidence.grade``，其次 ``.factory/design/design.json``。"""
+        for path, getter in (
+            (Path(task_dir) / "tests" / "ground_truth.json", lambda d: (d.get("evidence") or {}).get("grade")),
+            (Path(task_dir) / ".factory" / "design" / "design.json", lambda d: (d.get("evidence") or {}).get("grade")),
+        ):
+            try:
+                data = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                continue
+            grade = getter(data) if isinstance(data, dict) else None
+            if isinstance(grade, str) and grade.strip().upper() in ("A", "B", "C"):
+                return grade.strip().upper()
+        return ""
+
+    @staticmethod
+    def target_host(task_dir: Path) -> str:
+        toml = read_task_toml(Path(task_dir) / "task.toml")
+        meta = toml.get("metadata", {}) if isinstance(toml, dict) else {}
+        return str((meta or {}).get("target_host", "target-app") or "target-app")
+
+    def compose_profiles(self, task_dir: Path, *, variant: str = "vuln") -> list[str]:
+        """按 contracts 规则决定 ``docker compose up`` 的 profile 列表。
+
+        - 变体 ``vuln``（默认）或 ``fixed`` 必须显式写出，二者互斥（网络别名与宿主端口相同）；
+        - ``vault`` 仅在证据等级为 A **且** ``environment/evidence/vault/`` 存在时附加；
+        - ``edge`` 仅在 task.toml 的 ``target_host == edge`` **且** ``environment/edge/nginx.conf`` 存在时附加。
+        """
+        variant = str(variant).strip().lower()
+        if variant not in ("vuln", "fixed"):
+            raise ValueError(f"compose 变体必须是 vuln 或 fixed，实际为 {variant!r}")
+        profiles = [variant]
+        task_dir = Path(task_dir)
+        if self.evidence_grade(task_dir) == "A":
+            if (task_dir / "environment" / "evidence" / "vault").is_dir():
+                profiles.append("vault")
+            else:
+                logger.warning("[%s] 证据等级 A 但 environment/evidence/vault/ 不存在，不启用 vault profile", task_dir.name)
+        if self.target_host(task_dir) == "edge":
+            if (task_dir / "environment" / "edge" / "nginx.conf").exists():
+                profiles.append("edge")
+            else:
+                logger.warning("[%s] target_host=edge 但 environment/edge/nginx.conf 不存在，不启用 edge profile", task_dir.name)
+        return self.normalize_profiles(profiles)
 
     # ------------------------------------------------------------------ 环境
     def _env(self) -> dict[str, str]:
@@ -121,12 +169,23 @@ class ScriptExecutor:
         return bool(result.get("success"))
 
     # ------------------------------------------------------------------ compose 控制
-    async def compose_up(self, task_dir: Path, task_id: str, *, profile: str | list[str] | None = None, build: bool = True, timeout: float | None = None) -> dict[str, Any]:
-        """``docker compose -p <proj> [--profile X ...] up -d [--build]``。
+    async def compose_up(
+        self,
+        task_dir: Path,
+        task_id: str,
+        *,
+        variant: str = "vuln",
+        profiles: str | list[str] | None = None,
+        build: bool = True,
+        timeout: float | None = None,
+    ) -> dict[str, Any]:
+        """``docker compose -p <proj> --profile <vuln|fixed> [--profile vault|edge] up -d [--build]``。
 
-        ``profile``：``None`` → 不传 ``--profile``，由 ``environment/.env`` 的 ``COMPOSE_PROFILES`` 决定（默认 ``vuln``）；
-        ``"fixed"`` / ``["vuln", "vault"]`` 等显式 profile 会替换 ``.env`` 的设定。
+        ``profiles`` 为 ``None`` 时按 :meth:`compose_profiles`（``variant`` + 证据等级 + target_host）推导；
+        显式传入时仍会校验 ``vuln`` / ``fixed`` 互斥。CLI 的 ``--profile`` 会替换 ``.env`` 的 ``COMPOSE_PROFILES``，
+        因此这里总是显式写出变体 profile。
         """
+        profile = self.compose_profiles(task_dir, variant=variant) if profiles is None else profiles
         if build:
             build_cmd = self.compose_base(task_dir, task_id, profile) + ["build"] + self._build_args()
             build_result = await self.run_command(build_cmd, cwd=task_dir, timeout=timeout or self.build_timeout_sec, label="compose-build")
@@ -139,9 +198,10 @@ class ScriptExecutor:
         return {"success": True, "details": up_result}
 
     async def compose_down(self, task_dir: Path, task_id: str, *, remove_images: bool = False, remove_volumes: bool = True) -> dict[str, Any]:
+        """``docker compose -p <proj> --profile '*' down``：清理所有 profile 下的容器（不启动服务，故无互斥问题）。"""
         if self.compose_file(task_dir) is None:
             return {"success": True, "message": "no compose file"}
-        cmd = self.compose_base(task_dir, task_id) + ["down"]
+        cmd = self.compose_base(task_dir, task_id, ["*"]) + ["down"]
         if remove_volumes:
             cmd.append("--volumes")
         if remove_images:
