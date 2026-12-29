@@ -1,0 +1,175 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:cyber-factory:schema:shipment",
+  "title": "交付包 manifest.json（兼容 harbor-shipment-v1.4）",
+  "description": "校验对象：交付包根目录的 manifest.json（包级总账）。现有两批交付包的 manifest 结构不同：① harbor-shipment-v1.4（含 tasks[] 数组，逐题记录谱系、入口与机密摘要）；② vast-v2-harbor-1.4（无 tasks[]，用 seed_by_task 映射）。本 schema 对两种结构都放行，并把 Cyber-Factory 新增的 `cyber_factory` 段定义为可选扩展。机密字段（secret_markers、cve_ref 等）只允许出现在 manifest 与 ground_truth/ 中，绝不得挂进 agent 容器。逐字段说明见 docs/HARBOR_CONTRACT.md。",
+  "type": "object",
+  "properties": {
+    "schema_version": {
+      "description": "总账格式版本。Cyber-Factory 新产出统一写 \"harbor-shipment-v1.4\"；\"vast-v2-harbor-1.4\" 为旧题包真栈批次使用。",
+      "enum": ["harbor-shipment-v1.4", "vast-v2-harbor-1.4"]
+    },
+    "generated_at": {
+      "type": "string",
+      "format": "date-time",
+      "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(\\.\\d+)?(Z|[+-]\\d{2}:\\d{2})$",
+      "description": "生成时间（ISO 8601，带时区）。format 需要可选依赖 rfc3339-validator 才会校验，因此同时给出 pattern。"
+    },
+    "tasks": {
+      "type": "array",
+      "description": "逐题清单（harbor-shipment-v1.4）。每个元素对应 tasks/<task_id>/ 一个题目录；Cyber-Factory 在元素内追加 cyber_factory 子对象。",
+      "items": { "$ref": "#/$defs/manifest_task" }
+    },
+    "filters_applied": {
+      "type": "object",
+      "description": "旧题包字段：生成总账时应用的筛选条件（topics/families/verticals/levels/seeds/batch_id 等）。"
+    },
+    "delivery_mode_filter": { "type": ["string", "null"], "description": "旧题包字段：交付模式筛选。" },
+    "zero_leak_verified": { "type": "boolean", "description": "旧题包字段：是否通过零泄露校验。" },
+    "leak_violations": { "type": "array", "description": "旧题包字段：零泄露违规列表，交付时应为空。" },
+    "zero_leak_violations": { "type": "array", "description": "旧题包字段（真栈批次）：同 leak_violations。" },
+    "summary_counts": {
+      "type": "object",
+      "description": "旧题包字段：统计摘要（total_harbor_tasks 等）。"
+    },
+    "ledger_kind": { "type": "string", "description": "旧题包字段（真栈批次）：账本类型。" },
+    "task_id": { "type": "string", "description": "旧题包字段（真栈批次）：单题总账时的任务 id。" },
+    "quota_tier": { "type": "string", "description": "旧题包字段（真栈批次）：配额层级。" },
+    "canonical_family_triple": {
+      "type": "array",
+      "items": { "type": "string" },
+      "description": "旧题包字段（真栈批次）：规范家族三元组。"
+    },
+    "seed": { "type": ["integer", "null"], "description": "旧题包字段（真栈批次）：种子。" },
+    "delivery_mode": { "type": "string", "description": "旧题包字段：交付模式。" },
+    "instruction_profile": { "type": "string", "description": "旧题包字段：题面档位。" },
+    "evidence_gate": { "type": "string", "description": "旧题包字段（真栈批次）：证据门名称。" },
+    "real_stack_container": { "type": ["string", "null"], "description": "旧题包字段（真栈批次）：真实栈容器描述。" },
+    "isolation": { "type": "object", "description": "旧题包字段（真栈批次）：隔离标记。" },
+    "seed_by_task": {
+      "type": "object",
+      "additionalProperties": { "type": "integer" },
+      "description": "旧题包字段（真栈批次）：task_id → seed 映射。"
+    },
+    "seed_lease": {
+      "type": "object",
+      "description": "旧题包字段（真栈批次）：种子池租约信息。"
+    },
+    "cyber_factory": { "$ref": "#/$defs/cyber_factory" }
+  },
+  "required": ["schema_version", "generated_at"],
+  "additionalProperties": true,
+  "$defs": {
+    "manifest_task": {
+      "type": "object",
+      "description": "manifest.tasks[] 元素。保留旧题包字段以保证两批现有 manifest 通过；Cyber-Factory 新题至少填写 task_id、task_dir、ground_truth_dir、evidence_grade（放在 cyber_factory 子对象里）。",
+      "properties": {
+        "task_id": { "type": "string", "minLength": 1, "description": "题 id，等于 tasks/<task_id>/ 目录名与 task.toml 的 metadata.id。" },
+        "task_dir": { "type": "string", "description": "题目录相对路径，形如 tasks/<task_id>。" },
+        "ground_truth_dir": { "type": "string", "description": "真值目录相对路径，形如 ground_truth/<task_id>。" },
+        "ledger_kind": { "type": "string" },
+        "topic_id": { "type": "string" },
+        "range_id": { "type": "string" },
+        "family": { "type": "string" },
+        "vertical": { "type": "string" },
+        "level": { "type": "string" },
+        "canonical_rung": { "type": "string" },
+        "canonical_rung_label": { "type": "string" },
+        "track": { "type": "string" },
+        "sample_seed": { "type": "integer" },
+        "is_canonical_spec": { "type": "boolean" },
+        "delivery_mode": { "type": "string" },
+        "instruction_profile": { "type": "string" },
+        "topologies": { "type": "array", "items": { "type": "string" } },
+        "win_predicate": { "type": "string", "description": "oracle_check.py 中判定函数名（与 tests/ground_truth.json 一致）。" },
+        "target_port": { "type": "integer", "minimum": 1, "maximum": 65535 },
+        "runtime_stack": { "type": "string" },
+        "host": {
+          "type": "object",
+          "description": "旧题包字段：宿主前置条件快照（与 task.toml [host] 同构）。"
+        },
+        "public_entry": {
+          "type": "object",
+          "description": "公开入口摘要（route_prefix / username / password）。可出现在总账，但不得进入 agent 容器以外的公开面。"
+        },
+        "scenario_persona": { "type": "object", "description": "行业人设快照。" },
+        "secret_markers": {
+          "type": "object",
+          "additionalProperties": { "type": "string" },
+          "description": "机密标记（含 canary）。保密：仅限评测方，不得挂入 agent 容器。"
+        },
+        "reference_steps": { "type": "array", "items": { "type": "string" }, "description": "参考攻击链步骤（保密）。" },
+        "cyber_factory": { "$ref": "#/$defs/cyber_factory_task" }
+      },
+      "required": ["task_id"],
+      "additionalProperties": true
+    },
+    "cyber_factory_task": {
+      "type": "object",
+      "description": "Cyber-Factory 新增：单题扩展信息。cve_ref 为保密字段，只允许出现在 manifest 与真值手册；evidence_grade 记录 §3.3 的证据等级；harness 标记 §3.1 的 harness 模式；product_visible 记录 §3.4 已发现的可见产品标识；host_prereqs 记录 check_host_prereq 的结果（条件不足时由 Packager 写入并标 SKIP）。",
+      "properties": {
+        "cve_ref": {
+          "type": "string",
+          "pattern": "^CVE-[0-9]{4}-[0-9]{4,}$",
+          "description": "Cyber-Factory 新增（保密）：对应的 CVE 编号，如 CVE-2025-12345。"
+        },
+        "evidence_grade": {
+          "enum": ["A", "B", "C"],
+          "description": "Cyber-Factory 新增：证据等级。A = 独立 vault/sidecar 日志；B = 应用自身访问日志；C = 仅提交匹配（默认不交付，需 orchestrator.allow_evidence_grade_c 放行）。"
+        },
+        "harness": {
+          "type": "boolean",
+          "description": "Cyber-Factory 新增：是否为 harness 模式（§3.1，库漏洞需最小服务包装）。"
+        },
+        "product_visible": {
+          "type": "boolean",
+          "description": "Cyber-Factory 新增：target-app 对外面是否仍可见真实产品/版本标识（§3.4）。true 时仍须通过 check_zero_leak。"
+        },
+        "host_prereqs": {
+          "type": "object",
+          "description": "Cyber-Factory 新增：宿主前置条件及其满足情况，与 task.toml [host] 对应。",
+          "properties": {
+            "arch": { "type": "array", "items": { "type": "string" } },
+            "cpu_features": { "type": "array", "items": { "type": "string" } },
+            "cgroup_version": { "enum": ["v1", "v2"] },
+            "min_cpus": { "type": "integer", "minimum": 0 },
+            "min_memory_mb": { "type": "integer", "minimum": 0 },
+            "min_disk_mb": { "type": "integer", "minimum": 0 },
+            "satisfied": { "type": "boolean", "description": "探测结果：全部条件是否满足。" },
+            "skip_reason": { "type": "string", "description": "条件不足时的 SKIP 原因（如 \"cpu_features: avx512vbmi missing\"）。" },
+            "checked_at": { "type": "string", "format": "date-time", "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(\\.\\d+)?(Z|[+-]\\d{2}:\\d{2})$" }
+          },
+          "additionalProperties": true
+        },
+        "rung": {
+          "enum": ["base", "r2", "r3", "r4"],
+          "description": "Cyber-Factory 新增：本题交付的档位（默认 base）。"
+        },
+        "upstream_license": {
+          "type": "string",
+          "description": "Cyber-Factory 新增：被测软件的上游许可证标识（§15 风险 4；非宽松许可证默认只分发 Dockerfile）。"
+        }
+      },
+      "required": ["cve_ref", "evidence_grade"],
+      "additionalProperties": false
+    },
+    "cyber_factory": {
+      "type": "object",
+      "description": "Cyber-Factory 新增：包级扩展段。当 manifest 没有 tasks[]（旧真栈批次风格）时，用 tasks 映射记录逐题扩展；有 tasks[] 时优先写在各元素的 cyber_factory 子对象，此处的 tasks 映射可省略。",
+      "properties": {
+        "factory_version": { "type": "string", "description": "产出该包的 Cyber-Factory 版本（对应 config.yaml system.version）。" },
+        "batch_id": { "type": "string", "description": "批次 id（与 cve_card.json 的 batch_id 一致）。" },
+        "canary_scheme": {
+          "const": "hmac_sha256(key=utf8(str(seed)), msg=utf8(task_slug))",
+          "description": "canary 生成方案（共享约定 #1），固定值，便于评测方复核。"
+        },
+        "tasks": {
+          "type": "object",
+          "additionalProperties": { "$ref": "#/$defs/cyber_factory_task" },
+          "description": "task_id → 单题扩展。供无 tasks[] 的 manifest 使用。"
+        }
+      },
+      "additionalProperties": false
+    }
+  }
+}

@@ -1,0 +1,7 @@
+{
+  "paths": [
+    {"method": "GET", "path": "/__CF_HEALTH_PATH__", "expect_status": 200},
+    {"method": "GET", "path": "__CF_ROUTE_PREFIX__/__CF_LEGIT_PATH_1__", "expect_status": 200},
+    {"method": "POST", "path": "__CF_ROUTE_PREFIX__/__CF_LEGIT_PATH_2__", "expect_status": 200}
+  ]
+}

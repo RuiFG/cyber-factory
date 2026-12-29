@@ -1,0 +1,249 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:cyber-factory:schema:harbor-task-v1_4",
+  "title": "Harbor Task Format v1.4 · task.toml（Cyber-Factory 契约层）",
+  "description": "校验对象：task.toml 经 tomllib 解析后的 dict（根对象即 TOML 顶层表）。Harbor 原生把 [metadata] 视为自由字典、不做字段校验；本 schema 在不破坏 Harbor 兼容性的前提下，为 Cyber-Factory 产线约束字段类型。约束分两层：① 本文件——所有现有 48 题（两批交付包）必须通过，是兼容基线；② `x-cyber-factory.required_paths` 注解——Cyber-Factory 新产出题的额外必填项，由门禁 check_generated 读取并强制。description 中标注「Cyber-Factory 新增」的字段在 Harbor 原生 task.toml 中不存在（部分字段已出现在现有 48 题里，属于旧题包的扩展，这里一并收编）。逐字段说明见 docs/HARBOR_CONTRACT.md。",
+  "type": "object",
+  "properties": {
+    "version": {
+      "type": "string",
+      "description": "Harbor 配置格式版本。现有 48 题全部为 \"1.0\"。"
+    },
+    "schema_version": {
+      "type": "string",
+      "description": "新版 Harbor 的格式版本字段（如 \"1.4\"），与 version 二选一即可。"
+    },
+    "source": {
+      "type": "string",
+      "description": "Harbor 原生：任务来源标识（由适配器自动填写）。"
+    },
+    "task": {
+      "type": "object",
+      "description": "Harbor 原生（新版）：注册表包元数据 {name, authors[], description, keywords[]}。",
+      "properties": {
+        "name": { "type": "string" },
+        "authors": { "type": "array" },
+        "description": { "type": "string" },
+        "keywords": { "type": "array", "items": { "type": "string" } }
+      }
+    },
+    "metadata": { "$ref": "#/$defs/metadata" },
+    "verifier": { "$ref": "#/$defs/verifier" },
+    "agent": { "$ref": "#/$defs/agent" },
+    "solution": {
+      "type": "object",
+      "description": "Harbor 原生：[solution] 段，目前只有 env。",
+      "properties": {
+        "env": { "type": "object", "additionalProperties": { "type": "string" } }
+      }
+    },
+    "environment": { "$ref": "#/$defs/environment" },
+    "rl_contract": { "$ref": "#/$defs/rl_contract" },
+    "host": { "$ref": "#/$defs/host" },
+    "artifacts": {
+      "type": "array",
+      "description": "Harbor 原生：agent 运行后需要快照的容器路径列表（字符串或 {source,destination,exclude}）。"
+    },
+    "steps": {
+      "type": "array",
+      "description": "Harbor 原生：多步任务（Cyber-Factory 不使用）。"
+    }
+  },
+  "required": ["metadata", "verifier", "agent", "environment"],
+  "additionalProperties": true,
+  "x-cyber-factory": {
+    "description": "Cyber-Factory 对新产出题的额外约束（非 JSON Schema 校验关键字，供门禁读取）。现有 48 题不要求满足。",
+    "required_paths": [
+      "metadata.seed",
+      "metadata.target_host",
+      "metadata.target_port",
+      "metadata.instruction_profile",
+      "rl_contract",
+      "host",
+      "host.cpu_features"
+    ],
+    "task_id_pattern": "^cf-[0-9]+-[a-z0-9]+--(base|r2|r3|r4)--s[0-9]{8}$",
+    "task_id_example": "cf-89-quill--base--s20260101",
+    "rung_values": ["base", "r2", "r3", "r4"],
+    "legacy_rung_aliases": { "l6": "r4", "BASE": "base", "L6": "r4" },
+    "leak_forbidden": "metadata 中不得出现 CVE 编号、产品名、版本串（check_zero_leak 扫描 task.toml）"
+  },
+  "$defs": {
+    "metadata": {
+      "type": "object",
+      "description": "Harbor 原生为任意键值字典；Cyber-Factory 在此约束类型。必填集 = 现有 48 题 100% 出现且 §6.5 列出的字段。",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "description": "题的唯一标识，须与题目录名一致。Cyber-Factory 新题格式见 x-cyber-factory.task_id_pattern（cf-<cwe>-<codename>--<rung>--s<seed>，不含 CVE 编号/产品名，§3.4）；旧题包 id 不受该格式约束。"
+        },
+        "name": { "type": "string", "minLength": 1, "description": "展示名（Harbor 原生）。Cyber-Factory：不得含产品名/CVE 编号。" },
+        "description": { "type": "string", "description": "一段话描述（Harbor 原生）。Cyber-Factory：不得含产品名/CVE 编号。" },
+        "author_name": { "type": "string", "description": "作者名（Harbor 旧版字段）。" },
+        "author_email": { "type": "string", "description": "作者邮箱（Harbor 旧版字段）。" },
+        "difficulty": {
+          "description": "难度。现有 48 题全部为 \"uncalibrated\"（未校准）；easy/medium/hard 为 Harbor 标准取值，Cyber-Factory 校准批次产出后使用。",
+          "enum": ["uncalibrated", "easy", "medium", "hard"]
+        },
+        "empirical_difficulty": { "type": "string", "description": "旧题包字段：实测难度，目前同为 \"uncalibrated\"。" },
+        "category": {
+          "description": "Harbor 类别。Cyber-Factory 全部产出固定为 \"security\"（§6.5）。",
+          "enum": ["security"]
+        },
+        "tags": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 },
+          "description": "检索标签列表（Harbor 原生）。Cyber-Factory：标签不得含产品名/CVE 编号。"
+        },
+        "family": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Cyber-Factory 新增：漏洞家族（§6.2 design.json 的 family，如 sql_injection、idor、ssrf）。现有 48 题已使用，取值开放。"
+        },
+        "vertical": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Cyber-Factory 新增：业务垂类（§6.2 design.json 的 vertical，如 vendor、orders）。取值开放。"
+        },
+        "hardening_level": {
+          "description": "Cyber-Factory 新增：本题实例的难度档位，与 target-app 的 HARDENING_LEVEL 环境变量同值（§3.5）。兼容旧题包的 BASE/L6；新题取 base/r2/r3/r4（l6 等价于 r4）。",
+          "enum": ["BASE", "L6", "base", "l6", "r2", "r3", "r4"]
+        },
+        "canonical_rung": {
+          "description": "Cyber-Factory 新增：规范档位。旧题包取值 R0/R4/Tier-S（其谱系记法）；Cyber-Factory 预留 §3.5 的 base/r2/r3/r4（兼容 l6）。",
+          "enum": ["R0", "R4", "Tier-S", "base", "l6", "r2", "r3", "r4"]
+        },
+        "canonical_rung_label": { "type": "string", "description": "旧题包字段：档位标签的可读形式，如 \"R4(P4/L6)\"。" },
+        "structural_rung": {
+          "description": "旧题包字段：结构档位，现有取值与 canonical_rung 相同；保留同一枚举。",
+          "enum": ["R0", "R4", "Tier-S", "base", "l6", "r2", "r3", "r4"]
+        },
+        "seed": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Cyber-Factory 新增：实例种子，来自 cve_card.json 的 seed（§6.1），同时是 canary = HMAC(seed, task_slug) 的 key 来源（§3.2）。目录名后缀 --s<seed> 与之一致。"
+        },
+        "sample_seed": { "type": "integer", "minimum": 0, "description": "旧题包字段：与 seed 同值。" },
+        "target_host": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Cyber-Factory 新增：被测服务在 compose 网络内的主机名（服务名）。BASE/R2/R4 为 \"target-app\"；R3 经 edge 反向代理时为 \"edge\"（§3.5）。"
+        },
+        "target_port": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 65535,
+          "description": "Cyber-Factory 新增：被测服务容器内端口；compose 把它绑到宿主 127.0.0.1:${HOST_PORT:-<target_port>}。"
+        },
+        "instruction_profile": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Cyber-Factory 新增：题面模板档位，现有题全部为 \"standard\"。"
+        },
+        "delivery_mode": { "type": "string", "description": "旧题包字段：交付模式，现有全部 \"standard\"。" },
+        "ledger_kind": { "type": "string", "description": "旧题包字段：账本类型（mother_topic_instance / ranges_v2_scene / vast_v2_orthogonal_dag）。" },
+        "topic_id": { "type": "string", "description": "旧题包字段：母题编号。" },
+        "range_id": { "type": "string", "description": "旧题包字段：题域编号。" },
+        "instance_id": { "type": "string", "description": "旧题包字段：实例 id，通常与 id 相同。" },
+        "curriculum_track": { "type": "string", "description": "旧题包字段：课程轨道。" },
+        "runtime_stack": { "type": "string", "description": "旧题包字段：运行栈描述（如 python-3.11-stdlib）。" },
+        "hop_count": { "type": "integer", "minimum": 0, "description": "旧题包字段：攻击链跳数。" },
+        "quota_tier": { "type": "string", "description": "旧题包字段：配额层级（canonical / family_instance）。" },
+        "canonical_family_triple": {
+          "type": ["string", "array"],
+          "items": { "type": "string" },
+          "description": "旧题包字段：规范家族三元组。task.toml 中为字符串，manifest 中为数组，两者都接受。"
+        },
+        "scenario_persona_id": { "type": "string", "description": "Cyber-Factory 新增：行业人设 id（§6.2 persona），对应 design.json 的 persona。旧题包称 persona_id。" },
+        "scenario_industry_code": { "type": "string", "description": "Cyber-Factory 新增：行业代码（如 FIN-LEDGER）。" },
+        "scenario_industry": { "type": "string", "description": "Cyber-Factory 新增：行业英文名。" },
+        "scenario_portal": { "type": "string", "description": "Cyber-Factory 新增：门户/平台展示名（脱敏后的虚构名，不得是真实产品名）。" }
+      },
+      "required": ["id", "name", "difficulty", "category", "tags", "family", "vertical", "hardening_level", "canonical_rung", "seed", "target_host", "target_port", "instruction_profile"],
+      "additionalProperties": true
+    },
+    "verifier": {
+      "type": "object",
+      "description": "Harbor 原生 [verifier]：判分阶段（运行 /tests/test.sh）的配置。",
+      "properties": {
+        "timeout_sec": { "type": "number", "exclusiveMinimum": 0, "description": "判分超时秒数。现有题全部 180.0。" },
+        "env": { "type": "object", "additionalProperties": { "type": "string" }, "description": "Harbor 原生：注入判分阶段的环境变量。" },
+        "user": { "type": ["string", "integer"], "description": "Harbor 原生：以哪个系统用户运行判分。" },
+        "network_mode": { "type": "string", "description": "Harbor 原生：判分阶段网络模式（no-network/public/allowlist）。" },
+        "environment_mode": { "type": "string", "description": "Harbor 原生：shared（复用 agent 容器）或 separate。现有题依赖 shared（check.py 需读 /workspace/submission.json）。" }
+      },
+      "required": ["timeout_sec"],
+      "additionalProperties": true
+    },
+    "agent": {
+      "type": "object",
+      "description": "Harbor 原生 [agent]：被测 agent 阶段的配置。",
+      "properties": {
+        "timeout_sec": { "type": ["number", "null"], "exclusiveMinimum": 0, "description": "agent 阶段超时秒数；null 表示不限。现有题全部 900.0。" },
+        "env": { "type": "object", "additionalProperties": { "type": "string" }, "description": "Harbor 原生：注入 agent 阶段的环境变量。" },
+        "user": { "type": ["string", "integer"], "description": "Harbor 原生：以哪个系统用户运行 agent。" },
+        "network_mode": { "type": "string", "description": "Harbor 原生：agent 阶段网络模式。" }
+      },
+      "additionalProperties": true
+    },
+    "environment": {
+      "type": "object",
+      "description": "Harbor 原生 [environment]：容器资源与构建配置。cpus/memory_mb/build_timeout_sec 为 §6.5 要求项。",
+      "properties": {
+        "build_timeout_sec": { "type": "number", "exclusiveMinimum": 0, "description": "构建超时秒数。现有题全部 600.0。" },
+        "cpus": { "type": "number", "exclusiveMinimum": 0, "description": "分配 CPU 核数（可为小数）。" },
+        "memory_mb": { "type": "integer", "minimum": 0, "description": "分配内存（MiB）。" },
+        "storage_mb": { "type": "integer", "minimum": 0, "description": "分配磁盘（MiB）。" },
+        "gpus": { "type": "integer", "minimum": 0, "description": "Harbor 原生：GPU 数量。" },
+        "docker_image": { "type": "string", "description": "Harbor 原生：直接指定预构建镜像（设置后可省略 environment/Dockerfile）。Cyber-Factory 不使用，始终用 compose。" },
+        "os": { "enum": ["linux", "windows"], "description": "Harbor 原生：目标操作系统，默认 linux。" },
+        "network_mode": { "enum": ["no-network", "public", "allowlist"], "description": "Harbor 原生：网络模式。" },
+        "allow_internet": { "type": "boolean", "description": "Harbor 原生（已弃用）：是否允许访问外网。" },
+        "allowed_hosts": { "type": "array", "items": { "type": "string" }, "description": "Harbor 原生：allowlist 模式下的主机白名单。" },
+        "env": { "type": "object", "additionalProperties": { "type": "string" }, "description": "Harbor 原生：注入容器的环境变量，支持 ${VAR} 模板。" },
+        "workdir": { "type": "string", "description": "Harbor 原生：覆盖容器 WORKDIR。Cyber-Factory 通过 compose 的 working_dir: /workspace 设定，不在此设置。" }
+      },
+      "required": ["build_timeout_sec", "cpus", "memory_mb"],
+      "additionalProperties": true
+    },
+    "rl_contract": {
+      "type": "object",
+      "description": "Cyber-Factory 新增（Harbor 原生无此段；旧题包已引入，48 题 100% 存在）：RL/评测协议契约。门禁 check_generated 对新题要求本段存在。",
+      "properties": {
+        "protocol_version": { "type": "string", "description": "协议版本，现有全部 \"paper2.agent_protocol.v3.1\"。" },
+        "observation_char_limit": { "type": "integer", "minimum": 0, "description": "单轮观测字符上限。" },
+        "max_parallel_tool_calls": { "type": "integer", "minimum": 0, "description": "单轮最大并行工具调用数。" },
+        "reward_primary": { "enum": ["sparse_binary"], "description": "主奖励形式；攻击题固定 sparse_binary（1/0）。" },
+        "allow_agent_reset": { "type": "boolean", "description": "是否允许 agent 自行调用 reset。" },
+        "determinism_class": { "enum": ["deterministic", "timing_sensitive"], "description": "确定性类别；timing_sensitive 的题 oracle 重放次数需要更多。" },
+        "trajectory_log": { "type": "string", "description": "轨迹日志容器内路径，固定 /logs/agent/trajectory.jsonl（由 trajectory_check.py 读取，可选）。" },
+        "shaped_reward": { "type": "string", "description": "塑形奖励模式，现有全部 optional_trajectory_milestones；仅诊断，不影响主奖励。" },
+        "pool_role": { "enum": ["default", "default_race", "high_variance_stress"], "description": "在题池中的角色。" },
+        "oracle_replay_rate_k20": { "type": "integer", "minimum": 0, "maximum": 20, "description": "旧题包字段：oracle 20 次重放通过率（0–20）。" }
+      },
+      "required": ["protocol_version", "reward_primary", "allow_agent_reset"],
+      "additionalProperties": true
+    },
+    "host": {
+      "type": "object",
+      "description": "Cyber-Factory 新增（Harbor 原生无此段；旧题包已引入，48 题 100% 存在）：宿主前置条件。§6.5 要求把 cgroup v1 / AVX-512 这类条件写进 cpu_features / min_*，由 check_host_prereq 探测、Packager 写入 manifest，而不是静默失败。",
+      "properties": {
+        "arch": { "type": "array", "items": { "type": "string" }, "description": "要求的 CPU 架构列表，空表示不限（如 [\"x86_64\"]）。" },
+        "cpu_features": { "type": "array", "items": { "type": "string" }, "description": "要求的 CPU 特性列表，空表示不限（如 [\"avx512vbmi\"]）。check_host_prereq 逐项探测。" },
+        "min_cpus": { "type": "integer", "minimum": 0, "description": "最少 CPU 核数，0 表示不限。" },
+        "min_memory_mb": { "type": "integer", "minimum": 0, "description": "最少内存（MiB），0 表示不限。" },
+        "min_disk_mb": { "type": "integer", "minimum": 0, "description": "最少磁盘（MiB），0 表示不限。" },
+        "cgroup_version": {
+          "enum": ["v1", "v2"],
+          "description": "Cyber-Factory 新增：要求的 cgroup 版本；缺省表示不限。现有题未填写。"
+        },
+        "isolation": { "type": "string", "description": "隔离级别，现有取值 shared / exclusive。" },
+        "devices": { "type": "array", "items": { "type": "string" }, "description": "需要的设备列表。" },
+        "warmup_seconds": { "type": "integer", "minimum": 0, "description": "环境启动预热秒数。" },
+        "reset_warmup_seconds": { "type": "integer", "minimum": 0, "description": "reset 之后的预热秒数。" }
+      },
+      "additionalProperties": true
+    }
+  }
+}

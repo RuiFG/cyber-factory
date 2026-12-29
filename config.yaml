@@ -1,0 +1,66 @@
+# Cyber-Factory 配置文件（与 ARCHITECTURE.md §12 完全一致：键名、默认值）
+# 本文件可带注释；加载方请用 yaml.safe_load 读取。键的层级与取值不得在此处改动，改动需先改 §12。
+
+system:
+  name: "Cyber-Factory"
+  version: "0.1"
+
+paths:
+  input_dir: "./original_cves_md"     # 输入：CVE-YYYY-NNNNN.md
+  work_dir: "./work"                  # 单题工作目录（可丢弃重建）
+  dist_dir: "./dist"                  # 交付包输出
+  logs_dir: "./logs"                  # 编排日志及回归报告
+
+orchestrator:
+  max_concurrent_tasks: 3             # 全局并发题数
+  max_retries: 3                      # 单阶段最大重试
+  max_feedback_depth: 3               # pause 路由最大深度
+  rungs: ["base"]                     # 可加 "r2" "r3" "r4"，兼容旧题包中的 "l6"
+  disclose_category: true             # 题面是否披露漏洞类别
+  allow_evidence_grade_c: false       # 是否允许 C 级证据（仅提交匹配）交付
+
+agents:
+  prompts:
+    analyzer: analyzer.md
+    designer: designer.md
+    generator: generator.md
+    builder: builder.md
+    validator: validator.md
+    hardener: hardener.md
+    judger: judger.md
+  limits:                             # 每类 agent 的并发信号量（Builder 受 Docker 资源限制，建议 3）
+    analyzer: 3
+    designer: 3
+    generator: 3
+    builder: 3
+    validator: 4
+    hardener: 2
+    judger: 6
+  timeouts:                           # 秒；到时 abort worker，等待 10 秒后 kill
+    analyzer: 3600
+    designer: 1200
+    generator: 1800
+    builder: 1800
+    validator: 1800
+    hardener: 1800
+    judger: 900
+
+models:
+  default: { provider: "magpie", model: "glm-5.4", thinking: "medium" }
+  agent_models:                       # 覆盖 default：Analyzer 需要较强推理，Judger 可用轻量配置
+    analyzer: { provider: "magpie", model: "glm-5.4", thinking: "high" }
+    judger: { provider: "magpie", model: "glm-5.4", thinking: "low" }
+
+docker:
+  mode: "hybrid-dind"                 # host | dind | hybrid-dind（§11）
+  build_timeout_sec: 600
+  compose_project_prefix: "cf-"
+  mirrors: { pip: "...", npm: "...", apt: "..." }   # 国内镜像源，构建时注入 PIP_INDEX_URL / npm_config_registry
+  proxy: ""                           # HTTPS_PROXY，为空表示不使用
+
+logging: { level: INFO, save_conversations: true }
+
+gates:
+  oracle_repeat: 3                    # check_exploit_ready：oracle 重放次数，要求 3/3 = 1
+  noop_timeout_sec: 300               # noop.sh 超时
+  fixed_negative_required: true       # 第 ③ 层：fixed profile 上 oracle 必须得 0
