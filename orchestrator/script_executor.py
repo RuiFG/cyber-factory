@@ -28,7 +28,7 @@ import os
 import re
 import shlex
 from pathlib import Path
-from typing import Any, Optional, Protocol, Union
+from typing import Any, Protocol
 
 from .config import Config
 
@@ -45,7 +45,7 @@ REWARD_CANDIDATES: tuple[str, ...] = (
 class ScriptExecutor:
     """在 compose 项目内执行命令、读取 reward、触发 reset。"""
 
-    def __init__(self, config: Config, *, runner: Optional["CommandRunner"] = None):
+    def __init__(self, config: Config, *, runner: CommandRunner | None = None):
         self.config = config
         self.runner = runner or SubprocessCommandRunner()
         # config.yaml 中的 "..." 为占位符，视为未配置
@@ -60,7 +60,7 @@ class ScriptExecutor:
         return self.config.compose_project(task_id)
 
     @staticmethod
-    def compose_file(task_dir: Path) -> Optional[Path]:
+    def compose_file(task_dir: Path) -> Path | None:
         task_dir = Path(task_dir)
         for cand in (task_dir / "environment" / "docker-compose.yaml", task_dir / "docker-compose.yaml", task_dir / "environment" / "docker-compose.yml"):
             if cand.exists():
@@ -68,7 +68,7 @@ class ScriptExecutor:
         return None
 
     @staticmethod
-    def normalize_profiles(profiles: Union[str, list[str], None]) -> list[str]:
+    def normalize_profiles(profiles: str | list[str] | None) -> list[str]:
         """规范化 profile 列表；``vuln`` 与 ``fixed`` 同时启用会争抢同一网络别名与宿主端口，直接拒绝。"""
         if profiles is None:
             return []
@@ -82,7 +82,7 @@ class ScriptExecutor:
             raise ValueError("compose profile 'vuln' 与 'fixed' 不得同时启用（target-app 与 target-app-fixed 冲突）")
         return out
 
-    def compose_base(self, task_dir: Path, task_id: str, profile: Union[str, list[str], None] = None) -> list[str]:
+    def compose_base(self, task_dir: Path, task_id: str, profile: str | list[str] | None = None) -> list[str]:
         compose_file = self.compose_file(task_dir)
         if compose_file is None:
             raise FileNotFoundError(f"{task_dir} 下未找到 docker-compose.yaml")
@@ -113,7 +113,7 @@ class ScriptExecutor:
         return args
 
     # ------------------------------------------------------------------ 基础命令
-    async def run_command(self, cmd: list[str], cwd: Optional[Path] = None, timeout: Optional[float] = None, label: str = "") -> dict[str, Any]:
+    async def run_command(self, cmd: list[str], cwd: Path | None = None, timeout: float | None = None, label: str = "") -> dict[str, Any]:
         return await self.runner.run(cmd, cwd=cwd, timeout=timeout, env=self._env(), label=label)
 
     async def docker_available(self) -> bool:
@@ -121,7 +121,7 @@ class ScriptExecutor:
         return bool(result.get("success"))
 
     # ------------------------------------------------------------------ compose 控制
-    async def compose_up(self, task_dir: Path, task_id: str, *, profile: Union[str, list[str], None] = None, build: bool = True, timeout: Optional[float] = None) -> dict[str, Any]:
+    async def compose_up(self, task_dir: Path, task_id: str, *, profile: str | list[str] | None = None, build: bool = True, timeout: float | None = None) -> dict[str, Any]:
         """``docker compose -p <proj> [--profile X ...] up -d [--build]``。
 
         ``profile``：``None`` → 不传 ``--profile``，由 ``environment/.env`` 的 ``COMPOSE_PROFILES`` 决定（默认 ``vuln``）；
@@ -154,7 +154,7 @@ class ScriptExecutor:
             return []
         return [c.strip() for c in result.get("stdout", "").splitlines() if c.strip()]
 
-    async def main_container_id(self, task_dir: Path, task_id: str) -> Optional[str]:
+    async def main_container_id(self, task_dir: Path, task_id: str) -> str | None:
         """``main`` 服务的容器 ID（Harbor 契约：被测 agent 的工作区容器）。"""
         result = await self.run_command(self.compose_base(task_dir, task_id) + ["ps", "-q", "main"], cwd=task_dir, timeout=30, label="compose-ps-main")
         if result.get("success"):
@@ -178,8 +178,8 @@ class ScriptExecutor:
         command: str | list[str],
         *,
         timeout: float = 600,
-        env: Optional[dict[str, str]] = None,
-        workdir: Optional[str] = None,
+        env: dict[str, str] | None = None,
+        workdir: str | None = None,
     ) -> dict[str, Any]:
         """在 ``main`` 容器内执行命令（``docker compose -p X exec -T main ...``）。"""
         cmd = self.compose_base(task_dir, task_id) + ["exec", "-T"]
@@ -200,7 +200,7 @@ class ScriptExecutor:
             return {"success": False, "error": "main container not found"}
         return await self.run_command(["docker", "cp", str(src), f"{cid}:{dst}"], cwd=task_dir, timeout=120, label="docker-cp")
 
-    async def read_file_in_main(self, task_dir: Path, task_id: str, path: str) -> Optional[str]:
+    async def read_file_in_main(self, task_dir: Path, task_id: str, path: str) -> str | None:
         result = await self.exec_in_main(task_dir, task_id, ["cat", path], timeout=30)
         if result.get("success"):
             return result.get("stdout", "").strip()
@@ -211,14 +211,14 @@ class ScriptExecutor:
         """删除上一轮的 ``reward.txt`` / ``reward.json``，避免陈旧结果被误读。"""
         await self.exec_in_main(task_dir, task_id, ["rm", "-f", *REWARD_CANDIDATES], timeout=30)
 
-    async def read_reward(self, task_dir: Path, task_id: str) -> Optional[int]:
+    async def read_reward(self, task_dir: Path, task_id: str) -> int | None:
         """读取 ``/logs/verifier/reward.txt``（Harbor 读取的最终结果），解析为 0 / 1；读不到返回 ``None``。
 
         若 ``reward.json`` 也存在，其数值键 ``reward`` 应与 ``reward.txt`` 一致（HARBOR_CONTRACT §0）；
         不一致时记录警告并以 ``reward.txt`` 为准。
         """
-        primary: Optional[int] = None
-        secondary: Optional[int] = None
+        primary: int | None = None
+        secondary: int | None = None
         for path in REWARD_CANDIDATES:
             raw = await self.read_file_in_main(task_dir, task_id, path)
             if raw is None:
@@ -256,7 +256,7 @@ class ScriptExecutor:
         result = await self.exec_in_main(task_dir, task_id, ["curl", "-sS", "-o", "/dev/null", "-w", "%{http_code}", "-m", "10", url], timeout=30)
         return (result.get("stdout") or "").strip().startswith("2")
 
-    async def _copy_tree(self, task_dir: Path, task_id: str, local: Path, remote_dir: str) -> Optional[dict[str, Any]]:
+    async def _copy_tree(self, task_dir: Path, task_id: str, local: Path, remote_dir: str) -> dict[str, Any] | None:
         if not local.exists():
             return {"success": False, "error": f"{local} not found"}
         await self.exec_in_main(task_dir, task_id, ["mkdir", "-p", remote_dir], timeout=30)
@@ -265,7 +265,7 @@ class ScriptExecutor:
             return {"success": False, "error": "main container not found"}
         return await self.run_command(["docker", "cp", f"{local}/.", f"{cid}:{remote_dir}/"], cwd=task_dir, timeout=120, label="docker-cp-tree")
 
-    async def run_oracle_once(self, task_dir: Path, task_id: str, *, target_url: Optional[str] = None, timeout: float = 600, reset: bool = True) -> dict[str, Any]:
+    async def run_oracle_once(self, task_dir: Path, task_id: str, *, target_url: str | None = None, timeout: float = 600, reset: bool = True) -> dict[str, Any]:
         """``bash /solution/solve.sh && bash /tests/test.sh`` → ``reward.txt``（对应 ``oracle_on_vuln`` 单次）。"""
         copied = await self._copy_tree(task_dir, task_id, task_dir / "solution", "/solution")
         if copied and not copied.get("success"):
@@ -283,7 +283,7 @@ class ScriptExecutor:
         reward = await self.read_reward(task_dir, task_id)
         return {"success": solve.get("success", False), "reward": reward, "details": solve}
 
-    async def run_noop(self, task_dir: Path, task_id: str, noop_script: Path, *, target_url: Optional[str] = None, timeout: float = 300) -> dict[str, Any]:
+    async def run_noop(self, task_dir: Path, task_id: str, noop_script: Path, *, target_url: str | None = None, timeout: float = 300) -> dict[str, Any]:
         """空操作脚本（登录、浏览、合法读写）后读取 reward，期望为 0。"""
         copied = await self.copy_to_main(task_dir, task_id, noop_script, "/tmp/noop.sh")
         if not copied.get("success"):
@@ -302,10 +302,10 @@ class ScriptExecutor:
         reward = await self.read_reward(task_dir, task_id)
         return {"success": run.get("success", False), "reward": reward, "details": run}
 
-    async def oracle_determinism(self, task_dir: Path, task_id: str, *, repeat: int = 3, target_url: Optional[str] = None) -> dict[str, Any]:
+    async def oracle_determinism(self, task_dir: Path, task_id: str, *, repeat: int = 3, target_url: str | None = None) -> dict[str, Any]:
         """reset 后重复 ``repeat`` 次 oracle，全部为 1 才通过。"""
-        rewards: list[Optional[int]] = []
-        for i in range(max(1, repeat)):
+        rewards: list[int | None] = []
+        for _ in range(max(1, repeat)):
             result = await self.run_oracle_once(task_dir, task_id, target_url=target_url, reset=True)
             rewards.append(result.get("reward"))
         return {"success": all(r == 1 for r in rewards) and len(rewards) == repeat, "rewards": rewards}
@@ -323,13 +323,13 @@ class ScriptExecutor:
 
 
 class CommandRunner(Protocol):
-    async def run(self, cmd: list[str], cwd: Optional[Path], timeout: Optional[float], env: Optional[dict[str, str]], label: str) -> dict[str, Any]: ...
+    async def run(self, cmd: list[str], cwd: Path | None, timeout: float | None, env: dict[str, str] | None, label: str) -> dict[str, Any]: ...
 
 
 class SubprocessCommandRunner:
     """真实子进程执行（带超时与代理环境）。"""
 
-    async def run(self, cmd: list[str], cwd: Optional[Path] = None, timeout: Optional[float] = None, env: Optional[dict[str, str]] = None, label: str = "") -> dict[str, Any]:
+    async def run(self, cmd: list[str], cwd: Path | None = None, timeout: float | None = None, env: dict[str, str] | None = None, label: str = "") -> dict[str, Any]:
         logger.debug("[%s] $ %s", label, " ".join(cmd))
         proc = None
         try:
@@ -349,7 +349,7 @@ class SubprocessCommandRunner:
                 "stderr": stderr.decode("utf-8", errors="replace"),
                 "command": cmd,
             }
-        except asyncio.TimeoutError:
+        except TimeoutError:
             if proc and proc.returncode is None:
                 try:
                     proc.kill()

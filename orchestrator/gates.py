@@ -17,9 +17,10 @@ import asyncio
 import json
 import logging
 import sys
-from datetime import datetime, timezone
+from collections.abc import Callable
+from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Callable, Optional, Protocol, Union, runtime_checkable
+from typing import Any, Protocol, runtime_checkable
 
 from .config import Config
 from .models import GATE_STAGE, GateOutcome
@@ -37,21 +38,21 @@ def gates_dir(task_dir: Path) -> Path:
 
 
 def gate_timestamp() -> str:
-    return datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
+    return datetime.now(UTC).strftime("%Y%m%dT%H%M%S%fZ")
 
 
-def package_gates_dir(batch_dir: Path, logs_dir: Optional[Path] = None) -> Path:
+def package_gates_dir(batch_dir: Path, logs_dir: Path | None = None) -> Path:
     """整包检查（``check_package_ready``）的结果目录：``logs/<batch>/gates/``（§6.4，不写进交付包）。"""
     base = Path(logs_dir) if logs_dir else Path(batch_dir).parent.parent / "logs"
     return base / Path(batch_dir).name / "gates"
 
 
-def result_dirs_for(task_dir: Path, logs_dir: Optional[Path] = None) -> list[Path]:
+def result_dirs_for(task_dir: Path, logs_dir: Path | None = None) -> list[Path]:
     """某目录对应的门禁结果目录候选：``<dir>/.factory/gates``，其次 ``logs/<dir.name>/gates``。"""
     return [gates_dir(task_dir), package_gates_dir(task_dir, logs_dir)]
 
 
-def latest_result_path(task_dir: Path, gate: str, logs_dir: Optional[Path] = None) -> Optional[Path]:
+def latest_result_path(task_dir: Path, gate: str, logs_dir: Path | None = None) -> Path | None:
     """某门禁最新的结果 JSON（文件名 ``<gate>.<ts>.json``），在候选结果目录中取最新。"""
     candidates: list[Path] = []
     for gdir in result_dirs_for(task_dir, logs_dir):
@@ -60,11 +61,11 @@ def latest_result_path(task_dir: Path, gate: str, logs_dir: Optional[Path] = Non
     return sorted(candidates)[-1] if candidates else None
 
 
-def load_result(path: Optional[Path]) -> Optional[dict[str, Any]]:
+def load_result(path: Path | None) -> dict[str, Any] | None:
     if not path or not Path(path).exists():
         return None
     try:
-        with open(path, "r", encoding="utf-8") as fh:
+        with open(path, encoding="utf-8") as fh:
             return json.load(fh)
     except (OSError, json.JSONDecodeError) as exc:
         logger.warning("读取门禁结果失败 %s: %s", path, exc)
@@ -76,11 +77,11 @@ def write_result(
     gate: str,
     exit_code: int,
     *,
-    checks: Optional[list[dict[str, Any]]] = None,
-    owner_hint: Optional[str] = None,
+    checks: list[dict[str, Any]] | None = None,
+    owner_hint: str | None = None,
     detail: str = "",
-    raw_log: Optional[str] = None,
-    result_dir: Optional[Path] = None,
+    raw_log: str | None = None,
+    result_dir: Path | None = None,
 ) -> Path:
     """按 §6.4 格式写一份结果 JSON（``FakeGateRunner`` 与演示使用）。"""
     ts = gate_timestamp()
@@ -117,12 +118,12 @@ class SubprocessGateRunner:
 
     def __init__(
         self,
-        config: Optional[Config] = None,
+        config: Config | None = None,
         *,
-        python_exe: Optional[str] = None,
-        cwd: Optional[Path] = None,
-        timeout: Optional[float] = None,
-        env: Optional[dict[str, str]] = None,
+        python_exe: str | None = None,
+        cwd: Path | None = None,
+        timeout: float | None = None,
+        env: dict[str, str] | None = None,
         module: str = "gates.run",
     ):
         self.config = config
@@ -157,7 +158,7 @@ class SubprocessGateRunner:
             exit_code: int = proc.returncode if proc.returncode is not None else -1
             out = stdout.decode("utf-8", errors="replace")
             err = stderr.decode("utf-8", errors="replace")
-        except asyncio.TimeoutError:
+        except TimeoutError:
             if proc and proc.returncode is None:
                 try:
                     proc.kill()
@@ -169,7 +170,7 @@ class SubprocessGateRunner:
             exit_code, out, err = -1, "", f"failed to start gate: {exc}"
 
         after = latest_result_path(task_dir, gate, logs_dir)
-        result_path: Optional[Path] = None
+        result_path: Path | None = None
         if after and after != before:
             result_path = after
         elif after and exit_code == 0:
@@ -192,7 +193,7 @@ class SubprocessGateRunner:
         return outcome
 
 
-GateScript = Union[int, Callable[[Path, str], int], None]
+GateScript = int | Callable[[Path, str], int] | None
 
 
 class FakeGateRunner:
@@ -204,12 +205,12 @@ class FakeGateRunner:
 
     def __init__(
         self,
-        script: Optional[dict[str, GateScript]] = None,
+        script: dict[str, GateScript] | None = None,
         *,
-        owner_hints: Optional[dict[str, str]] = None,
-        details: Optional[dict[str, str]] = None,
+        owner_hints: dict[str, str] | None = None,
+        details: dict[str, str] | None = None,
         write_results: bool = True,
-        logs_dir: Optional[Path] = None,
+        logs_dir: Path | None = None,
     ):
         self.script: dict[str, GateScript] = dict(script or {})
         self.owner_hints = dict(owner_hints or {})
@@ -246,8 +247,8 @@ class FakeGateRunner:
                 exit_code = EXIT_PASS
             else:
                 exit_code = int(spec)
-        result_path: Optional[Path] = None
-        result: Optional[dict[str, Any]] = None
+        result_path: Path | None = None
+        result: dict[str, Any] | None = None
         if self.write_results:
             # 整包检查的结果写到 logs/<batch>/gates/，不得进入交付包
             result_dir = package_gates_dir(task_dir, self.logs_dir) if gate == "check_package_ready" else None

@@ -12,9 +12,10 @@ from __future__ import annotations
 import hashlib
 import logging
 import re
-from datetime import datetime, timezone
+from collections.abc import Iterable
+from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any
 
 from .config import REPO_ROOT, Config
 from .models import STATE_FILE, TaskState, TaskStateData, utc_now_iso
@@ -52,13 +53,13 @@ FILTER_KEYWORDS: dict[str, tuple[str, ...]] = {
 
 def default_batch_id(now: datetime | None = None) -> str:
     """默认批次号 ``CAL-YYYY-MM``（§6.1 示例）。"""
-    now = now or datetime.now(timezone.utc)
+    now = now or datetime.now(UTC)
     return f"CAL-{now.strftime('%Y-%m')}"
 
 
 def derive_seed(batch_id: str, cve_id: str) -> int:
     """由 (batch_id, cve_id) 确定性地导出 7 位以内的 seed，保证 ``--resume`` 时不变。"""
-    digest = hashlib.sha256(f"{batch_id}|{cve_id}".encode("utf-8")).hexdigest()
+    digest = hashlib.sha256(f"{batch_id}|{cve_id}".encode()).hexdigest()
     return int(digest[:7], 16) % 10_000_000
 
 
@@ -264,7 +265,7 @@ def load_cve_card(task_dir: Path) -> dict[str, Any] | None:
         return None
     import json
 
-    with open(path, "r", encoding="utf-8") as fh:
+    with open(path, encoding="utf-8") as fh:
         return json.load(fh)
 
 

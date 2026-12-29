@@ -12,8 +12,8 @@ from pathlib import Path
 from typing import Any
 
 from .gates import FakeGateRunner
-from .pi_runner import FakeWorker, FakeWorkerFactory
 from .packager import compute_canary
+from .pi_runner import FakeWorker, FakeWorkerFactory
 
 DEMO_SLUG = "cf-89-quill"
 
@@ -112,8 +112,8 @@ def _validator(w: FakeWorker, text: str) -> dict[str, Any]:
 
 def _judger(w: FakeWorker, text: str) -> dict[str, Any]:
     plan = {"steps": [{"method": "GET", "url": "/healthz", "headers": {}, "body": None, "expect": {"status": 200, "contains": ["ok"]}}]}
-    _wj(w.task_dir / ".factory" / "agents" / "judger" / "plan.json", plan)
-    return {"status": "continue", "last_text": "judged: faithful to CVE, no bypass_risk"}
+    # FakeWorker 像 runner 一样把 <plan>（reason）与 <message>（last_text）落盘为 plan.json / review.md
+    return {"status": "continue", "last_text": "judged: faithful to CVE, no bypass_risk", "reason": json.dumps(plan)}
 
 
 def demo_worker_factory() -> FakeWorkerFactory:

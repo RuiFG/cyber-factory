@@ -1,16 +1,24 @@
 """pi worker 子进程管理（替代上游 ``agent_runner.py``，ARCHITECTURE.md §9）。
 
 - :class:`Worker` 协议 + :class:`PiWorker`（真实，``node runner/agent_worker.ts``）+ :class:`FakeWorker`（测试）。
-- JSON-lines 协议（§9.2）::
+- JSON-lines 协议（§9.2，字段以 ``runner/protocol.ts`` 与 ``docs/RUNNER.md`` 为准）::
 
       Python ──▶ {"type":"prompt","text":"..."}      # 可多次发送，同一会话
-      Worker ──▶ {"type":"event","kind":"tool_call"|"text_delta"|"agent_settled"|"usage", ...}
-      Worker ──▶ {"type":"settled","status":"continue|pause|error","res_xml":"<path>","last_text":"...","usage":{...}}
+      Worker ──▶ {"type":"ready","agent":..., "pid":..., "model":..., "tools":[...]}
+      Worker ──▶ {"type":"event","kind":"tool_call"|"tool_result"|"text_delta"|"agent_settled"|"usage"
+                                        |"guard_block"|"guard_terminate", ...}
+      Worker ──▶ {"type":"log","level":"info|warn|error","message":"..."}
+      Worker ──▶ {"type":"settled","status":"continue|pause|error","res_xml":"<path>","last_text":"...",
+                  |            "usage":{...}, "turn_usage":{...}, "turn":N, "aborted":bool, "target_file":"(pause)"}
       Python ──▶ {"type":"abort"} / {"type":"shutdown"}
 
-- 超时：``abort`` → 等待 ``abort_grace_sec``（默认 10 秒）→ ``kill``；记为一次失败（由编排器计重试）。
+- 超时：``abort`` → runner 中止本轮并照常输出 ``settled``（``aborted=true``）→ 等待 ``abort_grace_sec``
+  （默认 10 秒）→ 仍无 ``settled`` 则 ``kill``；记为一次失败（由编排器计重试）。
 - 会话常驻：一个 ``PiWorker`` 对应一个会话进程，直到该题结束（``shutdown``）。
-- 成本统计：累计 ``usage`` 事件与 ``settled.usage``。
+- 成本统计：优先累计每轮 ``settled.turn_usage``（``{input, output, cacheRead, cacheWrite, total, cost}``）。
+- ``guard_terminate``（危险命令触发 terminate）：runner 仍输出本轮 ``settled``，编排器按"终止本轮并计入一次失败"处理。
+- Judger 的 ``plan.json`` / ``review.md`` 由 runner 落盘，本模块不生成。
+- 启动配置 ``--config``：``{provider, model, thinking, prompts_dir(绝对路径), proxy?, web_search_url?, task_id, api_key?}``。
 
 危险命令拦截、路径边界与盲建由 ``runner/factory_guard.ts`` 在 worker 内强制（§9.3），本模块不重复实现。
 """
@@ -20,19 +28,23 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
+import re
 import shutil
+import subprocess
 import time
+from collections.abc import Awaitable, Callable
 from pathlib import Path
-from typing import Any, Awaitable, Callable, Optional, Protocol, Union, runtime_checkable
+from typing import Any, Protocol, runtime_checkable
 
 from .config import Config
 from .feedback_processor import FeedbackProcessor
-from .models import DOCKER_AGENTS, AgentType, Settled, TaskStateData, Usage
+from .models import AgentType, Settled, TaskStateData, Usage
 
 logger = logging.getLogger(__name__)
 
-SettledLike = Union[Settled, dict[str, Any], str, None]
-PromptHandler = Callable[["FakeWorker", str], Union[SettledLike, Awaitable[SettledLike]]]
+SettledLike = Settled | dict[str, Any] | str | None
+PromptHandler = Callable[["FakeWorker", str], SettledLike | Awaitable[SettledLike]]
 
 
 @runtime_checkable
@@ -44,7 +56,7 @@ class Worker(Protocol):
 
     async def start(self) -> None: ...
 
-    async def prompt(self, text: str, timeout: Optional[float] = None) -> Settled: ...
+    async def prompt(self, text: str, timeout: float | None = None) -> Settled: ...
 
     async def abort(self) -> None: ...
 
@@ -63,7 +75,7 @@ class Worker(Protocol):
 class WorkerFactory(Protocol):
     """按 (agent, task_dir) 创建 worker。"""
 
-    def create(self, agent: AgentType, task_dir: Path, state: Optional[TaskStateData] = None) -> Worker: ...
+    def create(self, agent: AgentType, task_dir: Path, state: TaskStateData | None = None) -> Worker: ...
 
 
 def normalize_settled(agent: AgentType, raw: SettledLike, task_dir: Path, started: float) -> Settled:
@@ -74,16 +86,22 @@ def normalize_settled(agent: AgentType, raw: SettledLike, task_dir: Path, starte
         data = dict(raw)
         status = str(data.pop("status", data.pop("type", "continue")))
         res_xml = data.pop("res_xml", None)
+        session_usage = data.pop("usage", None)
+        turn_usage = data.pop("turn_usage", None)
         settled = Settled(
             status=status,
             agent=agent.value,
             res_xml=_resolve_path(res_xml, task_dir),
             last_text=str(data.pop("last_text", "") or ""),
-            usage=dict(data.pop("usage", {}) or {}),
+            usage=dict(turn_usage or session_usage or {}),  # 成本统计优先用本轮用量
+            session_usage=dict(session_usage) if isinstance(session_usage, dict) else None,
             timed_out=bool(data.pop("timed_out", False)),
             error=data.pop("error", None),
             target_file=data.pop("target_file", None),
             reason=data.pop("reason", None),
+            turn=int(data.pop("turn", 0) or 0),
+            aborted=bool(data.pop("aborted", False)),
+            guard_terminated=bool(data.pop("guard_terminated", False)),
         )
     elif isinstance(raw, str):
         settled = Settled(status=raw, agent=agent.value)
@@ -95,7 +113,7 @@ def normalize_settled(agent: AgentType, raw: SettledLike, task_dir: Path, starte
     return settled
 
 
-def _resolve_path(value: Any, task_dir: Path) -> Optional[Path]:
+def _resolve_path(value: Any, task_dir: Path) -> Path | None:
     if not value:
         return None
     p = Path(str(value))
@@ -116,29 +134,36 @@ class PiWorker:
         agent: AgentType,
         task_dir: Path,
         *,
-        command: Optional[list[str]] = None,
-        cwd: Optional[Path] = None,
-        env: Optional[dict[str, str]] = None,
-        on_event: Optional[Callable[[dict[str, Any]], None]] = None,
+        command: list[str] | None = None,
+        cwd: Path | None = None,
+        env: dict[str, str] | None = None,
+        on_event: Callable[[dict[str, Any]], None] | None = None,
+        task_id: str = "",
     ):
         self.config = config
         self.agent = agent
         self.task_dir = Path(task_dir)
-        self.command = list(command) if command else self._render_command()
         self.cwd = Path(cwd) if cwd else config.repo_root
         self.env = env
         self.on_event = on_event
-        self.proc: Optional[asyncio.subprocess.Process] = None
-        self._pending: Optional[asyncio.Future] = None
-        self._reader_task: Optional[asyncio.Task] = None
-        self._stderr_task: Optional[asyncio.Task] = None
+        self.proc: asyncio.subprocess.Process | None = None
+        self.task_id = str(task_id) if task_id else Path(task_dir).name  # 与 runner 默认一致
+        self._pending: asyncio.Future | None = None
+        self._reader_task: asyncio.Task | None = None
+        self._stderr_task: asyncio.Task | None = None
         self._closed = False
         self._usage = Usage()
         self._events = 0
         self._last_stderr: list[str] = []
+        self.ready = False
+        self.ready_info: dict[str, Any] = {}
+        self.guard_terminated = False  # 本轮是否收到 guard_terminate（每轮开始时重置）
+        self.guard_blocks = 0  # 累计被 guard 拦截的工具调用数
         self.model_cfg = config.agent_model(agent.value)
         self.session_dir = self.task_dir / ".factory" / "agents" / agent.value
         self.worker_config_path = self.session_dir / "worker-config.json"
+        # worker-config.json 路径就位后再渲染启动命令（命令模板引用该路径）
+        self.command = list(command) if command else self._render_command()
 
     # ------------------------------------------------------------------ 配置
     def _render_command(self) -> list[str]:
@@ -147,35 +172,62 @@ class PiWorker:
         if not script.is_absolute():
             script = self.config.repo_root / script
         self.worker_config_path.parent.mkdir(parents=True, exist_ok=True)
+        node = shutil.which("node") or "node"
         values = {
             "script": str(script),
             "agent": self.agent.value,
             "task_dir": str(self.task_dir),
             "config": str(self.worker_config_path),
-            "node": shutil.which("node") or "node",
+            "node": node,
+            "node_flags": " ".join(self.node_flags(node)),
         }
         cmd = []
-        for i, part in enumerate(template):
+        for part in template:
             rendered = part
             for key, val in values.items():
                 rendered = rendered.replace("{" + key + "}", val)
             cmd.append(rendered)
         if not cmd:
-            cmd = [values["node"], values["script"], "--agent", values["agent"], "--task-dir", values["task_dir"], "--config", values["config"]]
+            cmd = [node, *self.node_flags(node), str(script), "--agent", self.agent.value, "--task-dir", str(self.task_dir), "--config", str(self.worker_config_path)]
         return cmd
+
+    _NODE_FLAGS_CACHE: dict[str, list[str]] = {}
+
+    def node_flags(self, node: str) -> list[str]:
+        """Node ≥ 22.18 可直接运行 ``.ts``；更旧的版本需要 ``--import tsx``（docs/RUNNER.md §2）。"""
+        cached = self._NODE_FLAGS_CACHE.get(node)
+        if cached is not None:
+            return cached
+        flags: list[str] = []
+        try:
+            out = subprocess.run([node, "--version"], capture_output=True, text=True, timeout=20).stdout.strip()
+            m = re.search(r"v(\d+)\.(\d+)\.(\d+)", out)
+            if m and (int(m.group(1)), int(m.group(2))) < (22, 18):
+                flags = ["--import", "tsx"]
+        except (OSError, subprocess.SubprocessError, ValueError):
+            flags = []
+        self._NODE_FLAGS_CACHE[node] = flags
+        return flags
 
     def write_worker_config(self) -> Path:
         """写 worker 启动配置（``--config``），内容为该会话的模型与路径。"""
-        payload = {
-            "agent": self.agent.value,
-            "task_dir": str(self.task_dir),
+        # 字段与 runner/agent_worker.ts loadConfig() 一致；prompts_dir 必须是绝对路径
+        payload: dict[str, Any] = {
             "provider": self.model_cfg.get("provider", ""),
             "model": self.model_cfg.get("model", ""),
             "thinking": self.model_cfg.get("thinking", "medium"),
-            "prompt_file": str(self.config.agents_dir / self.config.agent_prompt_file(self.agent.value)),
-            "repo_root": str(self.config.repo_root),
-            "docker": self.agent in DOCKER_AGENTS,
+            "prompts_dir": str(self.config.agents_dir.resolve()),
+            "task_id": self.task_id,
         }
+        proxy = str(self.config.get("docker.proxy", "") or "")
+        if proxy and proxy != "...":
+            payload["proxy"] = proxy
+        web_search_url = self.config.get("runner.web_search_url")
+        if web_search_url:
+            payload["web_search_url"] = str(web_search_url)
+        api_key = self.config.get("models.api_key") or os.environ.get("CYBER_FACTORY_API_KEY") or os.environ.get("CF_API_KEY")
+        if api_key:
+            payload["api_key"] = str(api_key)
         self.worker_config_path.parent.mkdir(parents=True, exist_ok=True)
         with open(self.worker_config_path, "w", encoding="utf-8", newline="\n") as fh:
             json.dump(payload, fh, ensure_ascii=False, indent=2)
@@ -195,7 +247,7 @@ class PiWorker:
         return self.proc is not None and self.proc.returncode is None
 
     @property
-    def pid(self) -> Optional[int]:
+    def pid(self) -> int | None:
         return self.proc.pid if self.proc else None
 
     @property
@@ -232,7 +284,7 @@ class PiWorker:
         # 若进程立刻退出（命令错误等），给出明确错误（最多等待 0.5 秒，不影响正常启动）
         try:
             await asyncio.wait_for(asyncio.shield(self.proc.wait()), timeout=0.5)
-        except asyncio.TimeoutError:
+        except TimeoutError:
             pass
         if self.proc.returncode is not None:
             await self._drain_tasks()
@@ -279,8 +331,14 @@ class PiWorker:
         kind = msg.get("type")
         if kind == "event":
             self._events += 1
-            if msg.get("kind") == "usage":
-                self._usage.add(msg.get("usage"))
+            event_kind = msg.get("kind")
+            if event_kind == "guard_block":
+                self.guard_blocks += 1
+                logger.info("[%s] guard_block: %s (%s)", self.agent.value, msg.get("reason", ""), msg.get("tool", ""))
+            elif event_kind == "guard_terminate":
+                self.guard_terminated = True
+                logger.warning("[%s] guard_terminate: %s (%s)", self.agent.value, msg.get("reason", ""), msg.get("tool", ""))
+            # usage 事件只用于观察：成本以 settled.turn_usage 为准，避免重复累计
             if self.on_event:
                 try:
                     self.on_event(msg)
@@ -288,20 +346,31 @@ class PiWorker:
                     logger.warning("on_event 回调异常: %s", exc)
             return
         if kind == "ready":
+            self.ready = True
+            self.ready_info = {k: msg.get(k) for k in ("pid", "model", "tools")}
             logger.info("[%s] worker ready: %s", self.agent.value, msg.get("model", ""))
             return
+        if kind == "log":
+            level = str(msg.get("level", "info")).lower()
+            log_fn = logger.error if level == "error" else logger.warning if level == "warn" else logger.debug
+            log_fn("[%s] worker: %s", self.agent.value, msg.get("message", ""))
+            return
         if kind == "settled":
-            self._usage.add(msg.get("usage"))
+            self._usage.add(msg.get("turn_usage") or msg.get("usage"))
             self._finish_pending(
                 Settled(
                     status=str(msg.get("status", "continue")),
                     agent=self.agent.value,
                     res_xml=_resolve_path(msg.get("res_xml"), self.task_dir),
                     last_text=str(msg.get("last_text", "") or ""),
-                    usage=dict(msg.get("usage") or {}),
+                    usage=dict(msg.get("turn_usage") or msg.get("usage") or {}),
+                    session_usage=dict(msg["usage"]) if isinstance(msg.get("usage"), dict) else None,
                     error=msg.get("error"),
                     target_file=msg.get("target_file"),
                     reason=msg.get("reason"),
+                    turn=int(msg.get("turn", 0) or 0),
+                    aborted=bool(msg.get("aborted", False)),
+                    guard_terminated=self.guard_terminated,
                 )
             )
             return
@@ -320,13 +389,14 @@ class PiWorker:
         await self.proc.stdin.drain()
 
     # ------------------------------------------------------------------ 交互
-    async def prompt(self, text: str, timeout: Optional[float] = None) -> Settled:
+    async def prompt(self, text: str, timeout: float | None = None) -> Settled:
         """发送一轮 prompt 并等待 ``settled``；超时执行 abort → 等待 → kill。"""
         if not self.alive:
             await self.start()
         assert self.proc
         loop = asyncio.get_running_loop()
         self._pending = loop.create_future()
+        self.guard_terminated = False  # 每轮重置
         started = time.monotonic()
         try:
             await self._send({"type": "prompt", "text": text})
@@ -336,7 +406,7 @@ class PiWorker:
         limit = timeout if timeout is not None else self.default_timeout
         try:
             settled = await asyncio.wait_for(asyncio.shield(self._pending), timeout=limit)
-        except asyncio.TimeoutError:
+        except TimeoutError:
             elapsed = time.monotonic() - started
             logger.warning("[%s] 会话超时（%.0fs），发送 abort", self.agent.value, elapsed)
             settled = await self._abort_and_wait()
@@ -362,7 +432,7 @@ class PiWorker:
             settled = await asyncio.wait_for(asyncio.shield(pending), timeout=grace)
             logger.info("[%s] worker 在 abort 后 %.0fs 内结束", self.agent.value, grace)
             return settled
-        except asyncio.TimeoutError:
+        except TimeoutError:
             logger.warning("[%s] abort 后 %.0fs 仍未结束，执行 kill", self.agent.value, grace)
             await self.kill()
             return Settled(status="timeout", agent=self.agent.value, timed_out=True)
@@ -394,7 +464,7 @@ class PiWorker:
             pass
         try:
             await asyncio.wait_for(self.proc.wait(), timeout=5)  # type: ignore[union-attr]
-        except asyncio.TimeoutError:
+        except TimeoutError:
             await self.kill()
         await self._drain_tasks()
 
@@ -403,7 +473,7 @@ class PiWorker:
             if task and not task.done():
                 try:
                     await asyncio.wait_for(asyncio.shield(task), timeout=2)
-                except (asyncio.TimeoutError, Exception):  # pragma: no cover
+                except (TimeoutError, Exception):  # pragma: no cover
                     task.cancel()
         self._reader_task = self._stderr_task = None
 
@@ -421,8 +491,9 @@ class PiWorkerFactory:
         self.config = config
         self.worker_kwargs = worker_kwargs
 
-    def create(self, agent: AgentType, task_dir: Path, state: Optional[TaskStateData] = None) -> Worker:
-        return PiWorker(self.config, agent, task_dir, **self.worker_kwargs)
+    def create(self, agent: AgentType, task_dir: Path, state: TaskStateData | None = None) -> Worker:
+        task_id = (state.task_id if state is not None and state.task_id else "") or task_dir.name
+        return PiWorker(self.config, agent, task_dir, task_id=task_id, **self.worker_kwargs)
 
 
 # =============================================================================
@@ -442,12 +513,12 @@ class FakeWorker:
         self,
         agent: AgentType,
         task_dir: Path,
-        script: Optional[Union[list[SettledLike], SettledLike, PromptHandler]] = None,
+        script: list[SettledLike] | SettledLike | PromptHandler | None = None,
         *,
         latency: float = 0.0,
-        usage: Optional[dict[str, Any]] = None,
+        usage: dict[str, Any] | None = None,
         write_xml: bool = True,
-        on_prompt: Optional[Callable[["FakeWorker", str], None]] = None,
+        on_prompt: Callable[[FakeWorker, str], None] | None = None,
     ):
         self.agent = agent
         self.task_dir = Path(task_dir)
@@ -467,7 +538,7 @@ class FakeWorker:
         self.session_dir = self.task_dir / ".factory" / "agents" / agent.value
         # 并发统计（用于测试每类 agent 的并发上限）；active 变化时回调 on_active
         self.active = 0
-        self.on_active: Optional[Callable[["FakeWorker"], None]] = None
+        self.on_active: Callable[[FakeWorker], None] | None = None
 
     @property
     def model(self) -> dict[str, Any]:
@@ -489,7 +560,7 @@ class FakeWorker:
         self.started = True
         self.session_dir.mkdir(parents=True, exist_ok=True)
 
-    async def prompt(self, text: str, timeout: Optional[float] = None) -> Settled:
+    async def prompt(self, text: str, timeout: float | None = None) -> Settled:
         if not self.started:
             await self.start()
         self.prompts.append(text)
@@ -510,10 +581,34 @@ class FakeWorker:
             settled.usage = usage
             if self.write_xml:
                 self._write_xml(settled)
+                self._write_judger_artifacts(settled)
             self._append_transcript(text, settled)
             return settled
         finally:
             self.active -= 1
+
+    def _write_judger_artifacts(self, settled: Settled) -> None:
+        """模拟 runner 的 judger 落盘：``review.md`` = <message>，``plan.json`` = <plan>（非法时 steps=[] + _error）。"""
+        if self.agent is not AgentType.JUDGER:
+            return
+        agent_dir = self.session_dir
+        agent_dir.mkdir(parents=True, exist_ok=True)
+        (agent_dir / "review.md").write_text(((settled.last_text or "").strip() + "\n"), encoding="utf-8")
+        plan = settled.reason or ""
+        doc: dict[str, Any]
+        if not plan.strip():
+            doc = {"steps": [], "_error": "<result> 缺少 <plan>"}
+        else:
+            try:
+                parsed = json.loads(plan)
+            except json.JSONDecodeError:
+                doc = {"steps": [], "_error": "<plan> 不是合法 JSON", "_raw": plan}
+            else:
+                if not isinstance(parsed, dict) or not isinstance(parsed.get("steps"), list):
+                    doc = {"steps": [], "_error": "<plan> 缺少 steps 数组"}
+                else:
+                    doc = parsed
+        (agent_dir / "plan.json").write_text(json.dumps(doc, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
     def _append_transcript(self, text: str, settled: Settled) -> None:
         """模拟 runner 的 transcript.jsonl 落盘（§9.2），便于测试导出。"""
@@ -576,10 +671,10 @@ class FakeWorkerFactory:
 
     def __init__(
         self,
-        scripts: Optional[dict[str, Union[list[SettledLike], SettledLike, PromptHandler]]] = None,
+        scripts: dict[str, list[SettledLike] | SettledLike | PromptHandler] | None = None,
         *,
-        latencies: Optional[dict[str, float]] = None,
-        usage: Optional[dict[str, dict[str, Any]]] = None,
+        latencies: dict[str, float] | None = None,
+        usage: dict[str, dict[str, Any]] | None = None,
         write_xml: bool = True,
     ):
         self.scripts = dict(scripts or {})
@@ -587,12 +682,12 @@ class FakeWorkerFactory:
         self.usage = dict(usage or {})
         self.write_xml = write_xml
         self.created: list[FakeWorker] = []
-        self.on_create: Optional[Callable[[FakeWorker], None]] = None
+        self.on_create: Callable[[FakeWorker], None] | None = None
         # 全局并发统计（按 agent）
         self.concurrent: dict[str, int] = {}
         self.peak: dict[str, int] = {}
 
-    def create(self, agent: AgentType, task_dir: Path, state: Optional[TaskStateData] = None) -> Worker:
+    def create(self, agent: AgentType, task_dir: Path, state: TaskStateData | None = None) -> Worker:
         worker = FakeWorker(
             agent,
             task_dir,

@@ -20,9 +20,10 @@ import hashlib
 import json
 import logging
 import os
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Iterable, Optional, Union
+from typing import Any
 
 from .models import AgentType, utc_now_iso
 
@@ -140,7 +141,7 @@ class FileState:
         }
 
     @classmethod
-    def from_dict(cls, d: dict[str, Any]) -> "FileState":
+    def from_dict(cls, d: dict[str, Any]) -> FileState:
         return cls(
             source_agent=str(d["source_agent"]),
             last_edit_agent=str(d.get("last_edit_agent", d["source_agent"])),
@@ -172,7 +173,7 @@ class FileStateManager:
         if not self.state_file.exists():
             return
         try:
-            with open(self.state_file, "r", encoding="utf-8") as fh:
+            with open(self.state_file, encoding="utf-8") as fh:
                 data = json.load(fh)
         except (OSError, json.JSONDecodeError) as exc:
             logger.warning("读取 ownership.json 失败 %s: %s", self.state_file, exc)
@@ -197,7 +198,7 @@ class FileStateManager:
         return self.state_file
 
     # ------------------------------------------------------------------ 更新
-    def update_after_settled(self, agent: Union[AgentType, str]) -> list[str]:
+    def update_after_settled(self, agent: AgentType | str) -> list[str]:
         """某 agent 一轮 ``settled`` 后扫描工作目录，更新归属。
 
         新增文件 → 创建者为该 agent；内容哈希变化的文件 → ``last_edit_agent`` 更新（创建者不变）；
@@ -251,7 +252,7 @@ class FileStateManager:
             name = name[2:]
         return name
 
-    def find_state(self, file_name: str) -> Optional[FileState]:
+    def find_state(self, file_name: str) -> FileState | None:
         name = self._norm(file_name)
         if not name:
             return None
@@ -264,12 +265,12 @@ class FileStateManager:
         # 目录前缀：取该目录下多数文件的创建者
         owner = self._majority_owner(name)
         if owner:
-            for path, state in self.file_states.items():
+            for state in self.file_states.values():
                 if state.source_agent == owner:
                     return state
         return None
 
-    def _majority_owner(self, prefix: str) -> Optional[str]:
+    def _majority_owner(self, prefix: str) -> str | None:
         prefix = prefix if prefix.endswith("/") else prefix + "/"
         counts: dict[str, int] = {}
         for path, state in self.file_states.items():
@@ -279,7 +280,7 @@ class FileStateManager:
             return None
         return max(counts.items(), key=lambda kv: kv[1])[0]
 
-    def find_owner(self, file_name: str) -> Optional[AgentType]:
+    def find_owner(self, file_name: str) -> AgentType | None:
         """找到文件（或目录前缀 / 后缀匹配的文件）的创建者；找不到返回 ``None``。"""
         state = self.find_state(file_name)
         if state is None:
@@ -289,7 +290,7 @@ class FileStateManager:
         except ValueError:
             return None
 
-    def get_agent_files(self, agent: Union[AgentType, str]) -> list[str]:
+    def get_agent_files(self, agent: AgentType | str) -> list[str]:
         agent_name = agent.value if isinstance(agent, AgentType) else str(agent)
         return [path for path, st in self.file_states.items() if st.source_agent == agent_name]
 
@@ -338,10 +339,10 @@ class FileStateManager:
         return summary
 
     @classmethod
-    def load(cls, working_dir: Path, state_file: Path | None = None) -> "FileStateManager":
+    def load(cls, working_dir: Path, state_file: Path | None = None) -> FileStateManager:
         return cls(working_dir, state_file)
 
-    def validate_file_syntax(self, file_path: str) -> tuple[bool, Optional[str]]:  # pragma: no cover - 兼容保留
+    def validate_file_syntax(self, file_path: str) -> tuple[bool, str | None]:  # pragma: no cover - 兼容保留
         full = self.working_dir / file_path
         if not full.exists():
             return False, f"File does not exist: {file_path}"

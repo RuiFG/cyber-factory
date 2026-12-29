@@ -22,7 +22,7 @@ import time
 import traceback
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Optional, Union
+from typing import Any
 
 from .config import Config
 from .feedback_processor import (
@@ -37,10 +37,10 @@ from .feedback_processor import (
 )
 from .file_state_manager import FileStateManager
 from .gates import GateRunner, SubprocessGateRunner, load_result
-from .intake import extract_cve_id, default_batch_id, run_intake, work_dir_for
+from .intake import default_batch_id, extract_cve_id, run_intake, work_dir_for
 from .models import (
-    STATIC_GATES,
     STAGE_BY_NUMBER,
+    STATIC_GATES,
     AgentType,
     GateOutcome,
     Settled,
@@ -85,8 +85,8 @@ class TaskRunResult:
     usage: dict[str, dict[str, Any]] = field(default_factory=dict)
     duration_sec: float = 0.0
     transcripts: list[Path] = field(default_factory=list)
-    dist_dir: Optional[Path] = None
-    skipped_reason: Optional[str] = None
+    dist_dir: Path | None = None
+    skipped_reason: str | None = None
 
     @property
     def ok(self) -> bool:
@@ -114,7 +114,7 @@ class TaskContext:
     dry_run: bool = False
     resume: bool = False
     log: logging.LoggerAdapter = field(init=False)
-    _design: Optional[dict[str, Any]] = None
+    _design: dict[str, Any] | None = None
 
     def __post_init__(self) -> None:
         self.log = logging.LoggerAdapter(logger, {"task": self.task_dir.name})
@@ -155,19 +155,19 @@ class AsyncOrchestrator:
         self,
         config: Config,
         *,
-        gate_runner: Optional[GateRunner] = None,
-        worker_factory: Optional[WorkerFactory] = None,
-        executor: Optional[ScriptExecutor] = None,
+        gate_runner: GateRunner | None = None,
+        worker_factory: WorkerFactory | None = None,
+        executor: ScriptExecutor | None = None,
         dry_run: bool = False,
         phase: str = "full",
-        batch_id: Optional[str] = None,
+        batch_id: str | None = None,
         clean_docker: bool = True,
     ):
         if phase not in PHASES:
             raise ValueError(f"未知 phase: {phase}（可选 {PHASES}）")
         self.config = config
         self.gate_runner: GateRunner = gate_runner or SubprocessGateRunner(config)
-        self.worker_factory: Optional[WorkerFactory] = worker_factory
+        self.worker_factory: WorkerFactory | None = worker_factory
         self.executor = executor or ScriptExecutor(config)
         self.dry_run = dry_run or worker_factory is None
         self.phase = phase
@@ -192,14 +192,14 @@ class AsyncOrchestrator:
         return self._packager
 
     # ================================================================== 入口
-    async def run(self, inputs: list[Union[str, Path]], *, resume: bool = False, gates_only: bool = False) -> list[TaskRunResult]:
+    async def run(self, inputs: list[str | Path], *, resume: bool = False, gates_only: bool = False) -> list[TaskRunResult]:
         """并发处理多题（受 ``max_concurrent_tasks`` 限制）。"""
         tasks = [self.run_task(src, resume=resume, gates_only=gates_only) for src in inputs]
         results = await asyncio.gather(*tasks)
         self.results = list(results)
         return list(results)
 
-    async def run_task(self, source: Union[str, Path], *, resume: bool = False, gates_only: bool = False) -> TaskRunResult:
+    async def run_task(self, source: str | Path, *, resume: bool = False, gates_only: bool = False) -> TaskRunResult:
         """处理单题：Intake（或恢复）→ 驱动状态机 → 清理会话与容器。"""
         async with self._task_sem:
             return await self._run_task_inner(Path(source), resume=resume, gates_only=gates_only)
@@ -262,7 +262,7 @@ class AsyncOrchestrator:
         return result
 
     # ================================================================== 阶段选择
-    def _next_stage(self, ctx: TaskContext) -> Optional[StageDef]:
+    def _next_stage(self, ctx: TaskContext) -> StageDef | None:
         state = ctx.state.state
         if state in (TaskState.INTAKE, TaskState.RESEARCHED, TaskState.DESIGNED, TaskState.GENERATED, TaskState.BUILT):
             return stage_for_state(state)
@@ -369,7 +369,7 @@ class AsyncOrchestrator:
         except Exception as exc:  # pragma: no cover
             ctx.log.debug("清理 Docker 资源失败: %s", exc)
 
-    async def _prompt(self, ctx: TaskContext, agent: AgentType, text: str, timeout: Optional[float] = None) -> Settled:
+    async def _prompt(self, ctx: TaskContext, agent: AgentType, text: str, timeout: float | None = None) -> Settled:
         """在每类 agent 的信号量内发送一轮 prompt；异常（会话无法启动等）视为 crashed。"""
         ctx.log.info("→ %s（%.0f 字）", agent.value, len(text))
         try:
@@ -395,7 +395,7 @@ class AsyncOrchestrator:
     # ================================================================== 结果解析
     def _parse_result(self, ctx: TaskContext, agent: AgentType, settled: Settled) -> AgentResult:
         """以 worker 的 settled.status 为准，用 res.xml 补充 message / target_file / reason。"""
-        result: Optional[AgentResult] = None
+        result: AgentResult | None = None
         if settled.res_xml and Path(settled.res_xml).exists():
             result = ctx.feedback.parse_agent_result_xml(agent, settled.res_xml)
         status = settled.status if settled.status in (RESULT_STATUS_CONTINUE, RESULT_STATUS_PAUSE, RESULT_STATUS_ERROR) else None
@@ -472,9 +472,9 @@ class AsyncOrchestrator:
         stage: StageDef,
         gates: list[str],
         *,
-        prompt_override: Optional[str] = None,
+        prompt_override: str | None = None,
         transition_on_pass: bool = True,
-        rung: Optional[str] = None,
+        rung: str | None = None,
     ) -> str:
         """驱动一个 agent 阶段直到通过、终止或（rung）不适用。
 
@@ -510,6 +510,18 @@ class AsyncOrchestrator:
                 continue
 
             result = self._parse_result(ctx, agent, settled)
+
+            # --- 危险命令被 guard 终止：本轮作废，记为一次失败
+            if settled.guard_terminated:
+                reason = "guard_terminated（危险命令被 factory_guard 拦截并终止本轮）"
+                if self._count_retry(ctx, agent):
+                    return on_retry_exhausted(f"{agent.value} {reason}")
+                prompt_text = (
+                    "你上一轮的一条命令触发了安全策略（危险命令），本轮已被终止。"
+                    "请勿执行 docker prune、批量删除容器、rm -rf / 之类的影响宿主或其它题目的命令；"
+                    "只操作本项目（docker compose -p <prefix><task_id>）并继续完成任务。"
+                )
+                continue
 
             # --- error
             if result.status == RESULT_STATUS_ERROR:
@@ -747,7 +759,13 @@ class AsyncOrchestrator:
                         continue
                     prompt_text = "你的 pause 结果缺少 target_file。Judger 为只读评审，请把发现写入 <message> 后以 continue 结束。"
                     continue
-                self._ensure_judger_plan(ctx, settled)
+                plan_error = self._check_judger_plan(ctx)
+                if plan_error is not None:
+                    if self._count_retry(ctx, agent):
+                        return self._fail_stage7(ctx, stage, f"judger plan invalid: {plan_error}")
+                    ctx.log.warning("%s，重跑 Judger", plan_error)
+                    prompt_text = f"{intro}\n\n上一轮的评审记录不可用（{plan_error}）。请重新输出 <result>，其中 <plan> 必须是合法 JSON：{{\"steps\":[{{\"method\":\"GET\",\"url\":\"/\",\"headers\":{{}},\"body\":null,\"expect\":{{\"status\":200,\"contains\":[\"...\"]}}}}]}}。"
+                    continue
                 outcomes = await self._run_gates(ctx, stage, gates)
                 if self._all_ok(outcomes):
                     break
@@ -774,24 +792,37 @@ class AsyncOrchestrator:
         ctx.state.terminate(failed_termination(stage.to_state.value, reason))
         ctx.save()
 
-    def _ensure_judger_plan(self, ctx: TaskContext, settled: Settled) -> None:
-        """Judger 未落盘 plan.json 时，尝试从 last_text 解析 JSON 保存。"""
+    def _check_judger_plan(self, ctx: TaskContext) -> str | None:
+        """校验 runner 落盘的 ``.factory/agents/judger/plan.json``（共享约定 4）。
+
+        ``plan.json`` / ``review.md`` 由 runner 从 Judger 的 ``<plan>`` / ``<message>`` 写出，编排器不生成。
+        计划非法（``steps`` 为空或带 ``_error``）时返回错误文本，调用方据此重跑 Judger；
+        合法时读取 ``review.md`` 作为质量评审记录（标注 ``bypass_risk`` 时写入 state.notes）。
+        """
         plan_path = ctx.task_dir / ".factory" / "agents" / "judger" / "plan.json"
-        if plan_path.exists():
-            return
-        text = (settled.last_text or "").strip()
-        start, end = text.find("{"), text.rfind("}")
-        if start < 0 or end <= start:
-            return
+        review_path = plan_path.with_name("review.md")
+        if not plan_path.exists():
+            return f"runner 未落盘评审计划 {plan_path}"
         try:
-            data = json.loads(text[start : end + 1])
-        except json.JSONDecodeError:
-            return
-        if isinstance(data, dict) and isinstance(data.get("steps"), list):
-            plan_path.parent.mkdir(parents=True, exist_ok=True)
-            with open(plan_path, "w", encoding="utf-8", newline="\n") as fh:
-                json.dump(data, fh, ensure_ascii=False, indent=2)
-            ctx.log.info("已从 Judger 回复保存 plan.json（%d 步）", len(data["steps"]))
+            plan = json.loads(plan_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            return f"plan.json 无法解析: {exc}"
+        steps = plan.get("steps") if isinstance(plan, dict) else None
+        if plan.get("_error") if isinstance(plan, dict) else True:
+            return f"Judger 评审计划非法：{plan.get('_error')}"
+        if not isinstance(steps, list) or not steps:
+            return "Judger 评审计划缺少 steps"
+        if review_path.exists():
+            try:
+                review = review_path.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                review = ""
+            if "bypass_risk" in review.lower():
+                ctx.state.notes.append(f"{utc_now_iso()} judger bypass_risk: {review[:300]}")
+                ctx.log.warning("Judger 标记 bypass_risk：%s", review[:200])
+            ctx.state.notes.append(f"{utc_now_iso()} judger review: {review_path}")
+        ctx.log.info("Judger 评审计划 %d 步，交由 check_instruction_solvable 核验", len(steps))
+        return None
 
     async def _package_and_verify(self, ctx: TaskContext, stage: StageDef) -> None:
         """Packager → ``check_package_ready`` → ``done``；复核失败时重新清理并打包，超过重试上限则 failed。"""

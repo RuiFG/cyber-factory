@@ -7,10 +7,15 @@ from pathlib import Path
 
 import pytest
 
-
 from orchestrator.config import Config, load_config
 from orchestrator.models import TaskState, TaskStateData
-from orchestrator.packager import Packager, clean_work_dir, compute_canary, patch_task_toml, read_task_toml
+from orchestrator.packager import (
+    Packager,
+    clean_work_dir,
+    compute_canary,
+    patch_task_toml,
+    read_task_toml,
+)
 
 SEED = 20260101
 SLUG = "cf-89-quill"

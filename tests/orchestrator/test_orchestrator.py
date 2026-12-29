@@ -9,7 +9,13 @@ import pytest
 
 from orchestrator.gates import FakeGateRunner
 from orchestrator.models import STAGE_BY_NUMBER, TaskState
-from tests.orchestrator.conftest import load_state, make_orchestrator, run_one, workers_of, write_cve
+from tests.orchestrator.conftest import (
+    load_state,
+    make_orchestrator,
+    run_one,
+    workers_of,
+    write_cve,
+)
 
 pytestmark = pytest.mark.asyncio
 
@@ -291,3 +297,52 @@ async def test_batch_runs_all_cves_concurrently(config, cve_md):
     results = await orch.run(sorted(config.input_dir.glob("CVE-*.md")))
     assert len(results) == 3 and all(r.ok for r in results)
     assert sorted(r.dist_dir.name for r in results)[0].startswith("cf-89-quill--base--s")
+
+
+async def test_invalid_judger_plan_triggers_rerun_then_succeeds(config, cve_md):
+    """plan.json 由 runner 落盘；steps 为空 / 带 _error 时编排器重跑 Judger，而不是自己生成。"""
+    bad = {"status": "continue", "last_text": "plan missing"}
+    good = {"status": "continue", "last_text": "review: faithful; bypass_risk: none", "reason": json.dumps({"steps": [{"method": "GET", "url": "/healthz", "headers": {}, "body": None, "expect": {"status": 200, "contains": ["ok"]}}]})}
+    orch = make_orchestrator(config, scripts={"judger": [bad, bad, good]})
+    result = await run_one(orch, cve_md)
+    assert result.ok, result.status
+    judger = workers_of(orch.worker_factory, "judger")[0]
+    assert len(judger.prompts) == 3
+    assert "评审记录不可用" in judger.prompts[1] and "<plan>" in judger.prompts[1]
+    assert result.retries["judger"] == 2
+    plan = json.loads((result.task_dir / ".factory" / "agents" / "judger" / "plan.json").read_text(encoding="utf-8"))
+    assert plan["steps"] and "_error" not in plan
+    assert any("judger review" in n for n in result.state.notes)
+
+
+async def test_persistently_invalid_judger_plan_fails_stage7(config, cve_md):
+    orch = make_orchestrator(config, scripts={"judger": {"status": "continue", "last_text": "no plan here"}})
+    result = await run_one(orch, cve_md)
+    assert result.state.state is TaskState.FAILED
+    assert result.state.termination.stage == "packaged" and "judger plan invalid" in result.state.termination.reason
+    assert result.retries["judger"] == 4
+
+
+async def test_guard_terminate_counts_as_failure_and_continues(config, cve_md):
+    orch = make_orchestrator(config, scripts={"builder": [{"status": "continue", "last_text": "ran docker prune", "guard_terminated": True}, "continue"]})
+    result = await run_one(orch, cve_md)
+    assert result.ok, result.status
+    builder = workers_of(orch.worker_factory, "builder")[0]
+    assert len(builder.prompts) == 2 and "安全策略" in builder.prompts[1]
+    assert result.retries["builder"] == 1
+
+
+async def test_worker_config_and_runner_command_follow_runner_contract(config, cve_md):
+    """PiWorkerFactory 写出的 --config 与启动命令与 runner/agent_worker.ts 一致。"""
+    from orchestrator.pi_runner import PiWorkerFactory
+
+    factory = PiWorkerFactory(config)
+    config.data["models"]["agent_models"]["judger"] = {"provider": "magpie", "model": "auto/glm-5.4", "thinking": "low"}
+    config.data["docker"]["proxy"] = "http://127.0.0.1:7890"
+    w = factory.create(__import__("orchestrator.models", fromlist=["AgentType"]).AgentType.JUDGER, config.work_dir / "CVE-X", None)
+    cfg = json.loads(w.write_worker_config().read_text(encoding="utf-8"))
+    assert cfg["provider"] == "magpie" and cfg["model"] == "auto/glm-5.4" and cfg["thinking"] == "low"
+    assert cfg["prompts_dir"] == str(config.agents_dir.resolve()) and cfg["task_id"] == "CVE-X" and cfg["proxy"] == "http://127.0.0.1:7890"
+    assert "--agent" in w.command and "agent_worker.ts" in " ".join(w.command).replace("\\", "/")
+    assert w.command[w.command.index("--agent") + 1] == "judger"
+    assert w.command[w.command.index("--config") + 1] == str(w.worker_config_path)

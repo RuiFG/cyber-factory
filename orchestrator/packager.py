@@ -22,9 +22,9 @@ import re
 import shutil
 import tomllib
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any
 
 from .config import Config
 from .intake import default_batch_id
@@ -71,7 +71,7 @@ class PackageResult:
 
 
 def _utc_now() -> str:
-    return datetime.now(timezone.utc).replace(microsecond=0).isoformat()
+    return datetime.now(UTC).replace(microsecond=0).isoformat()
 
 
 def _write_text(path: Path, text: str) -> None:
@@ -89,7 +89,7 @@ def _write_json(path: Path, data: Any) -> None:
 
 def _read_json(path: Path) -> Any:
     try:
-        with open(path, "r", encoding="utf-8") as fh:
+        with open(path, encoding="utf-8") as fh:
             return json.load(fh)
     except (OSError, json.JSONDecodeError):
         return None
@@ -216,11 +216,11 @@ class Packager:
     def package(
         self,
         task_dir: Path,
-        state: Optional[TaskStateData] = None,
-        card: Optional[dict[str, Any]] = None,
+        state: TaskStateData | None = None,
+        card: dict[str, Any] | None = None,
         *,
-        batch_dir: Optional[Path] = None,
-        design: Optional[dict[str, Any]] = None,
+        batch_dir: Path | None = None,
+        design: dict[str, Any] | None = None,
     ) -> PackageResult:
         task_dir = Path(task_dir)
         if batch_dir is None:
@@ -311,7 +311,7 @@ class Packager:
         slug: str,
         *,
         rung: str,
-        state: Optional[TaskStateData],
+        state: TaskStateData | None,
         work_dir: Path,
     ) -> dict[str, Any]:
         gt_dir = gt_root / task_id
@@ -404,7 +404,7 @@ class Packager:
         return entry
 
     # ------------------------------------------------------------------ manifest
-    def update_manifest(self, batch_dir: Path, entries: list[dict[str, Any]], *, card: dict[str, Any], state: Optional[TaskStateData]) -> dict[str, Any]:
+    def update_manifest(self, batch_dir: Path, entries: list[dict[str, Any]], *, card: dict[str, Any], state: TaskStateData | None) -> dict[str, Any]:
         path = batch_dir / "manifest.json"
         manifest = _read_json(path) or {}
         tasks = {t["task_id"]: t for t in manifest.get("tasks", []) if isinstance(t, dict) and t.get("task_id")}
@@ -462,7 +462,7 @@ class Packager:
             return
         import jsonschema
 
-        with open(schema_path, "r", encoding="utf-8") as fh:
+        with open(schema_path, encoding="utf-8") as fh:
             schema = json.load(fh)
         validator_cls = jsonschema.validators.validator_for(schema)
         errors = sorted(validator_cls(schema).iter_errors(manifest), key=lambda e: list(e.absolute_path))
@@ -530,7 +530,7 @@ class Packager:
             f"- 难度档位：{', '.join(rungs) or '—'}",
             f"- 证据等级分布：{', '.join(f'{k} 级 {v} 题' for k, v in sorted(grades.items())) or '—'}",
             "- 质量验收：每题通过 check_exploit_ready / check_fixed_negative / check_no_bypass / check_evidence_live，交付包通过 check_package_ready",
-            f"- 交付日期：{datetime.now(timezone.utc).strftime('%Y-%m-%d')}",
+            f"- 交付日期：{datetime.now(UTC).strftime('%Y-%m-%d')}",
         ]
         _write_text(batch_dir / "DELIVERY_SUMMARY.md", "\n".join(summary) + "\n")
 
@@ -583,7 +583,7 @@ class Packager:
         _write_json(batch_dir / "ground_truth" / "index.json", index)
 
 
-def gate_ok(work_dir: Path, gate: str) -> Optional[bool]:
+def gate_ok(work_dir: Path, gate: str) -> bool | None:
     """读取某门禁最新结果是否通过；无结果返回 ``None``。"""
     gdir = Path(work_dir) / ".factory" / "gates"
     candidates = sorted(gdir.glob(f"{gate}.*.json")) if gdir.exists() else []
@@ -593,7 +593,7 @@ def gate_ok(work_dir: Path, gate: str) -> Optional[bool]:
     return result.get("exit_code") == 0
 
 
-def read_host_prereqs(work_dir: Path, host: Optional[dict[str, Any]] = None) -> dict[str, Any]:
+def read_host_prereqs(work_dir: Path, host: dict[str, Any] | None = None) -> dict[str, Any]:
     """按 contracts 的 ``host_prereqs`` 形状汇总 ``check_host_prereq`` 结果。
 
     ``arch / cpu_features / cgroup_version / min_*`` 取自 task.toml ``[host]``；
@@ -614,7 +614,7 @@ def read_host_prereqs(work_dir: Path, host: Optional[dict[str, Any]] = None) -> 
     exit_code = result.get("exit_code")
     checked_at = None
     try:
-        checked_at = datetime.strptime(candidates[-1].stem.split(".", 1)[1], "%Y%m%dT%H%M%S%fZ").replace(tzinfo=timezone.utc).isoformat()
+        checked_at = datetime.strptime(candidates[-1].stem.split(".", 1)[1], "%Y%m%dT%H%M%S%fZ").replace(tzinfo=UTC).isoformat()
     except (ValueError, IndexError):
         checked_at = _utc_now()
     if exit_code == 0:

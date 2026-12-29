@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any
 
 from .models import AgentType, StageDef, TaskStateData
 
@@ -42,7 +42,7 @@ def _card_lines(card: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
-def _common(agent: AgentType, task_dir: Path, state: Optional[TaskStateData]) -> str:
+def _common(agent: AgentType, task_dir: Path, state: TaskStateData | None) -> str:
     tid = (state.task_id if state else "") or (state.cve_id if state else task_dir.name)
     return (
         f"你在单题工作目录 {task_dir.name}/ 内工作（所有相对路径都相对于它）。题目标识: {tid}。\n"
@@ -50,7 +50,7 @@ def _common(agent: AgentType, task_dir: Path, state: Optional[TaskStateData]) ->
     )
 
 
-def stage_prompt(stage: StageDef, task_dir: Path, card: dict[str, Any], state: Optional[TaskStateData] = None) -> str:
+def stage_prompt(stage: StageDef, task_dir: Path, card: dict[str, Any], state: TaskStateData | None = None) -> str:
     """生成某阶段的第一条用户消息。"""
     agent = stage.agent
     assert agent is not None

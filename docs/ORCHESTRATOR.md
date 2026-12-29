@@ -7,7 +7,7 @@
 
 | 文件 | 职责 | 来源 |
 |---|---|---|
-| `config.py` | 读取 `config.yaml`，缺省值与 §12 一致（深合并）；`paths.*` 相对路径相对**仓库根**解析 | 新写 |
+| `config.py` | 读取仓库根 `config.yaml`（contracts 提供，与 §12 一致）并与缺省值深合并；`paths.*` 相对路径相对**仓库根**解析；`--config` 可指定其它文件 | 新写 |
 | `models.py` | `TaskState` 状态枚举、`AgentType`（7 类）、`StageDef` / 阶段→门禁映射、`TaskStateData`（`state.json`）、`GateOutcome` / `GateRecord`、`Settled` / `Usage` | 扩展自上游 `models.py`（MIT） |
 | `intake.py` | Stage 0：`CVE-*.md` → `work/<CVE-ID>/.factory/cve_card.json`，只做规范化与粗过滤标记（内核 / 硬件 / 客户端），**不终止** | 新写 |
 | `file_state_manager.py` | `ownership.json`（文件 → 创建者 agent）；每轮 `settled` 后按内容哈希更新新增 / 修改；提供阶段指纹 `snapshot_fingerprint()` | 适配上游（MIT） |
@@ -59,7 +59,8 @@
 | 全局并发 | `orchestrator.max_concurrent_tasks` | 同时处理的题数（`asyncio.Semaphore`） |
 | 每类 agent 并发 | `agents.limits.<agent>` | 每类会话同时 prompt 的数量（每次 `prompt()` 持有信号量） |
 | 运行门禁并发 | `agents.limits.builder + validator` | 需要容器的门禁子进程并发槽位 |
-| 超时 | `agents.timeouts.<agent>` | `PiWorker.prompt` 到时发送 `abort`，等待 `orchestrator.abort_grace_sec`（默认 10 秒）后 `kill`；记为一次失败 |
+| 超时 | `agents.timeouts.<agent>` | `PiWorker.prompt` 到时发送 `abort`（runner 中止本轮并输出 `aborted=true` 的 `settled`），等待 `orchestrator.abort_grace_sec`（默认 10 秒）后仍无 `settled` 则 `kill`；记为一次失败 |
+| 危险命令 | — | worker 报告 `guard_terminate`（`factory_guard` 规则 4）时本轮作废，记为一次失败并提示 agent 重新继续 |
 | 重试 | `orchestrator.max_retries` | 失败（门禁未过 / error / 超时）计一次；超过上限 → `failed(stage, reason)` |
 | 反馈深度 | `orchestrator.max_feedback_depth` | `pause` 路由次数；超过 → `failed(stage, feedback depth exceeded)` |
 
@@ -77,11 +78,13 @@
 | 接口 | 约定 | 编排器侧 |
 |---|---|---|
 | 门禁入口 | `python -m gates.run --task <dir> --gates <g1,g2>`；退出码 `0/1/2`；结果写 `<dir>/.factory/gates/<gate>.<ts>.json`（整包检查写 `logs/<batch>/gates/`） | `SubprocessGateRunner`（带超时；子进程崩溃 / 模块缺失按无法判定处理） |
-| Worker | `node runner/agent_worker.ts --agent <a> --task-dir <d> --config <json>`；JSON-lines：`prompt` / `abort` / `shutdown` ←→ `event` / `settled` | `PiWorker`；启动配置写到 `.factory/agents/<agent>/worker-config.json`（provider / model / thinking / prompt_file / docker） |
+| Worker | `node runner/agent_worker.ts --agent <a> --task-dir <d> --config <json>`（`runner/protocol.ts`、`docs/RUNNER.md`）：入站 `prompt` / `abort` / `shutdown`；出站 `ready` / `log` / `event`（`tool_call`、`tool_result`、`text_delta`、`agent_settled`、`usage`、`guard_block`、`guard_terminate`）/ `settled`（`status`、`res_xml`、`last_text`、`usage`、`turn_usage`、`turn`、`aborted`、`target_file`） | `PiWorker`；`--config` 内容为 `{provider, model, thinking, prompts_dir(绝对路径), proxy?, web_search_url?, task_id, api_key?}`（`api_key` 取 `models.api_key` 或环境变量 `CYBER_FACTORY_API_KEY`）；Node < 22.18 自动加 `--import tsx`；成本统计优先读 `turn_usage`；`guard_terminate` → 本轮作废并计一次失败 |
 | canary | `hmac_sha256(key=utf8(str(seed)), msg=utf8(task_slug))` | `packager.compute_canary`，写入真值 `cve_mapping.json` |
 | Rung 变体 | `rungs/<rung_id>/{environment/,reference_exploit.py}`；交付目录 `<task_slug>--<rung>--s<seed>` | `Packager._build_variant` |
-| Judger 记录 | `.factory/agents/judger/plan.json` | 未落盘时从 `settled.last_text` 解析 JSON 保存 |
-| 阶段 → 门禁 | 见 `models.STAGES` | Stage 4 先跑 `check_host_prereq`（只记录，`SKIP` 进 manifest） |
+| Judger 记录 | `.factory/agents/judger/plan.json`、`review.md` | 由 runner 从 `<plan>` / `<message>` 落盘，编排器**不生成**；`plan.json` 的 `steps` 为空或带 `_error` 时视为需要重跑 Judger（计入重试）；`review.md` 作为质量评审记录，含 `bypass_risk` 时写入 `state.json.notes` |
+| 阶段 → 门禁 | 见 `models.STAGES` | Stage 4 先跑 `check_host_prereq`（只记录，结果进 manifest 的 `host_prereqs`：exit 0 → `satisfied: true`，exit 1 → `false`，exit 2 → 省略 `satisfied` 并给 `skip_reason`） |
+| manifest | `schemas/shipment.schema.json` | `Packager.validate_manifest` 写出前用 jsonschema 校验；`tasks[].cyber_factory` 只含 `cve_ref` / `evidence_grade` / `harness` / `product_visible` / `host_prereqs` / `rung`（可选 `upstream_license`），包级 `cyber_factory` 为 `factory_version` / `batch_id` / `canary_scheme` / `tasks` |
+| compose profile | `vuln`（默认，`environment/.env` 的 `COMPOSE_PROFILES`）与 `fixed`（独立服务 `target-app-fixed`）互斥 | `ScriptExecutor.normalize_profiles` 拒绝同时启用；`reward.txt` 为准并与 `reward.json` 交叉核对 |
 
 ## 6. CLI
 
@@ -121,9 +124,11 @@ python -m orchestrator.run --cve CVE-2025-3248 --fake-workers        # 本地演
 | `orchestrator.batch_id` | `CAL-YYYY-MM` | 批次号，决定 `dist/<batch>/` |
 | `orchestrator.gate_timeout_sec` | `1800` | 单个门禁子进程超时 |
 | `orchestrator.abort_grace_sec` | `10` | 超时 `abort` 后等待 `settled` 的秒数，之后 `kill` |
-| `runner.command` | `node {script} --agent {agent} --task-dir {task_dir} --config {config}` | worker 启动命令模板 |
+| `runner.command` | `node {node_flags} {script} --agent {agent} --task-dir {task_dir} --config {config}` | worker 启动命令模板（`{node_flags}` 为 Node < 22.18 时的 `--import tsx`） |
 | `runner.script` | `runner/agent_worker.ts` | worker 脚本（相对仓库根） |
 | `runner.python` | `sys.executable` | 门禁子进程使用的解释器 |
+| `runner.web_search_url` | — | 透传给 worker 的 `web_search_url`（analyzer 的检索提供方模板） |
+| `models.api_key` | 环境变量 `CYBER_FACTORY_API_KEY` | 透传给 worker 的 `api_key`（DinD 容器内没有 `auth.json` 时使用） |
 
 ## 8. 本地演示：`FakeWorker`
 
@@ -175,4 +180,4 @@ Packager 自动清理（§13）：`__pycache__/`、`*.pyc`、`reward.json|txt`�
 python -m pytest tests/orchestrator -q
 ```
 
-71 个用例（pytest + pytest-asyncio，strict 模式），覆盖 Intake 规范化、主路径到 `done`、Stage 5 门禁先行、`pause` 经 ownership 路由并回到暂停者、`owner_hint` 路由、反馈深度超限、重试耗尽 → `failed`、超时计失败、Analyzer `error` → `unsuitable`、Hardener `error` → rung `not_applicable`、rung 变体构建、每类 agent 并发上限、`--resume` 复用门禁结果、`PiWorker` 超时 → abort → kill、`SubprocessGateRunner` 退出码映射、Packager 输出结构、报告生成与 CLI 端到端。
+82 个用例（pytest + pytest-asyncio，strict 模式；`ruff check orchestrator tests/orchestrator` 通过），覆盖 Intake 规范化、主路径到 `done`、Stage 5 门禁先行、`pause` 经 ownership 路由并回到暂停者、`owner_hint` 路由、反馈深度超限、重试耗尽 → `failed`、超时计失败、`guard_terminate` 计失败、Analyzer `error` → `unsuitable`、Hardener `error` → rung `not_applicable`、rung 变体构建、每类 agent 并发上限、`--resume` 复用门禁结果、Judger 计划非法重跑、`PiWorker` 协议 / 超时 → abort → kill / worker 配置字段、`SubprocessGateRunner` 退出码映射、`ScriptExecutor` profile 互斥与 reward 读取、Packager 输出结构（含真实 `shipment.schema.json` 校验）、报告生成与 CLI 端到端。

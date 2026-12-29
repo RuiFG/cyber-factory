@@ -21,11 +21,16 @@ import asyncio
 import logging
 import sys
 from pathlib import Path
-from typing import Optional
 
 from .config import load_config
 from .intake import discover_cve_files, resolve_cve_input
-from .report import export_transcripts, format_task_table, list_tasks, setup_logging, write_report_md
+from .report import (
+    export_transcripts,
+    format_task_table,
+    list_tasks,
+    setup_logging,
+    write_report_md,
+)
 
 logger = logging.getLogger("orchestrator.run")
 
@@ -109,14 +114,14 @@ async def _run(args: argparse.Namespace) -> int:
     return 1 if failed else 0
 
 
-def _current_log_file() -> Optional[Path]:
+def _current_log_file() -> Path | None:
     for h in logging.getLogger().handlers:
         if isinstance(h, logging.FileHandler):
             return Path(h.baseFilename)
     return None
 
 
-def main(argv: Optional[list[str]] = None) -> int:
+def main(argv: list[str] | None = None) -> int:
     for stream in (sys.stdout, sys.stderr):
         if hasattr(stream, "reconfigure"):
             try:

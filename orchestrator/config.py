@@ -275,7 +275,7 @@ def load_config(path: str | Path | None = None, *, repo_root: Path | None = None
     if path is not None:
         source = Path(path)
         if source.exists():
-            with open(source, "r", encoding="utf-8") as fh:
+            with open(source, encoding="utf-8") as fh:
                 loaded = yaml.safe_load(fh) or {}
             if not isinstance(loaded, dict):
                 raise ValueError(f"配置文件顶层必须是映射: {source}")

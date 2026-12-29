@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any
 
 import pytest
 
@@ -19,7 +19,7 @@ class FakeRunner:
         self.files = files or {}
         self.commands: list[list[str]] = []
 
-    async def run(self, cmd: list[str], cwd: Optional[Path] = None, timeout: Optional[float] = None, env: Optional[dict[str, str]] = None, label: str = "") -> dict[str, Any]:
+    async def run(self, cmd: list[str], cwd: Path | None = None, timeout: float | None = None, env: dict[str, str] | None = None, label: str = "") -> dict[str, Any]:
         self.commands.append(cmd)
         if cmd[:1] == ["docker"] and "cat" in cmd:
             path = cmd[-1]

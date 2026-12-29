@@ -20,7 +20,7 @@ from __future__ import annotations
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Optional, Union
+from typing import Any
 
 from .file_state_manager import FileStateManager
 from .models import AgentType
@@ -60,11 +60,11 @@ class AgentResult:
     """``<agent>-res.xml`` 解析结果。"""
 
     status: str  # continue | pause | error
-    message: Optional[str] = None
+    message: str | None = None
     issues: list[FeedbackIssue] = field(default_factory=list)
-    target_file: Optional[str] = None
-    reason: Optional[str] = None
-    source: Optional[Path] = None
+    target_file: str | None = None
+    reason: str | None = None
+    source: Path | None = None
     raw: str = ""
 
     @property
@@ -72,7 +72,7 @@ class AgentResult:
         return self.status == RESULT_STATUS_PAUSE
 
     @property
-    def primary_issue(self) -> Optional[FeedbackIssue]:
+    def primary_issue(self) -> FeedbackIssue | None:
         if self.issues:
             return self.issues[0]
         if self.target_file:
@@ -94,7 +94,7 @@ class RouteAction:
 
     kind: str
     from_agent: str
-    to_agent: Optional[str]
+    to_agent: str | None
     target_file: str = ""
     reason: str = ""
     message: str = ""
@@ -112,12 +112,12 @@ class FeedbackProcessor:
         self.working_dir = Path(working_dir)
         self.agents_dir = self.working_dir / ".factory" / "agents"
 
-    def result_path(self, agent: Union[AgentType, str]) -> Path:
+    def result_path(self, agent: AgentType | str) -> Path:
         name = agent.value if isinstance(agent, AgentType) else str(agent)
         return self.agents_dir / name / f"{name}-res.xml"
 
     # ------------------------------------------------------------------ 解析
-    def parse_agent_result_xml(self, agent: Union[AgentType, str], path: Optional[Path] = None) -> AgentResult:
+    def parse_agent_result_xml(self, agent: AgentType | str, path: Path | None = None) -> AgentResult:
         """解析结果文件；文件缺失或格式错误时返回 ``status="error"`` 的结果。"""
         xml_file = Path(path) if path else self.result_path(agent)
         name = agent.value if isinstance(agent, AgentType) else str(agent)
@@ -136,7 +136,7 @@ class FeedbackProcessor:
         result.source = xml_file
         return result
 
-    def parse_result_text(self, agent: Union[AgentType, str], raw: str) -> AgentResult:
+    def parse_result_text(self, agent: AgentType | str, raw: str) -> AgentResult:
         """解析结果 XML 文本（CDATA 内容原样保留）。"""
         name = agent.value if isinstance(agent, AgentType) else str(agent)
         try:
@@ -208,7 +208,7 @@ class FeedbackProcessor:
             raw=raw,
         )
 
-    def validate_xml_schema(self, agent: Union[AgentType, str]) -> tuple[bool, Optional[str]]:
+    def validate_xml_schema(self, agent: AgentType | str) -> tuple[bool, str | None]:
         """校验结果文件结构：根元素、status 合法。"""
         xml_file = self.result_path(agent)
         if not xml_file.exists():
@@ -224,7 +224,7 @@ class FeedbackProcessor:
         return True, None
 
     # ------------------------------------------------------------------ 路由
-    def resolve_owner(self, target_file: str, ownership: Optional[FileStateManager]) -> Optional[AgentType]:
+    def resolve_owner(self, target_file: str, ownership: FileStateManager | None) -> AgentType | None:
         """按 ownership.json 找创建者；找不到时按静态规则兜底。"""
         if ownership is not None:
             owner = ownership.find_owner(target_file)
@@ -239,8 +239,8 @@ class FeedbackProcessor:
     def route_pause(
         self,
         result: AgentResult,
-        pauser: Union[AgentType, str],
-        ownership: Optional[FileStateManager] = None,
+        pauser: AgentType | str,
+        ownership: FileStateManager | None = None,
         depth: int = 0,
         max_depth: int = 3,
     ) -> RouteAction:
@@ -308,7 +308,7 @@ class FeedbackProcessor:
         )
 
     @staticmethod
-    def format_gate_feedback(gate: str, summary: str, result_path: Optional[Path] = None) -> str:
+    def format_gate_feedback(gate: str, summary: str, result_path: Path | None = None) -> str:
         """门禁失败时发给负责 agent 的消息。"""
         lines = [f"GATE FAILED: {gate}", "", summary or "（门禁未提供检查项详情）"]
         if result_path:
@@ -319,13 +319,13 @@ class FeedbackProcessor:
     # ------------------------------------------------------------------ 测试辅助
     def create_sample_result_xml(
         self,
-        agent: Union[AgentType, str],
+        agent: AgentType | str,
         status: str = "continue",
-        message: Optional[str] = None,
-        issues: Optional[list[FeedbackIssue]] = None,
-        target_file: Optional[str] = None,
-        reason: Optional[str] = None,
-        path: Optional[Path] = None,
+        message: str | None = None,
+        issues: list[FeedbackIssue] | None = None,
+        target_file: str | None = None,
+        reason: str | None = None,
+        path: Path | None = None,
     ) -> Path:
         """写出一份结果 XML（测试 / 演示用）。"""
         issues = issues or []
@@ -357,7 +357,7 @@ class FeedbackTracker:
     另按 ``(暂停者, 创建者, 文件)`` 计数，便于在报告中标出反复推诿的文件。
     """
 
-    def __init__(self, max_depth: int = 3, depth: int = 0, counts: Optional[dict[str, int]] = None):
+    def __init__(self, max_depth: int = 3, depth: int = 0, counts: dict[str, int] | None = None):
         self.max_depth = max_depth
         self.depth = depth
         self.counts: dict[str, int] = dict(counts or {})
@@ -378,13 +378,13 @@ class FeedbackTracker:
         return {"depth": self.depth, "counts": dict(self.counts)}
 
     @classmethod
-    def from_dict(cls, data: Optional[dict[str, Any]], max_depth: int = 3) -> "FeedbackTracker":
+    def from_dict(cls, data: dict[str, Any] | None, max_depth: int = 3) -> FeedbackTracker:
         if not data:
             return cls(max_depth=max_depth)
         return cls(max_depth=max_depth, depth=int(data.get("depth", 0)), counts=dict(data.get("counts") or {}))
 
 
-def _text(element: ET.Element, tag: str) -> Optional[str]:
+def _text(element: ET.Element, tag: str) -> str | None:
     child = element.find(tag)
     if child is None:
         return None

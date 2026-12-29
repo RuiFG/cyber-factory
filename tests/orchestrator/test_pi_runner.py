@@ -13,7 +13,6 @@ from orchestrator.config import Config
 from orchestrator.models import AgentType, Settled, Usage
 from orchestrator.pi_runner import FakeWorker, PiWorker, normalize_settled
 
-
 # 假 worker：按 JSON-lines 协议工作。prompt 文本含 "hang" 时永久挂起；
 # 含 "abortable" 时挂起但收到 abort 会结束；否则立刻 settled。
 FAKE_WORKER = textwrap.dedent(
@@ -34,9 +33,13 @@ FAKE_WORKER = textwrap.dedent(
             if "hang" in last_text or "abortable" in last_text:
                 hang = True
                 continue
+            print(json.dumps({"type": "event", "kind": "guard_block", "tool": "bash", "reason": "pip install blocked"}), flush=True)
+            print(json.dumps({"type": "ready", "agent": "builder", "pid": 1, "model": "magpie/glm-5.4", "tools": ["read"]}), flush=True)
+            print(json.dumps({"type": "log", "level": "warn", "message": "hello from worker"}), flush=True)
             print(json.dumps({"type": "settled", "status": "continue", "res_xml": ".factory/agents/builder/builder-res.xml",
-                              "last_text": "ok: " + last_text[:20],
-                              "usage": {"input_tokens": 100, "output_tokens": 50, "total_tokens": 150}}), flush=True)
+                              "last_text": "ok: " + last_text[:20], "turn": 1, "aborted": False,
+                              "usage": {"input": 100, "output": 50, "cacheRead": 0, "cacheWrite": 0, "total": 150, "cost": 0.01},
+                              "turn_usage": {"input": 100, "output": 50, "cacheRead": 10, "cacheWrite": 0, "total": 150, "cost": 0.01}}), flush=True)
         elif t == "abort":
             if hang and "abortable" in last_text:
                 print(json.dumps({"type": "settled", "status": "continue", "last_text": "aborted"}), flush=True)
@@ -69,13 +72,19 @@ async def test_prompt_returns_settled_and_accumulates_usage(config: Config, tmp_
     assert w.alive and w.pid
     assert w.worker_config_path.exists()
     cfg = json.loads(w.worker_config_path.read_text(encoding="utf-8"))
-    assert cfg["agent"] == "builder" and cfg["model"] == "glm-5.4" and cfg["docker"] is True
+    # 字段与 runner/agent_worker.ts loadConfig() 一致
+    assert set(cfg) == {"provider", "model", "thinking", "prompts_dir", "task_id"}
+    assert cfg["provider"] == "magpie" and cfg["model"] == "glm-5.4" and cfg["thinking"] == "medium"
+    assert Path(cfg["prompts_dir"]).is_absolute() and cfg["task_id"] == "task"
     s = await w.prompt("do the thing")
     assert s.status == "continue" and s.ok
     assert s.res_xml == tmp_path / "task" / ".factory" / "agents" / "builder" / "builder-res.xml"
-    assert s.usage["total_tokens"] == 150
-    assert w.usage.total_tokens == 162  # settled.usage(150) + usage 事件(12)
-    assert w.usage.prompt_count == 2
+    assert s.usage["total"] == 150 and s.turn == 1 and s.aborted is False
+    assert s.session_usage["total"] == 150
+    # 成本以 settled.turn_usage 为准：usage 事件不重复累计
+    assert w.usage.total_tokens == 150 and w.usage.prompt_count == 1 and w.usage.cost == pytest.approx(0.01)
+    assert w.usage.cache_read_tokens == 10
+    assert w.ready and w.ready_info["model"] == "magpie/glm-5.4" and w.guard_blocks == 1
     await w.shutdown()
     assert not w.alive
 

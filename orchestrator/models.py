@@ -14,10 +14,10 @@ from __future__ import annotations
 import json
 import logging
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
-from enum import Enum
+from datetime import UTC, datetime
+from enum import StrEnum
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any
 
 logger = logging.getLogger(__name__)
 
@@ -25,13 +25,13 @@ STATE_FILE = ".factory/state.json"
 
 def utc_now_iso() -> str:
     """ISO-8601 UTC 时间戳（秒精度）。"""
-    return datetime.now(timezone.utc).replace(microsecond=0).isoformat()
+    return datetime.now(UTC).replace(microsecond=0).isoformat()
 
 # =============================================================================
 # Agent 与阶段
 # =============================================================================
 
-class AgentType(str, Enum):
+class AgentType(StrEnum):
     """七类 agent 会话（ARCHITECTURE.md §7）。名称与 ``agents/<name>.md`` 一致。"""
 
     ANALYZER = "analyzer"
@@ -42,15 +42,12 @@ class AgentType(str, Enum):
     HARDENER = "hardener"
     JUDGER = "judger"
 
-    def __str__(self) -> str:  # pragma: no cover - 简单转发
-        return self.value
-
 # 拥有 Docker 权限的会话（§4 要点）
 DOCKER_AGENTS: frozenset[AgentType] = frozenset(
     {AgentType.BUILDER, AgentType.VALIDATOR, AgentType.HARDENER}
 )
 
-class TaskState(str, Enum):
+class TaskState(StrEnum):
     """§6.3 主流程状态。``unsuitable`` / ``failed`` 为提前终止态，``done`` 为成功终态。"""
 
     INTAKE = "intake"
@@ -96,7 +93,7 @@ class StageDef:
     """
     number: int
     name: str
-    agent: Optional[AgentType]
+    agent: AgentType | None
     from_state: TaskState
     to_state: TaskState
     gates: tuple[str, ...]
@@ -169,7 +166,7 @@ RUNTIME_GATES: frozenset[str] = frozenset(
      "check_rung_delta", "check_instruction_solvable", "check_package_ready"}
 )
 
-def stage_for_state(state: TaskState) -> Optional[StageDef]:
+def stage_for_state(state: TaskState) -> StageDef | None:
     """处于状态 ``state`` 时接下来要执行的课程阶段（``done`` 及终止态返回 ``None``）。"""
     for s in STAGES:
         if s.number > 0 and s.from_state is state:
@@ -182,33 +179,48 @@ def stage_for_state(state: TaskState) -> Optional[StageDef]:
 
 @dataclass
 class Usage:
-    """单个会话的 token 与耗时累计（来自 ``usage`` 事件）。"""
+    """单个会话的 token / 费用 / 耗时累计。
+
+    来源为每轮 ``settled.turn_usage``（runner：``{input, output, cacheRead, cacheWrite, total, cost}``），
+    也兼容 ``input_tokens`` / ``prompt_tokens`` 等命名。
+    """
 
     input_tokens: int = 0
     output_tokens: int = 0
     total_tokens: int = 0
+    cache_read_tokens: int = 0
+    cache_write_tokens: int = 0
+    cost: float = 0.0
     prompt_count: int = 0
     duration_sec: float = 0.0
 
     def add(self, usage: dict[str, Any] | None) -> None:
-        """合并一条 ``usage`` 记录；兼容 ``prompt_tokens`` / ``completion_tokens`` 命名。"""
+        """合并一条 ``usage`` 记录。"""
         if not usage:
             return
-        inp = _first_int(usage, "input_tokens", "prompt_tokens", "input")
-        out = _first_int(usage, "output_tokens", "completion_tokens", "output")
-        total = _first_int(usage, "total_tokens", "total")
+        inp = _first_int(usage, "input", "input_tokens", "prompt_tokens")
+        out = _first_int(usage, "output", "output_tokens", "completion_tokens")
+        total = _first_int(usage, "total", "total_tokens")
         self.input_tokens += inp
         self.output_tokens += out
         self.total_tokens += total if total else (inp + out)
+        self.cache_read_tokens += _first_int(usage, "cacheRead", "cache_read_input_tokens")
+        self.cache_write_tokens += _first_int(usage, "cacheWrite", "cache_creation_input_tokens")
+        cost = usage.get("cost")
+        if isinstance(cost, (int, float)) and not isinstance(cost, bool):
+            self.cost += float(cost)
         self.prompt_count += 1
         dur = usage.get("duration_sec") or usage.get("duration_ms")
         if dur is not None:
             self.duration_sec += float(dur) / 1000.0 if "duration_ms" in usage and "duration_sec" not in usage else float(dur)
 
-    def merge(self, other: "Usage") -> None:
+    def merge(self, other: Usage) -> None:
         self.input_tokens += other.input_tokens
         self.output_tokens += other.output_tokens
         self.total_tokens += other.total_tokens
+        self.cache_read_tokens += other.cache_read_tokens
+        self.cache_write_tokens += other.cache_write_tokens
+        self.cost += other.cost
         self.prompt_count += other.prompt_count
         self.duration_sec += other.duration_sec
 
@@ -217,17 +229,23 @@ class Usage:
             "input_tokens": self.input_tokens,
             "output_tokens": self.output_tokens,
             "total_tokens": self.total_tokens,
+            "cache_read_tokens": self.cache_read_tokens,
+            "cache_write_tokens": self.cache_write_tokens,
+            "cost": round(self.cost, 6),
             "prompt_count": self.prompt_count,
             "duration_sec": round(self.duration_sec, 3),
         }
 
     @classmethod
-    def from_dict(cls, data: dict[str, Any] | None) -> "Usage":
+    def from_dict(cls, data: dict[str, Any] | None) -> Usage:
         u = cls()
         if data:
             u.input_tokens = int(data.get("input_tokens", 0))
             u.output_tokens = int(data.get("output_tokens", 0))
             u.total_tokens = int(data.get("total_tokens", u.input_tokens + u.output_tokens))
+            u.cache_read_tokens = int(data.get("cache_read_tokens", 0))
+            u.cache_write_tokens = int(data.get("cache_write_tokens", 0))
+            u.cost = float(data.get("cost", 0.0))
             u.prompt_count = int(data.get("prompt_count", 0))
             u.duration_sec = float(data.get("duration_sec", 0.0))
         return u
@@ -247,14 +265,18 @@ class Settled:
     """
     status: str
     agent: str = ""
-    res_xml: Optional[Path] = None
+    res_xml: Path | None = None
     last_text: str = ""
     usage: dict[str, Any] = field(default_factory=dict)
     timed_out: bool = False
-    error: Optional[str] = None
+    error: str | None = None
     duration_sec: float = 0.0
-    target_file: Optional[str] = None  # pause 时的目标文件（可从 res_xml 补齐）
-    reason: Optional[str] = None  # pause 原因
+    target_file: str | None = None  # pause 时的目标文件（可从 res_xml 补齐）
+    reason: str | None = None  # pause 原因
+    turn: int = 0  # 第几轮 prompt（从 1 开始）
+    aborted: bool = False  # 本轮因 abort 结束
+    guard_terminated: bool = False  # 本轮收到 guard_terminate（危险命令）
+    session_usage: dict[str, Any] | None = None  # runner 的会话累计用量（只记录，不重复累计）
 
     @property
     def ok(self) -> bool:
@@ -271,8 +293,8 @@ class GateOutcome:
 
     gate: str
     exit_code: int
-    result_path: Optional[Path] = None
-    result: Optional[dict[str, Any]] = None
+    result_path: Path | None = None
+    result: dict[str, Any] | None = None
     stdout: str = ""
     stderr: str = ""
     from_cache: bool = False
@@ -292,7 +314,7 @@ class GateOutcome:
         return self.exit_code == 1
 
     @property
-    def owner_hint(self) -> Optional[str]:
+    def owner_hint(self) -> str | None:
         if self.result and isinstance(self.result.get("owner_hint"), str):
             return self.result["owner_hint"] or None
         return None
@@ -343,11 +365,11 @@ class GateRecord:
     ok: bool
     at: str
     attempts: int = 1
-    first_pass_at: Optional[str] = None
-    result_path: Optional[str] = None
-    fingerprint: Optional[str] = None
-    owner_hint: Optional[str] = None
-    stage: Optional[str] = None
+    first_pass_at: str | None = None
+    result_path: str | None = None
+    fingerprint: str | None = None
+    owner_hint: str | None = None
+    stage: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -364,7 +386,7 @@ class GateRecord:
         }
 
     @classmethod
-    def from_dict(cls, d: dict[str, Any]) -> "GateRecord":
+    def from_dict(cls, d: dict[str, Any]) -> GateRecord:
         return cls(
             gate=str(d.get("gate", "")),
             exit_code=int(d.get("exit_code", -1)),
@@ -386,7 +408,7 @@ class GateRecord:
 class HistoryEntry:
     from_state: str
     to_state: str
-    gate: Optional[str] = None
+    gate: str | None = None
     at: str = field(default_factory=utc_now_iso)
     note: str = ""
 
@@ -405,7 +427,7 @@ class Termination:
 
     kind: str  # "unsuitable" | "failed"
     reason: str
-    stage: Optional[str] = None
+    stage: str | None = None
     at: str = field(default_factory=utc_now_iso)
 
     def describe(self) -> str:
@@ -433,14 +455,14 @@ class TaskStateData:
     models: dict[str, dict[str, Any]] = field(default_factory=dict)
     usage: dict[str, Usage] = field(default_factory=dict)
     rungs: dict[str, str] = field(default_factory=dict)  # rung → pending | built | not_applicable
-    termination: Optional[Termination] = None
+    termination: Termination | None = None
     started_at: str = field(default_factory=utc_now_iso)
-    completed_at: Optional[str] = None
+    completed_at: str | None = None
     updated_at: str = field(default_factory=utc_now_iso)
     notes: list[str] = field(default_factory=list)
 
     # ------------------------------------------------------------- 状态操作
-    def transition(self, to: TaskState, gate: Optional[str] = None, note: str = "") -> None:
+    def transition(self, to: TaskState, gate: str | None = None, note: str = "") -> None:
         """记录一次状态迁移并写入 history。"""
         self.history.append(HistoryEntry(self.state.value, to.value, gate=gate, note=note))
         self.state = to
@@ -470,7 +492,7 @@ class TaskStateData:
             total.merge(u)
         return total
 
-    def set_gate_record(self, gate: str, outcome: GateOutcome, stage: Optional[str]) -> GateRecord:
+    def set_gate_record(self, gate: str, outcome: GateOutcome, stage: str | None) -> GateRecord:
         prev = self.gate_results.get(gate)
         rec = GateRecord(
             gate=gate,
@@ -517,7 +539,7 @@ class TaskStateData:
         }
 
     @classmethod
-    def from_dict(cls, d: dict[str, Any]) -> "TaskStateData":
+    def from_dict(cls, d: dict[str, Any]) -> TaskStateData:
         try:
             state = TaskState(str(d.get("state", "intake")))
         except ValueError:
@@ -557,12 +579,12 @@ class TaskStateData:
         return path
 
     @classmethod
-    def load(cls, task_dir: Path) -> Optional["TaskStateData"]:
+    def load(cls, task_dir: Path) -> TaskStateData | None:
         path = Path(task_dir) / STATE_FILE
         if not path.exists():
             return None
         try:
-            with open(path, "r", encoding="utf-8") as fh:
+            with open(path, encoding="utf-8") as fh:
                 return cls.from_dict(json.load(fh))
         except (OSError, json.JSONDecodeError, TypeError, ValueError) as exc:
             logger.warning("读取 state.json 失败 %s: %s", path, exc)

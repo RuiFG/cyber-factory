@@ -5,16 +5,17 @@ from __future__ import annotations
 import logging
 import shutil
 import sys
+from collections.abc import Iterable
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Iterable, Optional
+from typing import Any
 
 from .config import Config
 from .intake import discover_cve_files, work_dir_for
 from .models import TaskStateData
 
 
-def setup_logging(config: Config, *, verbose: bool = False, log_path: Optional[Path] = None) -> Path:
+def setup_logging(config: Config, *, verbose: bool = False, log_path: Path | None = None) -> Path:
     """配置根 logger：控制台 + ``logs/orchestrator_<ts>.log``（返回日志路径）。"""
     level = logging.DEBUG if verbose else getattr(logging, str(config.get("logging.level", "INFO")).upper(), logging.INFO)
     logs_dir = config.logs_dir
@@ -47,7 +48,7 @@ def write_report_md(
     results: Iterable[Any],
     log_path: Path,
     *,
-    config: Optional[Config] = None,
+    config: Config | None = None,
     phase: str = "full",
     mode: str = "run",
     batch_id: str = "",
@@ -140,7 +141,7 @@ def export_transcripts(results: Iterable[Any], dest: Path) -> list[Path]:
     return copied
 
 
-def list_tasks(config: Config, input_dir: Optional[Path] = None) -> list[dict[str, Any]]:
+def list_tasks(config: Config, input_dir: Path | None = None) -> list[dict[str, Any]]:
     """列出可处理的 CVE 及其状态（读 ``work/<CVE-ID>/.factory/state.json``）。"""
     rows: list[dict[str, Any]] = []
     for md in discover_cve_files(input_dir or config.input_dir):
