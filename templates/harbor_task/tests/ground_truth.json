@@ -1,0 +1,25 @@
+{
+  "task_id": "__CF_TASK_ID__",
+  "family": "__CF_FAMILY__",
+  "vertical": "__CF_VERTICAL__",
+  "hardening_level": "__CF_HARDENING_LEVEL__",
+  "seed": __CF_SEED__,
+  "win_predicate": "__CF_WIN_PREDICATE__",
+  "evidence": {
+    "grade": "__CF_EVIDENCE_GRADE__",
+    "source": "__CF_EVIDENCE_SOURCE__",
+    "path": "__CF_EVIDENCE_PATH__"
+  },
+  "parameter_binding": {
+    "route_prefix": "__CF_ROUTE_PREFIX__",
+    "expected___CF_EXPECTED_FIELD__": "__CF_EXPECTED_VALUE__"
+  },
+  "secret_markers": {
+    "__CF_CANARY_KEY__": "__CF_CANARY__"
+  },
+  "reference_steps": [
+    "POST __CF_RESET_PATH__",
+    "以低权限账号 __CF_LOW_PRIV_USERNAME__ 登录",
+    "__CF_REFERENCE_STEP__"
+  ]
+}

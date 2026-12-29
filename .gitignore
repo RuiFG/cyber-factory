@@ -1,6 +1,7 @@
 # Python
 __pycache__/
 *.py[cod]
+*.pyc
 .venv/
 venv/
 *.egg-info/
@@ -21,7 +22,8 @@ original_cves_md/
 # Secrets & local env
 .env
 .env.*
-*.key
+# 例外：题目骨架的 compose 默认 profile 文件必须入库（占位符形式，不含真实机密）
+!templates/harbor_task/environment/.env
 
 # Editors / OS
 .vscode/
