@@ -247,13 +247,49 @@ export function stripHeredocBodies(command: string): string {
   return out.join("\n");
 }
 
-/** 取出 `-c '<脚本>'` 形式的内嵌脚本；无则返回 null。 */
+const SHELL_COMMANDS = new Set(["bash", "sh", "zsh", "dash", "powershell", "pwsh"]);
+
+/** 取出 `-c '<脚本>'` 形式的内嵌 shell 脚本（或 `eval '<脚本>'`）；无则返回 null。 */
 export function inlineScriptOf(segment: BashSegment): string | null {
   const { words, commandIndex } = segment;
-  if (!["bash", "sh", "zsh", "dash", "powershell", "pwsh"].includes(segment.command)) return null;
+  if (segment.command === "eval") return words[commandIndex + 1] ?? null;
+  if (!SHELL_COMMANDS.has(segment.command)) return null;
   for (let i = commandIndex + 1; i < words.length; i++) {
     if (words[i] === "-c") return words[i + 1] ?? null;
     if (words[i].startsWith("-c") && words[i].length > 2) return words[i].slice(2);
+  }
+  return null;
+}
+
+/** 解释器命令 → 承载内嵌代码的参数。 */
+const CODE_FLAGS: Readonly<Record<string, readonly string[]>> = {
+  python: ["-c"],
+  perl: ["-e"],
+  ruby: ["-e"],
+  php: ["-r", "-e"],
+  node: ["-e", "-p", "--eval", "--print"],
+  bun: ["-e", "-p", "--eval", "--print"],
+};
+
+export interface InlineCode {
+  /** shell：可再按命令行切分；code：解释器代码，只能按路径片段扫描。 */
+  lang: "shell" | "code";
+  text: string;
+}
+
+/** 取出片段中的内嵌代码：`bash -c` / `eval` 为 shell，`python -c` / `perl -e` / `node -e` 等为 code；无则 null。 */
+export function inlineCodeOf(segment: BashSegment): InlineCode | null {
+  const shell = inlineScriptOf(segment);
+  if (shell !== null) return { lang: "shell", text: shell };
+  const command = /^python(\d+(\.\d+)?)?$/.test(segment.command) ? "python" : segment.command;
+  const flags = CODE_FLAGS[command];
+  if (!flags) return null;
+  const { words, commandIndex } = segment;
+  for (let i = commandIndex + 1; i < words.length; i++) {
+    const w = words[i];
+    if (flags.includes(w)) return { lang: "code", text: words[i + 1] ?? "" };
+    const glued = flags.find((f) => w.startsWith(f) && w.length > f.length);
+    if (glued) return { lang: "code", text: w.slice(glued.length) };
   }
   return null;
 }

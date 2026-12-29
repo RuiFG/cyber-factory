@@ -240,7 +240,7 @@ test("规则4 危险命令：rm -rf /、fork bomb、关机（含 && | ; $(...) �
 test("规则4 危险命令：放行普通命令", () => {
   for (const cmd of [
     "rm -rf ./environment/target-app/.cache",
-    "rm -rf /app/node_modules",
+    `docker compose -p ${TASK_ID} exec app rm -rf /app/node_modules`,
     "docker rm cf-89-quill--base--s20260101-app",
     "docker stop cf-89-quill--base--s20260101-app",
     "docker ps",

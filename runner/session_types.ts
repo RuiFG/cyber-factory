@@ -21,8 +21,10 @@ export interface WorkerConfig {
   web_search_url?: string;
   /** 可选：覆盖 task_id（默认取 task-dir 目录名），用于 docker 作用域校验。 */
   task_id?: string;
-  /** 可选：直接注入 provider 的 API key（DinD 容器内没有 auth.json 时使用）。 */
+  /** 可选：直接注入 provider 的 API key。缺省时回退读取环境变量 CYBER_FACTORY_API_KEY（推荐，凭据不落盘）。 */
   api_key?: string;
+  /** 可选：factory_guard 规则 3（bash 中位于 task-dir 之外的绝对路径）额外放行的目录（绝对路径）。 */
+  allowed_outside_paths?: string[];
 }
 
 /** transcript.jsonl 的一行。 */
