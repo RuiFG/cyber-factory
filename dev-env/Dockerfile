@@ -75,15 +75,17 @@ COPY --from=docker-bin \
      /usr/local/bin/
 COPY --from=docker-bin /usr/local/libexec/docker/cli-plugins /usr/local/libexec/docker/cli-plugins
 
-# pi SDK（全局安装，提供 `pi` CLI 便于核对版本 / 调试 provider；worker 本身从 /factory/runner/node_modules 加载 SDK，
-# 该目录是 docker-compose.yaml 挂入的命名卷，需要在容器内执行一次 npm ci）
+# pi SDK（全局安装，提供 `pi` CLI 便于核对版本 / 调试 provider；worker 本身从 /opt/runner/node_modules 加载 SDK，
+# 该目录是 docker-compose.yaml 挂入的命名卷，由容器入口的 dev-env-sync-runner.sh 在卷为空时执行一次 npm ci）
 RUN npm install -g --no-audit --no-fund "@earendil-works/pi-coding-agent@${PI_VERSION}" \
     && pi --version
 
 # 入口脚本：先拉起容器内的 dockerd，再执行 CMD
 COPY entrypoint.sh /usr/local/bin/dev-env-entrypoint.sh
-RUN chmod +x /usr/local/bin/dev-env-entrypoint.sh \
-    && mkdir -p /factory /var/lib/docker /root/.pi/agent \
+# runner 源码同步脚本：/factory/runner（只读挂载）→ /opt/runner（依赖卷挂在 /opt/runner/node_modules）
+COPY sync-runner.sh /usr/local/bin/dev-env-sync-runner.sh
+RUN chmod +x /usr/local/bin/dev-env-entrypoint.sh /usr/local/bin/dev-env-sync-runner.sh \
+    && mkdir -p /factory /opt/runner /var/lib/docker /root/.pi/agent \
     && node --version && python3 --version && docker --version && docker compose version
 
 # docker-init（tini）：作为 PID 1 负责回收僵尸进程并转发信号

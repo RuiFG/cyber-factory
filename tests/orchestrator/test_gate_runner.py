@@ -9,7 +9,7 @@ from pathlib import Path
 
 import pytest
 
-from orchestrator.config import load_config
+from orchestrator.config import Config, load_config
 from orchestrator.gates import (
     EXIT_FAIL,
     EXIT_PASS,
@@ -57,6 +57,13 @@ FAKE_GATES_RUN = textwrap.dedent(
 )
 
 
+def host_config(root: Path) -> Config:
+    """宿主形态的配置：本文件验证宿主子进程的行为，固定 docker.mode=host（混合形态见 test_dind.py）。"""
+    cfg = load_config(None, repo_root=root)
+    cfg.data["docker"]["mode"] = "host"
+    return cfg
+
+
 @pytest.fixture
 def repo(tmp_path: Path) -> Path:
     """临时"仓库"：含假 gates 包。"""
@@ -67,7 +74,7 @@ def repo(tmp_path: Path) -> Path:
 
 
 def make_runner(repo: Path, spec: str, no_result: bool = False, timeout: float = 30.0) -> SubprocessGateRunner:
-    cfg = load_config(None, repo_root=repo)
+    cfg = host_config(repo)
     cfg.data["runner"]["python"] = sys.executable
     env = {"FAKE_GATE_SPEC": spec}
     if no_result:
@@ -111,7 +118,7 @@ async def test_timeout_is_undetermined_and_killed(repo: Path):
 
 @pytest.mark.asyncio
 async def test_missing_module_is_undetermined_not_defect(tmp_path: Path):
-    cfg = load_config(None, repo_root=tmp_path)  # 没有 gates 包
+    cfg = host_config(tmp_path)  # 没有 gates 包
     cfg.data["runner"]["python"] = sys.executable
     out = await SubprocessGateRunner(cfg, cwd=tmp_path, timeout=30).run(tmp_path, "check_research")
     assert out.exit_code == EXIT_UNDETERMINED and not out.ok
@@ -121,7 +128,7 @@ async def test_missing_module_is_undetermined_not_defect(tmp_path: Path):
 async def test_package_ready_results_are_read_from_logs_dir(repo: Path):
     batch = repo / "dist" / "CAL-X"
     (batch / "tasks" / "t").mkdir(parents=True)
-    cfg = load_config(None, repo_root=repo)
+    cfg = host_config(repo)
     cfg.data["runner"]["python"] = sys.executable
     import os
 
@@ -143,7 +150,7 @@ async def test_packaged_single_task_results_are_read_from_logs_batch_task_dir(re
     batch = repo / "dist" / "CAL-Y"
     task = batch / "tasks" / "cf-1--base--s7"
     task.mkdir(parents=True)
-    cfg = load_config(None, repo_root=repo)
+    cfg = host_config(repo)
     cfg.data["runner"]["python"] = sys.executable
     import os
 
@@ -165,7 +172,7 @@ async def test_same_second_rewrite_of_result_file_is_detected(repo: Path):
     """真实门禁的时间戳只有秒级精度：同一秒内重写同名文件（退出码变化）必须被识别为新结果，而不是被当成"未重写"。"""
     task = repo / "task-same-second"
     task.mkdir()
-    cfg = load_config(None, repo_root=repo)
+    cfg = host_config(repo)
     cfg.data["runner"]["python"] = sys.executable
     import os
 

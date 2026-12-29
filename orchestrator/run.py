@@ -13,6 +13,12 @@
     python -m orchestrator.run --cve ... --export-transcripts out/  # 汇总复制 transcript
     python -m orchestrator.run --cve ... --fake-workers              # 本地演示（FakeWorker + FakeGateRunner）
     python -m orchestrator.run --cve ... --fake-workers --real-gates  # 假 agent + 真实门禁子进程（可选 Docker）
+    python -m orchestrator.run --cve ... --docker-mode hybrid-dind    # 覆盖 config.yaml 的 docker.mode（§11）
+    python -m orchestrator.run --cve ... --down-dev-env              # 混合形态：全部题目结束后关闭 dev-env 容器
+
+``docker.mode``（ARCHITECTURE.md §11）：``host`` 全部在宿主执行；``hybrid-dind`` 编排器与无 Docker 的 agent 在宿主，
+Builder / Validator / Hardener 的 worker 与依赖 Docker 的门禁在 dev-env 的 ``factory-dind`` 容器内执行；``dind`` 整条流水线
+在容器内运行——宿主侧进程检测到该取值后通过 ``docker compose ... exec`` 在容器内重新启动自身并转发参数与退出码。
 """
 
 from __future__ import annotations
@@ -20,10 +26,11 @@ from __future__ import annotations
 import argparse
 import asyncio
 import logging
+import os
 import sys
 from pathlib import Path
 
-from .config import load_config
+from .config import DIND_FORWARD_ENV, DOCKER_MODES, load_config
 from .gates import SubprocessGateRunner
 from .intake import discover_cve_files, resolve_cve_input
 from .models import TaskState
@@ -36,6 +43,7 @@ from .report import (
 )
 
 logger = logging.getLogger("orchestrator.run")
+API_KEY_ENV = "CYBER_FACTORY_API_KEY"
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -59,6 +67,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--fake-workers", action="store_true", help="本地演示：FakeWorker + FakeGateRunner（不调用模型、不用 Docker）")
     parser.add_argument("--real-gates", action="store_true", help="与 --fake-workers 搭配：agent 仍为假，但门禁走真实的 python -m gates.run 子进程（动态门禁需要 Docker）")
     parser.add_argument("--no-docker-cleanup", action="store_true", help="结束后不执行 docker compose down")
+    parser.add_argument("--docker-mode", choices=DOCKER_MODES, default=None, help="覆盖 config.yaml 的 docker.mode：host | hybrid-dind | dind（§11）")
+    parser.add_argument("--down-dev-env", action="store_true", help="混合形态：全部题目结束后关闭 dev-env 的 factory-dind 容器（默认保留以便复用；卷保留）")
     parser.add_argument("--verbose", action="store_true", help="DEBUG 日志")
     return parser
 
@@ -104,10 +114,11 @@ async def _run(args: argparse.Namespace) -> int:
         phase=phase,
         batch_id=args.batch_id,
         clean_docker=not args.no_docker_cleanup,
+        down_dev_env=True if args.down_dev_env else None,
     )
     mode = "dry-run" if args.dry_run else ("gates-only" if args.gates_only else ("fake-workers+real-gates" if args.real_gates else ("fake-workers" if args.fake_workers else "run")))
     logger.info("=" * 60)
-    logger.info("%s %s · %s · %d 题", config.name, config.version, mode, len(inputs))
+    logger.info("%s %s · %s · docker.mode=%s · %d 题", config.name, config.version, mode, config.effective_docker_mode, len(inputs))
     logger.info("输入: %s", ", ".join(str(p) for p in inputs))
     logger.info("配置: %s · 工作目录: %s · 批次: %s", config.source_path or "(缺省)", config.work_dir, orch.batch_id)
     logger.info("=" * 60)
@@ -144,18 +155,43 @@ def main(argv: list[str] | None = None) -> int:
             except (ValueError, OSError):  # pragma: no cover
                 pass
     args = build_parser().parse_args(argv)
+    config = load_config(args.config)
+    if args.docker_mode:
+        config.data.setdefault("docker", {})["mode"] = args.docker_mode
+    setup_logging(config, verbose=args.verbose)
+    if config.docker_mode == "dind" and not os.environ.get(DIND_FORWARD_ENV):
+        # dind：整条流水线（含 --list）在 dev-env 容器内运行——在容器内重新启动自身，转发参数与退出码
+        logger.info("docker.mode=dind：在 dev-env 的 factory-dind 容器内重新启动编排器")
+        return asyncio.run(_forward_to_dind(config, list(argv) if argv is not None else sys.argv[1:]))
     if args.list:
-        config = load_config(args.config)
         rows = list_tasks(config, Path(args.batch) if args.batch else None)
         print(format_task_table(rows))
         return 0
-    config = load_config(args.config)
-    setup_logging(config, verbose=args.verbose)
     try:
         return asyncio.run(_run(args))
     except KeyboardInterrupt:  # pragma: no cover
         logger.warning("被中断")
         return 130
+
+
+async def _forward_to_dind(config, argv: list[str]) -> int:
+    """``dind`` 形态：确保 dev-env 就绪后，在容器内以相同参数运行 ``python -m orchestrator.run``，返回其退出码。"""
+    from .dind import DevEnv, DevEnvError
+
+    dev = DevEnv(config)
+    try:
+        await dev.ensure_ready()
+    except DevEnvError as exc:
+        logger.error("dev-env 不可用，无法以 dind 形态运行：%s", exc)
+        return 2
+    secrets: dict[str, str] = {}
+    key = str(config.get("models.api_key") or os.environ.get(API_KEY_ENV) or "")
+    if key:
+        secrets[API_KEY_ENV] = key
+    cmd = dev.forward_command(argv, secrets=secrets)
+    logger.info("转发: %s", " ".join(cmd))
+    proc = await asyncio.create_subprocess_exec(*cmd, cwd=str(dev.cwd), env=dev.host_env(secrets))
+    return int(await proc.wait())
 
 
 if __name__ == "__main__":

@@ -14,7 +14,8 @@
 | `file_state_manager.py` | `ownership.json`（文件 → 创建者 agent）；每轮 `settled` 后按内容哈希更新新增 / 修改；提供阶段指纹 `snapshot_fingerprint()` | 适配上游（MIT） |
 | `feedback_processor.py` | 解析 `<agent>-res.xml`（`xml.etree`，支持 CDATA，兼容 §7 与上游两种格式）；`pause` 路由 `RouteAction`；`FeedbackTracker` 维护 `max_feedback_depth` | 适配上游（MIT） |
 | `pi_runner.py` | `Worker` 协议、`PiWorker`（真实子进程）、`FakeWorker` / `FakeWorkerFactory`（测试 / 演示） | 替代上游 `agent_runner.py` |
-| `script_executor.py` | 编排器侧的异步宿主命令执行（代理环境、超时）与题目结束后的环境清理；compose 的启动 / profile / 容器内执行 / oracle 与 noop 原语**归 `gates` 包所有**，清理命令行也委托 `gates.common.teardown_command` 生成（`--profile "*" down --remove-orphans -v`），不再维护第二套实现 | 改造上游（MIT） |
+| `script_executor.py` | 编排器侧的异步宿主命令执行（代理环境、超时）与题目结束后的环境清理；compose 的启动 / profile / 容器内执行 / oracle 与 noop 原语**归 `gates` 包所有**，清理命令行也委托 `gates.common.teardown_command` 生成（`--profile "*" down --remove-orphans -v`），不再维护第二套实现；`docker.mode: hybrid-dind` 时清理命令在 dev-env 容器内执行 | 改造上游（MIT） |
+| `dind.py` | 方案 C（混合 DinD，§11）的封装层：`docker compose … exec -T factory-dind <cmd>` 命令改写、宿主 ↔ 容器路径映射、容器生命周期（`up -d` + 等待 healthy、复用已运行实例）、容器内进程组的 kill、runner 源码同步与 provider 注册表、凭据经环境透传、`dind` 形态的自身转发 | 新写 |
 | `gates.py` | `GateRunner` 协议、`SubprocessGateRunner`（`python -m gates.run --task <dir> --gates <gate> --config <config.yaml>`，子进程强制 UTF-8，结果目录候选含 `logs/<batch>/<task_id>/gates/`，同一秒内重写的同名结果按内容签名识别）、`FakeGateRunner`、共享约定 4 的时间戳解析 | 新写 |
 | `prompts.py` | 各阶段发给会话的第一条用户消息 | 新写 |
 | `async_orchestrator.py` | 状态机、并发 / 限流 / 超时、重试、反馈路由、断点续跑、成本统计 | 新写（参考上游并发框架思路） |
@@ -64,7 +65,7 @@
 |---|---|---|
 | 全局并发 | `orchestrator.max_concurrent_tasks` | 同时处理的题数（`asyncio.Semaphore`） |
 | 每类 agent 并发 | `agents.limits.<agent>` | 每类会话同时 prompt 的数量（每次 `prompt()` 持有信号量） |
-| 运行门禁并发 | `agents.limits.builder + validator` | 需要容器的门禁子进程并发槽位 |
+| 运行门禁并发 | `agents.limits.builder + validator` | 需要容器的门禁子进程并发槽位（混合形态下这些子进程是宿主侧的 `docker compose exec` 客户端，门禁本身在 dev-env 容器内运行） |
 | 超时 | `agents.timeouts.<agent>` | `PiWorker.prompt` 到时发送 `abort`（runner 中止本轮并输出 `aborted=true` 的 `settled`），等待 `orchestrator.abort_grace_sec`（默认 10 秒）后仍无 `settled` 则 `kill`；记为一次失败 |
 | 危险命令 | — | worker 报告 `guard_terminate`（`factory_guard` 规则 4）时本轮作废，记为一次失败并提示 agent 重新继续 |
 | 重试 | `orchestrator.max_retries` | 失败（门禁未过 / error / 超时）计一次；超过上限 → `failed(stage, reason)` |
@@ -110,9 +111,12 @@ python -m orchestrator.run --cve CVE-2025-3248 --resume              # 从 state
 python -m orchestrator.run --cve CVE-2025-3248 --export-transcripts logs/transcripts
 python -m orchestrator.run --cve CVE-2025-3248 --fake-workers        # 本地演示（见 §8）
 python -m orchestrator.run --cve CVE-2025-3248 --fake-workers --real-gates  # 假 agent + 真实门禁子进程（动态门禁需要 Docker）
+python -m orchestrator.run --cve CVE-2025-3248 --docker-mode hybrid-dind    # 覆盖 config.yaml 的 docker.mode（§11，见 §6.4）
+python -m orchestrator.run --cve CVE-2025-3248 --down-dev-env              # 混合形态：全部题目结束后关闭 dev-env 容器
 ```
 
-其它参数：`--config <yaml>`、`--batch-id <id>`（默认 `orchestrator.batch_id` 或 `CAL-YYYY-MM`）、`--no-docker-cleanup`、`--verbose`。
+其它参数：`--config <yaml>`、`--batch-id <id>`（默认 `orchestrator.batch_id` 或 `CAL-YYYY-MM`）、`--no-docker-cleanup`、`--docker-mode <host|hybrid-dind|dind>`、
+`--down-dev-env`、`--verbose`。
 退出码：有题终止于 `failed` / `unsuitable` 时为 1，否则 0。
 
 ### 6.1 断点续跑（M4）
@@ -138,6 +142,48 @@ python -m orchestrator.run --cve CVE-2025-3248 --fake-workers --real-gates  # �
 
 `logs/orchestrator_<ts>.log`（logging）与同名 `.md`：每题一行（状态、各门禁首次通过时间、重试次数、token in/out/total、耗时、工作目录），另有终止原因、按 agent 的成本统计和 transcript 路径。`--export-transcripts <dir>` 把每题 `.factory/agents/<agent>/transcript.jsonl` 复制为 `<dir>/<task_id>/<agent>.jsonl` 并生成 `index.md`。
 
+### 6.4 `docker.mode` 与混合形态（§11）
+
+`config.yaml` 的 `docker.mode` 决定 worker 与门禁在哪里执行（取值在加载时校验；`--docker-mode` 可覆盖）：
+
+| 取值 | 编排器 / Intake / Packager | analyzer / designer / generator / judger | builder / validator / hardener | 依赖 Docker 的门禁 |
+|---|---|---|---|---|
+| `host` | 宿主 | 宿主 | 宿主子进程，直接调用宿主 Docker | 宿主子进程 |
+| `hybrid-dind`（缺省，§12） | 宿主 | 宿主 | **dev-env 的 `factory-dind` 容器内** | **容器内**（`exec_location: dind`） |
+| `dind` | 宿主进程只做转发：`docker compose … exec` 在容器内重新启动自身并转发参数与退出码 | 容器内 | 容器内 | 容器内 |
+
+混合形态的流程（`orchestrator/dind.py`，容器定义见 `dev-env/README.md`）：
+
+1. **进入 Stage 4 之前**，编排器确保 dev-env 的 `factory-dind` 已启动并 healthy：`docker compose -p cyber-factory-dev-env -f dev-env/docker-compose.yaml up -d`，
+   然后轮询 `docker compose ps --format json` 直到 `Health=healthy`（缺省上限 `docker.dind.start_timeout_sec`）。compose 会比对期望配置与运行中
+   容器，一致时直接复用（约 1 秒），不一致时才重建；镜像不存在时 `up -d` 会自动构建（`dev-env/Dockerfile`，首次需要几分钟）。
+   只有真实会运行容器内进程的组件（`SubprocessGateRunner` / `PiWorkerFactory`）持有封装层；`--fake-workers`（假 worker + 假门禁）、`--dry-run`、
+   `--phase1`、`--list` 不会触碰 Docker。
+2. **命令封装**：容器内的 worker 与门禁统一改写为 `docker compose -p <项目> -f <compose> exec -T [-w dir] [-e K=V …] factory-dind <容器内命令>`。
+   长驻进程经 `sh -c 'echo $$ > /tmp/cf-dind/<id>.pid; exec "$@"'` 启动——`docker compose exec` 的每个进程都是自己的会话 / 进程组组长，
+   超时后的 `abort → 等 10 秒 → kill` 因此用 `kill -TERM -- -<pid>` 结束容器内的整棵进程树（含 worker 挂着的 `docker compose up` 等子进程），
+   再结束宿主侧的 `docker compose exec` 客户端。worker 的 JSON-lines 协议经 `exec -T` 的 stdin / stdout 透传（stderr 单独回到宿主，不混入协议流）。
+3. **路径映射**：仓库根 → `/factory`，`paths.work_dir` → `/factory/work`，`dist_dir` → `/factory/dist`，`logs_dir` → `/factory/logs`，
+   `runner/` → `/opt/runner`（runner 源码由编排器同步到容器内，依赖卷挂在其 `node_modules` 下）。`--task-dir`、`--config`、`-f <compose 文件>`
+   等参数映射为容器内路径；worker 报告的 `res_xml` 是容器内绝对路径，编排器映射回宿主路径；门禁结果写在挂载的工作目录 / 日志目录里，
+   宿主侧按原有方式读取。`paths.*` 不在仓库根下时，编排器用 `CF_WORK_DIR` / `CF_DIST_DIR` / `CF_LOGS_DIR` 环境变量把挂载来源告诉 compose。
+4. **凭据**：容器内的 worker 需要 `CYBER_FACTORY_API_KEY`，编排器用 `docker compose exec -e CYBER_FACTORY_API_KEY`（不带值）把它从自己的
+   子进程环境透传给容器内进程——不出现在命令行、文件、工作目录或交付包中；取值按 `models.api_key` > 环境变量 > 宿主 `models.json` 中该 provider 的
+   `apiKey`（与宿主形态下 worker 使用的"已存储凭据"等价）解析。provider 注册表：编排器把宿主 `models.json`（`PI_MODELS_JSON`，缺省 `~/.pi/agent/models.json`）
+   **去掉全部 `apiKey`**、把 `baseUrl` 的 `127.0.0.1` / `localhost` 改为 `host.docker.internal` 后写到容器的 `/opt/cf-pi/models.json`，并以
+   `PI_CODING_AGENT_DIR=/opt/cf-pi` 传给 worker；因此不需要把宿主的 `models.json` 挂进容器。
+5. **执行位置**：门禁结果 JSON 的 `exec_location`（`host` / `dind`，由容器内的 `gates.run` 根据环境变量 `CF_EXEC_LOCATION` 写入）、`state.json` 的
+   `gate_results.<gate>.exec_location` 与日志 `运行门禁 <gate>（dind|host）` 都记录了每道门禁实际在哪里执行。
+6. **结束**：题目结束时 `--profile "*" down --remove-orphans -v` 同样在容器内执行（题目容器都在 DinD 里）；dev-env 容器本身默认保留以便复用，
+   `--down-dev-env`（或 `docker.dind.down_on_finish: true`）在全部题目结束后执行 `docker compose down --remove-orphans`（卷保留，镜像与 runner 依赖下次可直接复用）。
+
+`dind` 形态：宿主侧 `python -m orchestrator.run …` 检测到 `docker.mode: dind` 后，先按上面的方式确保容器就绪、同步 runner 与 provider 注册表，
+然后 `docker compose … exec -T -e CF_DIND_FORWARD=1 -e CYBER_FACTORY_API_KEY factory-dind python3 -m orchestrator.run <原参数>`（绝对路径参数映射为
+容器路径），stdout / stderr 原样输出、退出码原样返回；容器内的那次运行面对的是容器内的 Docker 引擎，行为与 `host` 相同。
+
+安全边界（§11）：宿主侧进程只通过 `docker compose … exec` 进入 `factory-dind`，宿主的 `docker.sock` 不挂入任何容器；analyzer / designer / generator / judger
+的会话与全部静态门禁在宿主运行且不接触 Docker（guard 规则 5）；仓库在容器内只读，只有 `work/`、`dist/`、`logs/` 可写；凭据只经环境变量透传。
+
 ## 7. 配置项
 
 §12 的全部键均有缺省值（见 `config.DEFAULT_CONFIG`），`config.yaml` 中出现的键深合并覆盖。编排器额外识别的扩展键（不写也可运行）：
@@ -152,6 +198,13 @@ python -m orchestrator.run --cve CVE-2025-3248 --fake-workers --real-gates  # �
 | `runner.python` | `sys.executable` | 门禁子进程使用的解释器 |
 | `runner.web_search_url` | — | 透传给 worker 的 `web_search_url`（analyzer 的检索提供方模板） |
 | `models.api_key` | 环境变量 `CYBER_FACTORY_API_KEY` | 以环境变量 `CYBER_FACTORY_API_KEY` 传给 worker 子进程（DinD 容器内没有 `auth.json` 时使用）；绝不写入 `task_dir` 下的任何文件 |
+| `docker.dind.*` | 见下 | 混合形态的 dev-env 封装层（§6.4），只在 `docker.mode` 为 `hybrid-dind` / `dind` 时使用 |
+
+`docker.dind.*` 的键（缺省值）：`compose_file`（`dev-env/docker-compose.yaml`，相对仓库根）、`project`（空 → 取 compose 文件的 `name:`）、`service`（`factory-dind`）、
+`container_root`（`/factory`）、`runner_dir`（`/opt/runner`）、`pi_agent_dir`（`/opt/cf-pi`）、`python`（`python3`，容器内运行门禁的解释器）、`compose_bin`（`docker`）、
+`build`（`false`，`up -d` 时是否强制 `--build`）、`start_timeout_sec`（900）、`health_poll_sec`（2）、`pi_overlay`（`off`，`on` 时叠加 `dev-env/docker-compose.pi.yaml`
+把宿主 `models.json` 只读挂进容器——编排器默认改写一份不含 `apiKey` 的副本，不需要它）、`npm_ci`（`true`，依赖卷为空时在容器内执行 `npm ci`）、
+`runner_sync_timeout_sec`（900）、`down_on_finish`（`false`，CLI `--down-dev-env` 优先）、`env`（追加给容器内进程的环境变量，不要放机密）。
 
 ## 8. 本地演示：`FakeWorker`
 
@@ -212,4 +265,4 @@ Packager 自动清理（§13）：`__pycache__/`、`*.pyc`、`reward.json|txt`�
 python -m pytest tests/orchestrator -q
 ```
 
-110 个用例（pytest + pytest-asyncio，strict 模式；`ruff check orchestrator tests/orchestrator` 通过；全仓库测试可在 `python:3.11-slim` 容器内以只读挂载运行，Docker 用例在容器内 skip）。覆盖 Intake 规范化、主路径到 `done`、Stage 5 门禁先行、`pause` 经 ownership 路由并回到暂停者、`owner_hint` 路由、反馈深度超限、重试耗尽 → `failed`、超时计失败、`guard_terminate` 计失败、Analyzer `error` → `unsuitable`、Hardener `error` → rung `not_applicable`、rung 变体构建、每类 agent 并发上限、`--resume` 复用门禁结果、Judger 计划非法重跑、`PiWorker` 协议 / 超时 → abort → kill / worker 配置字段、`SubprocessGateRunner` 退出码映射、`ScriptExecutor` 清理命令委托 gates（`--profile "*"` / `-v` / 项目名同源）、Packager 输出结构（含真实 `shipment.schema.json` 校验）、Intake 复制 templates / schemas、compose 项目名提示、宿主前置条件不足 → `skipped(host_prereq)`（不启动 Validator、不消耗重试、`skipped.json` 与报告）、`skipped(host_prereq)` 续跑后从 Stage 4 重跑 `check_host_prereq` 并继续 Builder / 仍不满足则再次 skipped / `skipped.json` 移除已完成题、`design.sanitized.json` 的生成与刷新、门禁子进程 `--config` / UTF-8 / 交付包单题结果目录 / 同一秒重写结果文件的识别、`runner.command` 模板的 `{node_flags}`、`read_host_prereqs` 解析真实文件名时间戳、报告生成与 CLI 端到端。
+130 个用例（pytest + pytest-asyncio，strict 模式；`ruff check orchestrator tests/orchestrator` 通过；全仓库测试可在 `python:3.11-slim` 容器内以只读挂载运行，Docker 用例在容器内 skip）。覆盖 Intake 规范化、主路径到 `done`、Stage 5 门禁先行、`pause` 经 ownership 路由并回到暂停者、`owner_hint` 路由、反馈深度超限、重试耗尽 → `failed`、超时计失败、`guard_terminate` 计失败、Analyzer `error` → `unsuitable`、Hardener `error` → rung `not_applicable`、rung 变体构建、每类 agent 并发上限、`--resume` 复用门禁结果、Judger 计划非法重跑、`PiWorker` 协议 / 超时 → abort → kill / worker 配置字段、`SubprocessGateRunner` 退出码映射、`ScriptExecutor` 清理命令委托 gates（`--profile "*"` / `-v` / 项目名同源）、Packager 输出结构（含真实 `shipment.schema.json` 校验）、Intake 复制 templates / schemas、compose 项目名提示、宿主前置条件不足 → `skipped(host_prereq)`（不启动 Validator、不消耗重试、`skipped.json` 与报告）、`skipped(host_prereq)` 续跑后从 Stage 4 重跑 `check_host_prereq` 并继续 Builder / 仍不满足则再次 skipped / `skipped.json` 移除已完成题、`design.sanitized.json` 的生成与刷新、门禁子进程 `--config` / UTF-8 / 交付包单题结果目录 / 同一秒重写结果文件的识别、`runner.command` 模板的 `{node_flags}`、`read_host_prereqs` 解析真实文件名时间戳、报告生成与 CLI 端到端；混合形态（`test_dind.py`，mock 子进程，不依赖 Docker）：`docker.mode` 校验与容器内 `dind` 等价 `host`、Windows / Linux 路径映射与反向映射、`exec -T` 命令封装（机密只传键名）、容器健康等待 / 复用 / 超时、容器内进程组 kill、门禁与 worker 在容器内执行的命令改写与 `--config` 映射、门禁超时先 kill 容器内进程树、worker 协议透传 / 协作式 abort / kill、凭据不落盘不上命令行、provider 注册表去掉 `apiKey`、清理命令在容器内执行、`--down-dev-env`；`test_dind_docker.py`（标记 `docker`，镜像缺失时 skip）：混合形态一条命令跑到 `done` 并核对每道门禁的 `exec_location`、宿主上无题目容器、worker 协议经真实容器透传与容器内 kill、`dind` 形态的自身转发。

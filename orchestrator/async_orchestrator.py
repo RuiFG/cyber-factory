@@ -13,6 +13,10 @@
 - 可恢复：每阶段完成后写入 ``stage_fingerprint``，文件未变时复用已通过的门禁结果。
 - 跳过与续跑：``check_host_prereq`` 无法判定的题进入 ``skipped(host_prereq)``；宿主条件满足后 ``--resume`` 会恢复到 Stage 4 重新
   运行该门禁（见 :meth:`AsyncOrchestrator._resume_skipped_for_host_prereq`）。
+- 混合形态（``docker.mode: hybrid-dind``，§11）：编排器与 analyzer / designer / generator / judger 在宿主，builder / validator /
+  hardener 的 worker 与依赖 Docker 的门禁在 dev-env 的 ``factory-dind`` 容器内执行。进入 Stage 4 之前编排器确保容器已启动并 healthy
+  （:meth:`AsyncOrchestrator._ensure_dev_env`，复用已运行的实例）；全部题目结束后按 ``--down-dev-env`` / ``docker.dind.down_on_finish``
+  决定是否关闭。封装层见 ``orchestrator/dind.py``。
 - Builder 盲建：``check_design`` 通过后由编排器生成脱敏的 ``.factory/design/design.sanitized.json``（:func:`sanitize_design`），
   design.json 原件对 builder 不可读（guard 规则 2）。
 """
@@ -32,6 +36,7 @@ from pathlib import Path
 from typing import Any
 
 from .config import Config
+from .dind import DevEnv
 from .feedback_processor import (
     RESULT_STATUS_CONTINUE,
     RESULT_STATUS_ERROR,
@@ -198,17 +203,21 @@ class AsyncOrchestrator:
         phase: str = "full",
         batch_id: str | None = None,
         clean_docker: bool = True,
+        down_dev_env: bool | None = None,
     ):
         if phase not in PHASES:
             raise ValueError(f"未知 phase: {phase}（可选 {PHASES}）")
         self.config = config
         self.gate_runner: GateRunner = gate_runner or SubprocessGateRunner(config)
         self.worker_factory: WorkerFactory | None = worker_factory
-        self.executor = executor or ScriptExecutor(config)
+        # 执行器与门禁运行器 / worker 工厂共享同一个 dev-env 封装层；演示用的假 worker 与假门禁没有 dev-env，执行器也就不去碰容器
+        self.executor = executor or ScriptExecutor(config, dev_env=self._active_dev_env())
         self.dry_run = dry_run or worker_factory is None
         self.phase = phase
         self.batch_id = batch_id or config.batch_id or default_batch_id()
         self.clean_docker = clean_docker
+        # 混合形态：全部题目结束后是否关闭 dev-env（CLI --down-dev-env 优先，其次 docker.dind.down_on_finish）
+        self.down_dev_env = bool(config.get("docker.dind.down_on_finish", False)) if down_dev_env is None else bool(down_dev_env)
         self.results: list[TaskRunResult] = []
         self._task_sem = asyncio.Semaphore(max(1, config.max_concurrent_tasks))
         self._agent_sems: dict[str, asyncio.Semaphore] = {
@@ -227,6 +236,46 @@ class AsyncOrchestrator:
             self._packager = Packager(self.config)
         return self._packager
 
+    @property
+    def dev_env(self) -> DevEnv | None:
+        """混合形态下共享的 dev-env 封装层（来自门禁运行器 / worker 工厂 / 执行器）；演示用的假 worker 与假门禁没有，返回 ``None``。"""
+        env = self._active_dev_env()
+        if env is not None:
+            return env
+        executor_env = getattr(self.executor, "dev_env", None)
+        return executor_env if isinstance(executor_env, DevEnv) else None
+
+
+    def _active_dev_env(self) -> DevEnv | None:
+        """会在容器内运行会话或门禁的封装层（门禁运行器 / worker 工厂）；只有它们才需要在进入 Stage 4 前确保容器就绪。"""
+        for obj in (self.gate_runner, self.worker_factory):
+            env = getattr(obj, "dev_env", None)
+            if isinstance(env, DevEnv):
+                return env
+        return None
+
+    @property
+    def hybrid(self) -> bool:
+        return self._active_dev_env() is not None
+
+    async def _ensure_dev_env(self) -> None:
+        """进入 Stage 4 之前确保 dev-env 的 ``factory-dind`` 已启动并 healthy（幂等；已在运行的实例直接复用）。"""
+        env = self._active_dev_env()
+        if env is None:
+            return
+        await env.ensure_ready()
+
+    async def _shutdown_dev_env(self) -> None:
+        """全部题目结束后按配置关闭 dev-env（默认保留，便于复用）。"""
+        env = self.dev_env
+        if env is None or not self.down_dev_env:
+            return
+        try:
+            res = await env.down()
+            logger.info("dev-env 已关闭（rc=%s）", res.get("returncode"))
+        except Exception as exc:  # noqa: BLE001 - 关闭失败不影响结果
+            logger.warning("关闭 dev-env 失败: %s", exc)
+
     # ================================================================== 入口
     async def run(self, inputs: list[str | Path], *, resume: bool = False, gates_only: bool = False) -> list[TaskRunResult]:
         """并发处理多题（受 ``max_concurrent_tasks`` 限制）。"""
@@ -238,6 +287,7 @@ class AsyncOrchestrator:
         # 有 skipped 题或清单已存在时都重写：续跑后不再 skipped 的题要从清单里移除
         if skipped or skip_log.exists():
             self.write_skipped_log(list(results))
+        await self._shutdown_dev_env()
         return list(results)
 
     def write_skipped_log(self, results: list[TaskRunResult]) -> Path:
@@ -389,9 +439,11 @@ class AsyncOrchestrator:
         gates = self._stage_gates(ctx, stage)
         if stage.number == 4:
             gates = ["check_host_prereq"] + gates
+        if stage.number >= 4:
+            await self._ensure_dev_env()
         ctx.log.info("gates-only：运行 %s", gates)
         for o in await self._run_gates(ctx, stage, gates, force=True):
-            ctx.log.info("  %s: exit=%s ok=%s", o.gate, o.exit_code, o.ok)
+            ctx.log.info("  %s: exit=%s ok=%s（%s）", o.gate, o.exit_code, o.ok, o.exec_location)
 
     async def _dry_run_stage(self, ctx: TaskContext, stage: StageDef) -> None:
         gates = [g for g in self._stage_gates(ctx, stage) if g in STATIC_GATES]
@@ -403,6 +455,9 @@ class AsyncOrchestrator:
 
     async def _run_stage(self, ctx: TaskContext, stage: StageDef) -> None:
         ctx.log.info("进入 %s（state=%s）", stage.label, ctx.state.state.value)
+        if stage.number >= 4:
+            # 混合形态：Stage 4–6 的会话与 Docker 门禁在 dev-env 容器内执行，先确保容器就绪（host 形态下为空操作）
+            await self._ensure_dev_env()
         if stage.number == 5:
             await self._validator_stage(ctx, stage)
         elif stage.number == 6:

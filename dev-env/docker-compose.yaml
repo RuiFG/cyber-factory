@@ -1,10 +1,11 @@
 # Cyber-Factory dev-env · 方案 C（混合 DinD）—— ARCHITECTURE.md §11
 #
 # 一个服务：factory-dind（特权容器，内部运行自己的 dockerd；宿主的 docker.sock 不挂入容器）。
-# 用法（启动 / 停止 / 在容器内运行 Builder、Validator 与 Docker 门禁）见同目录 README.md。
-# 机密不要写进本文件或 .env：模型凭据从宿主 shell 的 CYBER_FACTORY_API_KEY 继承（见 environment）。
+# 编排器按 config.yaml 的 docker.mode 自动把 Stage 4–6 调度进这个容器（docker compose -p cyber-factory-dev-env -f dev-env/docker-compose.yaml up -d，
+# 等待 healthy，再经 exec -T factory-dind 运行 worker 与 Docker 门禁）；手动用法见同目录 README.md。
+# 机密不要写进本文件或 .env：模型凭据由编排器经 `docker compose exec -e CYBER_FACTORY_API_KEY`（不带值）从自己的环境透传。
 #
-# `name` 是本 dev-env 栈自身的 compose 项目名，与题目环境的 compose 项目（cf-<task_id>）无关。
+# `name` 是本 dev-env 栈自身的 compose 项目名，与题目环境的 compose 项目（cf-<task_id>，只存在于 DinD 内部）无关。
 
 name: cyber-factory-dev-env
 
@@ -26,9 +27,9 @@ services:
     # 不要把其它不可信负载放进同一个容器。
     privileged: true
     environment:
-      # 模型凭据：只经环境变量传给 worker 子进程（runner 把它交给 ModelRuntime 后即从自己的环境删除）。
-      # 留空则容器内没有凭据；绝不写入 /factory 下的任何文件（工作目录与交付包对 agent 可见）。
-      CYBER_FACTORY_API_KEY: ${CYBER_FACTORY_API_KEY:-}
+      # 注意：模型凭据 CYBER_FACTORY_API_KEY 不在这里配置。编排器经 `docker compose exec -e CYBER_FACTORY_API_KEY`（不带值）
+      # 从自己的子进程环境把它透传给容器内的 worker（runner 把它交给 ModelRuntime 后即从自己的环境删除）；
+      # 手动调试时同样用 `docker compose exec -e CYBER_FACTORY_API_KEY factory-dind bash`。绝不写入 /factory 下的任何文件。
       # 镜像 / 代理：供容器内的 docker build（被测镜像）、pip、npm 使用；与被测镜像无关的宿主侧不受影响
       HTTPS_PROXY: ${HTTPS_PROXY:-}
       HTTP_PROXY: ${HTTP_PROXY:-}
@@ -48,9 +49,11 @@ services:
       # 交付包与日志：可写（Packager / 编排器 / 门禁的回归报告）。
       - ${CF_DIST_DIR:-../dist}:/factory/dist
       - ${CF_LOGS_DIR:-../logs}:/factory/logs
-      # runner 依赖：命名卷。宿主（Windows）安装的 runner/node_modules 含平台相关二进制，不能给 Linux 容器复用；
-      # 首次使用需在容器内执行一次 npm ci（见 README.md）。
-      - runner_node_modules:/factory/runner/node_modules
+      # runner 依赖：命名卷，挂在 /opt/runner/node_modules（容器自身可写层下的挂载点；不能挂在只读的 /factory 之下）。
+      # 宿主（Windows）安装的 runner/node_modules 含平台相关二进制，不能给 Linux 容器复用；容器入口把 /factory/runner 的
+      # 源码同步到 /opt/runner，并在该卷为空时执行一次 npm ci（见 README.md）。混合形态下容器内的 worker 命令为
+      # `node /opt/runner/agent_worker.ts ...`。
+      - runner_node_modules:/opt/runner/node_modules
       # DinD 数据：被测镜像与容器都在这个卷里，docker compose down -v 时一并清除。
       - docker_data:/var/lib/docker
     # 让容器内可以用 host.docker.internal 访问宿主（宿主本地模型代理、镜像源等）；Linux 宿主需要 host-gateway 映射

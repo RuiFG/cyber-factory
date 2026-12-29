@@ -27,6 +27,7 @@ from gates.common import (
     GateResult,
     TaskContext,
     dump_json,
+    exec_location,
     load_config,
     utc_timestamp,
 )
@@ -183,7 +184,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.task:
         task_dir = Path(args.task).resolve()
         ctx = TaskContext.build(task_dir, out_dir=Path(args.out).resolve() if args.out else None, config=cfg, options=_ctx_options(args))
-        ctx.log(f"# gates.run --task {task_dir} mode={ctx.mode} contract={ctx.contract} gates={','.join(gates)}")
+        ctx.log(f"# gates.run --task {task_dir} mode={ctx.mode} contract={ctx.contract} gates={','.join(gates)} exec_location={exec_location()}")
         for name in gates:
             res = run_gate(name, ctx)
             rows.append((ctx.task_id, res))

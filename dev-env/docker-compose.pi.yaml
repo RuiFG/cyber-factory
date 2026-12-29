@@ -2,6 +2,10 @@
 #
 #   docker compose -f dev-env/docker-compose.yaml -f dev-env/docker-compose.pi.yaml up -d
 #
+# 编排器驱动的混合 / dind 形态**不需要**它：编排器会把宿主 models.json 去掉 apiKey、改写本地回环地址后写到容器的
+# /opt/cf-pi/models.json，并以 PI_CODING_AGENT_DIR=/opt/cf-pi 传给 worker（README §5.1）。这个文件只用于手动在容器内调试，
+# 或把 config.yaml 的 docker.dind.pi_overlay 设为 on（注意：这会让编排器的 up -d 重建容器以补齐挂载）。
+#
 # 容器内没有 ~/.pi/agent。config.yaml 里 models.default.provider（如 magpie）若是自定义 provider，
 # 不挂载 models.json 时 worker 会以退出码 3 结束并提示"找不到模型 <provider>/<model>"。
 #

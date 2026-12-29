@@ -8,6 +8,8 @@
   ``docker compose -p <project> -f <file> --profile "*" down --remove-orphans -v``，
   项目名与门禁同源（``Config.compose_project`` → ``gates.common.docker_project_name``）。
   必须带 ``--profile "*"``：否则 fixed 变体等非激活 profile 的容器不会被移除，会与后续环境抢占同一网络别名。
+  ``docker.mode: hybrid-dind``（§11）时题目环境的容器都在 dev-env 的 ``factory-dind`` 容器内的引擎里，宿主引擎上没有它们，
+  因此清理命令改为经 ``DevEnv.wrap`` 在容器内执行（compose 文件路径映射为容器内路径）。
 
 上游的 Stage 5 原语（oracle / noop / reward 读取）已由门禁脚本接管并删除，避免两处实现漂移。
 """
@@ -23,16 +25,28 @@ from typing import Any, Protocol
 from gates.common import find_compose_file, teardown_command
 
 from .config import Config
+from .dind import DIND_LOCATION, HOST_LOCATION, DevEnv
 
 logger = logging.getLogger(__name__)
 
+_UNSET = object()
+
 
 class ScriptExecutor:
-    """编排器侧的 Docker 宿主命令执行与环境清理。"""
+    """编排器侧的 Docker 宿主命令执行与环境清理。
 
-    def __init__(self, config: Config, *, runner: CommandRunner | None = None):
+    ``dev_env`` 非 None（``docker.mode: hybrid-dind``）时，题目环境的清理与 Docker 可用性检查都在 dev-env 容器内执行；
+    宿主事实采集（``run_command``）仍在宿主执行。
+    """
+
+    def __init__(self, config: Config, *, runner: CommandRunner | None = None, dev_env: DevEnv | None | object = _UNSET):
+        """``dev_env`` 缺省时按 ``docker.mode`` 推导；显式传 ``None`` 表示始终在宿主执行（演示 / 测试）。"""
         self.config = config
         self.runner = runner or SubprocessCommandRunner()
+        if dev_env is _UNSET:
+            dev_env = DevEnv(config) if config.hybrid else None
+        self.dev_env = dev_env if isinstance(dev_env, DevEnv) else None
+        self.exec_location = DIND_LOCATION if self.dev_env is not None else HOST_LOCATION
         # config.yaml 中的 "..." 为占位符，视为未配置
         self.proxy = str(config.get("docker.proxy", "") or "")
         if self.proxy == "...":
@@ -61,6 +75,13 @@ class ScriptExecutor:
         return await self.runner.run(cmd, cwd=cwd, timeout=timeout, env=self._env(), label=label)
 
     async def docker_available(self) -> bool:
+        if self.dev_env is not None:
+            try:
+                result = await self.dev_env.docker_info()
+            except Exception as exc:  # noqa: BLE001 - 探测失败不阻塞
+                logger.debug("容器内 Docker 探测失败: %s", exc)
+                return False
+            return bool(result.get("success"))
         result = await self.run_command(["docker", "info", "--format", "{{.ServerVersion}}"], timeout=30, label="docker-info")
         return bool(result.get("success"))
 
@@ -77,7 +98,27 @@ class ScriptExecutor:
         cmd = self.down_command(task_dir, task_id, remove_images=remove_images, remove_volumes=remove_volumes)
         if cmd is None:
             return {"success": True, "message": "no compose file"}
+        if self.dev_env is not None:
+            # 混合形态：题目容器在 factory-dind 内的引擎里，清理命令在容器内执行（compose 文件路径映射为容器内路径）
+            return await self.devenv_command(cmd, task_dir, timeout=180, label="compose-down")
         return await self.run_command(cmd, cwd=task_dir, timeout=180, label="compose-down")
+
+    async def devenv_command(self, cmd: list[str], task_dir: Path | None = None, *, timeout: float | None = None, label: str = "") -> dict[str, Any]:
+        """在 dev-env 容器内执行一条 compose 命令（``-f <file>`` 的宿主路径映射为容器内路径；其余参数原样保留）。"""
+        assert self.dev_env is not None
+        await self.dev_env.ensure_ready()
+        inner: list[str] = []
+        args = list(cmd)
+        while args:
+            arg = args.pop(0)
+            if arg == "-f" and args:
+                inner += ["-f", self.dev_env.to_container(args.pop(0))]
+            elif arg.startswith("--file="):
+                inner += ["--file=" + self.dev_env.to_container(arg.split("=", 1)[1])]
+            else:
+                inner.append(arg)
+        host_cmd = self.dev_env.wrap(inner, exec_id=DevEnv.new_exec_id(), pidfile=False, workdir=self.dev_env.to_container(task_dir) if task_dir else None)
+        return await self.runner.run(host_cmd, cwd=self.dev_env.cwd, timeout=timeout, env=self.dev_env.host_env(), label=label)
 
     async def cleanup_task(self, task_dir: Path, task_id: str, *, remove_images: bool = False) -> dict[str, Any]:
         result = await self.compose_down(task_dir, task_id, remove_images=remove_images)
@@ -97,19 +138,21 @@ class CommandRunner(Protocol):
 class SubprocessCommandRunner:
     """真实子进程执行（带超时与代理环境）。"""
 
-    async def run(self, cmd: list[str], cwd: Path | None = None, timeout: float | None = None, env: dict[str, str] | None = None, label: str = "") -> dict[str, Any]:
+    async def run(self, cmd: list[str], cwd: Path | None = None, timeout: float | None = None, env: dict[str, str] | None = None, label: str = "", *, stdin: bytes | str | None = None) -> dict[str, Any]:
+        """执行命令；``stdin`` 非空时写入子进程标准输入（例如向容器内 ``cat > file`` 传入内容）。"""
         logger.debug("[%s] $ %s", label, " ".join(cmd))
         proc = None
         try:
             proc = await asyncio.create_subprocess_exec(
                 *cmd,
                 cwd=str(cwd) if cwd else None,
-                stdin=asyncio.subprocess.DEVNULL,
+                stdin=asyncio.subprocess.PIPE if stdin is not None else asyncio.subprocess.DEVNULL,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
                 env=env,
             )
-            stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=timeout)
+            data = stdin.encode("utf-8") if isinstance(stdin, str) else stdin
+            stdout, stderr = await asyncio.wait_for(proc.communicate(data), timeout=timeout)
             return {
                 "success": proc.returncode == 0,
                 "returncode": proc.returncode,

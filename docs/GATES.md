@@ -51,6 +51,7 @@ python -m gates.check_design --task <dir>
 | `mode` / `contract` | `work` / `package`；`new`（Cyber-Factory 契约）/ `legacy`（现有 48 题的原契约） |
 | `host` | `check_host_prereq` 探测到的宿主事实与 `prereqs`（可直接映射到 manifest 的 `cyber_factory.tasks[].host_prereqs`） |
 | `summary` / `duration_sec` / `timestamp` | 诊断信息 |
+| `exec_location` | 执行位置：`host`（宿主子进程）或 `dind`（dev-env 的 `factory-dind` 容器内，`docker.mode: hybrid-dind` 时依赖 Docker 的门禁由编排器经 `docker compose … exec` 在容器内运行，并设置环境变量 `CF_EXEC_LOCATION=dind`；门禁进程据此时写入该字段，未设置时为 `host`） |
 
 按交付版本核对：work 目录恒为新契约；交付包看 `manifest.json` 是否含 `cyber_factory` 段（包级或 `tasks[]` 元素内）。旧契约不要求 `tests/legit_paths.json`、`environment/evidence/`、`fixed` profile 等新增项，这些子项记为 `skip`（版本差异），原契约要求的文件缺失仍计为缺陷。
 
@@ -153,6 +154,12 @@ Docker 不可用时，所有动态子项记为 `unknown`（退出码 2），`ski
   子进程环境强制 `PYTHONIOENCODING=utf-8` / `PYTHONUTF8=1`），退出码 `0/1/2`；结果目录按 `<dir>/.factory/gates/`、`logs/<batch>/gates/`
   （整包）、`logs/<batch>/<task_id>/gates/`（package 模式单题，与本入口以仓库根为 cwd 时的缺省输出一致）的顺序查找，`owner_hint` 用于反馈路由。
   同一秒内重写的同名结果文件（时间戳只有秒级精度）按内容签名识别为新结果。
+- **编排器（混合形态，`docker.mode: hybrid-dind`）**：依赖 Docker 的门禁（`check_env_ready` / `check_exploit_ready` / `check_fixed_negative` /
+  `check_no_bypass` / `check_evidence_live` / `check_rung_delta` / `check_instruction_solvable` / `check_zero_leak`）在 dev-env 的 `factory-dind` 容器内运行：
+  `docker compose -p cyber-factory-dev-env -f dev-env/docker-compose.yaml exec -T -w /factory -e CF_EXEC_LOCATION=dind -e PYTHONUTF8=1 … factory-dind python3 -m gates.run --task /factory/work/<CVE> --gates <gate> [--config /factory/config.yaml]`。
+  `--task` / `--config` 映射为容器内路径；门禁调用的 Docker 是容器内自己的引擎；结果仍写在挂载的工作目录 / 日志目录里，宿主侧按原有方式读取；
+  门禁超时时编排器先结束容器内的整棵进程树再结束宿主客户端。`gates.run` 以仓库根 `/factory` 为 cwd，因此 package 模式的
+  `logs/<batch>/gates/` 落在挂载的 `logs/` 下。静态门禁与 `check_host_prereq` / `check_package_ready` 始终在宿主执行（结果 `exec_location=host`）。
 
 ## 9. 已知限制
 
@@ -160,3 +167,4 @@ Docker 不可用时，所有动态子项记为 `unknown`（退出码 2），`ski
 - `check_zero_leak` 的"对外静态目录"按目录名识别（`static` / `public` / `assets` / `www` / `web` / `html` / `webroot` / `htdocs` / `site`），没有这些目录时记为 `skip`。
 - 纯版本串（如 `3.4.1`）不参与 main 镜像全盘扫描（基础镜像内误报过多），仍参与题面 / 公开面扫描。
 - `check_rung_delta` 的动态部分要求每个 rung 的 `environment/docker-compose.yaml` 可独立 `up`；BASE 与高档共用的 `tests/` 以高档题目录为准。
+- 混合形态下门禁结果文件由容器内进程写入：Linux 宿主上这些文件（以及 DinD 内构建产生的题目文件）属主为 root，宿主侧非 root 用户只能读取、不能删除/覆盖；Windows / macOS 宿主无此问题。

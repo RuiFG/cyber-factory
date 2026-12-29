@@ -211,3 +211,12 @@ node runner/scripts/smoke.ts --agent judger --task-dir <dir> --config <cfg.json>
 - Judger 没有写工具，`plan.json` / `review.md` 由 worker 从 `<plan>` / `<message>` 落盘；`<plan>` 不是合法 JSON 时写入 `{"steps":[],"_error":…}`。
 - 危险命令触发 `guard_terminate` 事件后，pi 会在当前工具批次结束后停止本轮，worker 仍输出 `settled`；是否 kill 进程由编排器决定。
 - `web_search` 默认走 DuckDuckGo HTML 端点；宿主无法直连时请配置 `proxy` 或用 `web_search_url` 换提供方。
+- **混合形态（`docker.mode: hybrid-dind`，§11）下 builder / validator / hardener 的 worker 在 dev-env 的 `factory-dind` 容器内运行**
+  （`orchestrator/dind.py` 封装，详见 `dev-env/README.md`）。对 runner 的影响：
+  - 启动命令为 `docker compose -p cyber-factory-dev-env -f dev-env/docker-compose.yaml exec -T -w /factory … factory-dind sh -c 'echo $$ > <pid>; exec "$@"' cf-dind-exec node /opt/runner/agent_worker.ts --agent <a> --task-dir /factory/work/<CVE> --config /factory/work/<CVE>/.factory/agents/<a>/worker-config.dind.json`：
+    仓库只读挂载到 `/factory`，runner 源码由编排器同步到 `/opt/runner`（依赖卷挂在其 `node_modules` 下），容器内 Node ≥ 22.18，不需要 `--import tsx`；
+  - `--config` 是编排器另写的容器路径副本 `worker-config.dind.json`（`prompts_dir` / `allowed_outside_paths` 映射为 `/factory/agents`、`/factory/templates`；`proxy` 中的 `127.0.0.1` / `localhost` 改写为 `host.docker.internal`），不含 `api_key`；
+  - provider 注册表：编排器把宿主 `models.json` 去掉全部 `apiKey`、改写本地回环地址后写到容器的 `/opt/cf-pi/models.json`，并以 `PI_CODING_AGENT_DIR=/opt/cf-pi` 传给 worker；凭据按 `models.api_key` > `CYBER_FACTORY_API_KEY` > 宿主 `models.json` 中该 provider 的 `apiKey` 解析，经 `exec -e CYBER_FACTORY_API_KEY`（不带值）从编排器子进程的环境透传——worker 内部的解析顺序与宿主形态相同（见 §2），`settled` 日志会显示 `credentials: env`；
+  - JSON-lines 协议经 `exec -T` 的 stdin / stdout 原样透传，worker 的 stderr 回到宿主 stderr；`settled.res_xml` 是容器内绝对路径，编排器映射回宿主路径；
+  - 超时：编排器发送 `abort`，等待 `abort_grace_sec` 后仍无 `settled` 则在容器内按进程组结束 worker 及其子进程（`kill -TERM -- -<pid>`，1 秒后 `KILL`），再结束宿主侧的 `docker compose exec` 客户端；
+  - `CF_EXEC_LOCATION=dind`、`CF_DEV_ENV=1` 会出现在 worker 进程环境中（非机密），可用于判断当前运行位置。
