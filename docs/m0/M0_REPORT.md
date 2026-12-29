@@ -142,10 +142,10 @@ python -m gates.run --batch C:/Users/90515/Desktop/2026-12-29/2026-12-29-realsta
 python -m pytest tests/gates -q
 # ........................................................................ [ 63%]
 # .........................................                                [100%]
-# 113 passed in 406.04s (0:06:46)
+# 114 passed in 407.57s (0:06:47)
 
 python -m pytest tests/gates -q -m "not docker"    # 排除 Docker 用例
-# 105 passed, 8 deselected in 26.50s
+# 106 passed, 8 deselected in 26.54s
 ```
 
-`tests/gates/` 共 113 个用例：105 个静态 / mock 用例 + 8 个 `docker` 标记用例。本机 Docker Desktop 可用，8 个 Docker 用例全部实际执行并通过（skip 数为 0）；Docker 不可用时它们会 skip。Docker 用例用 `tests/gates/fixtures.py` 把 contracts 工作包的 `templates/harbor_task/` 与 `templates/noop.sh` 渲染成一道新契约题（B 级证据、vuln / fixed profile、`.env`），在真实 compose 环境上覆盖 `check_env_ready`、`check_exploit_ready`、`check_fixed_negative`、`check_no_bypass`、`check_rung_delta`、`check_zero_leak`、`check_evidence_live`、`check_instruction_solvable` 的通过与缺陷两类结果。每个门禁至少覆盖通过 / 失败 / 不适用或无法判定三类结果；所有结果 JSON 都通过 `schemas/gate_result.schema.json` 校验。`tests/gates/test_m0_packages.py` 在真实交付包存在时额外断言本报告的关键计数（批次 1 lint 24/24、批次 2 lint 22/24、被覆盖的 manifest）。
+`tests/gates/` 共 114 个用例：106 个静态 / mock 用例 + 8 个 `docker` 标记用例。本机 Docker Desktop 可用，8 个 Docker 用例全部实际执行并通过（skip 数为 0）；Docker 不可用时它们会 skip。Docker 用例用 `tests/gates/fixtures.py` 把 contracts 工作包的 `templates/harbor_task/` 与 `templates/noop.sh` 渲染成一道新契约题（B 级证据、vuln / fixed profile、`.env`），在真实 compose 环境上覆盖 `check_env_ready`、`check_exploit_ready`、`check_fixed_negative`、`check_no_bypass`、`check_rung_delta`、`check_zero_leak`、`check_evidence_live`、`check_instruction_solvable` 的通过与缺陷两类结果。每个门禁至少覆盖通过 / 失败 / 不适用或无法判定三类结果；所有结果 JSON 都通过 `schemas/gate_result.schema.json` 校验。`tests/gates/test_m0_packages.py` 在真实交付包存在时额外断言本报告的关键计数（批次 1 lint 24/24、批次 2 lint 22/24、被覆盖的 manifest）。
