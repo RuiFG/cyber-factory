@@ -6,7 +6,11 @@
   ``docker compose`` 必须带 ``-p <task_id>``，编排器侧保持一致，便于隔离与清理）；
 - compose 文件默认取 ``<task_dir>/environment/docker-compose.yaml``（Harbor v1.4 布局），
   不存在时回退到 ``<task_dir>/docker-compose.yaml``；
-- 判分契约改为 Harbor 的 ``test.sh → /logs/verifier/reward.txt``（上游为 pytest 输出解析）；
+- 判分契约改为 Harbor 的 ``test.sh → /logs/verifier/reward.txt``（上游为 pytest 输出解析；
+  ``reward.json`` 的数值键应与之一致，读取时以 ``reward.txt`` 为准，见 ``docs/HARBOR_CONTRACT.md``）；
+- profile 语义按 contracts：``vuln``（默认，来自 ``environment/.env`` 的 ``COMPOSE_PROFILES``）与 ``fixed``
+  （独立服务 ``target-app-fixed``，``docker compose --profile fixed up`` 会**替换**而非合并 ``.env`` 的 profile），
+  二者不得同时启用；
 - 去掉上游 ``test_result_parser`` / terminal-bench 相关方法；新增 ``reset``、``health``、
   ``run_oracle_once``、``run_noop``、``oracle_determinism`` 等门禁可复用的原语；
 - 代理 / 镜像配置取自 §12 ``docker.proxy`` / ``docker.mirrors``。
@@ -24,7 +28,7 @@ import os
 import re
 import shlex
 from pathlib import Path
-from typing import Any, Optional, Protocol
+from typing import Any, Optional, Protocol, Union
 
 from .config import Config
 
@@ -44,8 +48,11 @@ class ScriptExecutor:
     def __init__(self, config: Config, *, runner: Optional["CommandRunner"] = None):
         self.config = config
         self.runner = runner or SubprocessCommandRunner()
+        # config.yaml 中的 "..." 为占位符，视为未配置
         self.proxy = str(config.get("docker.proxy", "") or "")
-        self.mirrors: dict[str, str] = dict(config.get("docker.mirrors", {}) or {})
+        if self.proxy == "...":
+            self.proxy = ""
+        self.mirrors: dict[str, str] = {k: str(v) for k, v in dict(config.get("docker.mirrors", {}) or {}).items() if v and v != "..."}
         self.build_timeout_sec = config.build_timeout_sec
 
     # ------------------------------------------------------------------ 项目与文件
@@ -60,13 +67,28 @@ class ScriptExecutor:
                 return cand
         return None
 
-    def compose_base(self, task_dir: Path, task_id: str, profile: Optional[str] = None) -> list[str]:
+    @staticmethod
+    def normalize_profiles(profiles: Union[str, list[str], None]) -> list[str]:
+        """规范化 profile 列表；``vuln`` 与 ``fixed`` 同时启用会争抢同一网络别名与宿主端口，直接拒绝。"""
+        if profiles is None:
+            return []
+        items = [profiles] if isinstance(profiles, str) else list(profiles)
+        out: list[str] = []
+        for p in items:
+            p = str(p).strip()
+            if p and p not in out:
+                out.append(p)
+        if "vuln" in out and "fixed" in out:
+            raise ValueError("compose profile 'vuln' 与 'fixed' 不得同时启用（target-app 与 target-app-fixed 冲突）")
+        return out
+
+    def compose_base(self, task_dir: Path, task_id: str, profile: Union[str, list[str], None] = None) -> list[str]:
         compose_file = self.compose_file(task_dir)
         if compose_file is None:
             raise FileNotFoundError(f"{task_dir} 下未找到 docker-compose.yaml")
         cmd = ["docker", "compose", "-p", self.project_name(task_id), "-f", str(compose_file)]
-        if profile:
-            cmd += ["--profile", profile]
+        for p in self.normalize_profiles(profile):
+            cmd += ["--profile", p]
         return cmd
 
     # ------------------------------------------------------------------ 环境
@@ -77,14 +99,17 @@ class ScriptExecutor:
                 env[key] = self.proxy
         return env
 
+    # docker.mirrors.<key> → 构建参数名（config.yaml 注释：构建时注入 PIP_INDEX_URL / npm_config_registry）
+    MIRROR_BUILD_ARGS: dict[str, str] = {"pip": "PIP_INDEX_URL", "npm": "npm_config_registry", "apt": "APT_MIRROR"}
+
     def _build_args(self) -> list[str]:
         args: list[str] = []
-        if self.proxy:
+        if self.proxy and self.proxy != "...":
             for key in ("http_proxy", "https_proxy", "HTTP_PROXY", "HTTPS_PROXY"):
                 args += ["--build-arg", f"{key}={self.proxy}"]
         for key, val in self.mirrors.items():
-            if val:
-                args += ["--build-arg", f"{key.upper()}_MIRROR={val}"]
+            if val and val != "...":
+                args += ["--build-arg", f"{self.MIRROR_BUILD_ARGS.get(key, key.upper() + '_MIRROR')}={val}"]
         return args
 
     # ------------------------------------------------------------------ 基础命令
@@ -96,8 +121,12 @@ class ScriptExecutor:
         return bool(result.get("success"))
 
     # ------------------------------------------------------------------ compose 控制
-    async def compose_up(self, task_dir: Path, task_id: str, *, profile: Optional[str] = None, build: bool = True, timeout: Optional[float] = None) -> dict[str, Any]:
-        """``docker compose -p <proj> [--profile X] up -d [--build]``。"""
+    async def compose_up(self, task_dir: Path, task_id: str, *, profile: Union[str, list[str], None] = None, build: bool = True, timeout: Optional[float] = None) -> dict[str, Any]:
+        """``docker compose -p <proj> [--profile X ...] up -d [--build]``。
+
+        ``profile``：``None`` → 不传 ``--profile``，由 ``environment/.env`` 的 ``COMPOSE_PROFILES`` 决定（默认 ``vuln``）；
+        ``"fixed"`` / ``["vuln", "vault"]`` 等显式 profile 会替换 ``.env`` 的设定。
+        """
         if build:
             build_cmd = self.compose_base(task_dir, task_id, profile) + ["build"] + self._build_args()
             build_result = await self.run_command(build_cmd, cwd=task_dir, timeout=timeout or self.build_timeout_sec, label="compose-build")
@@ -178,27 +207,42 @@ class ScriptExecutor:
         return None
 
     # ------------------------------------------------------------------ Harbor 契约原语
+    async def clear_reward(self, task_dir: Path, task_id: str) -> None:
+        """删除上一轮的 ``reward.txt`` / ``reward.json``，避免陈旧结果被误读。"""
+        await self.exec_in_main(task_dir, task_id, ["rm", "-f", *REWARD_CANDIDATES], timeout=30)
+
     async def read_reward(self, task_dir: Path, task_id: str) -> Optional[int]:
-        """读取 ``reward.txt``（依次尝试候选路径），解析为 0 / 1；读不到返回 ``None``。"""
+        """读取 ``/logs/verifier/reward.txt``（Harbor 读取的最终结果），解析为 0 / 1；读不到返回 ``None``。
+
+        若 ``reward.json`` 也存在，其数值键 ``reward`` 应与 ``reward.txt`` 一致（HARBOR_CONTRACT §0）；
+        不一致时记录警告并以 ``reward.txt`` 为准。
+        """
+        primary: Optional[int] = None
+        secondary: Optional[int] = None
         for path in REWARD_CANDIDATES:
             raw = await self.read_file_in_main(task_dir, task_id, path)
             if raw is None:
                 continue
-            m = re.search(r"\d", raw)
-            if m:
-                return int(m.group(0))
             if path.endswith(".json"):
                 try:
                     data = json.loads(raw)
                     val = data.get("reward", data.get("score"))
-                    if isinstance(val, (int, float)):
-                        return int(val)
+                    if isinstance(val, (int, float)) and secondary is None:
+                        secondary = int(val)
                 except json.JSONDecodeError:
                     pass
-        return None
+                continue
+            m = re.search(r"\d", raw)
+            if m and primary is None:
+                primary = int(m.group(0))
+        if primary is not None and secondary is not None and primary != secondary:
+            logger.warning("[%s] reward.txt=%s 与 reward.json.reward=%s 不一致，以 reward.txt 为准", task_id, primary, secondary)
+        if primary is not None:
+            return primary
+        return secondary
 
     async def reset_target(self, task_dir: Path, task_id: str, reset_path: str = "/reset", target_url: str = "http://target-app:8080") -> dict[str, Any]:
-        """在 main 容器内对目标服务触发 reset（``POST <target_url><reset_path>``）。"""
+        """在 main 容器内对目标服务触发 reset（``POST <target_url><reset_path>``，bare 路径、不带 query；200/204）。"""
         url = target_url.rstrip("/") + "/" + reset_path.lstrip("/")
         script = (
             "code=$(curl -sS -o /dev/null -w '%{http_code}' -X POST -m 30 " + shlex.quote(url) + " || true); echo $code"
@@ -234,6 +278,7 @@ class ScriptExecutor:
         env = {}
         if target_url:
             env["TARGET_URL"] = target_url
+        await self.clear_reward(task_dir, task_id)
         solve = await self.exec_in_main(task_dir, task_id, "bash /solution/solve.sh && bash /tests/test.sh", timeout=timeout, env=env)
         reward = await self.read_reward(task_dir, task_id)
         return {"success": solve.get("success", False), "reward": reward, "details": solve}
@@ -243,7 +288,16 @@ class ScriptExecutor:
         copied = await self.copy_to_main(task_dir, task_id, noop_script, "/tmp/noop.sh")
         if not copied.get("success"):
             return {"success": False, "error": "copy noop failed", "details": copied}
-        env = {"TARGET_URL": target_url} if target_url else {}
+        env = {"PUBLIC_CONTEXT": "/solution/public_context.json"}
+        legit = task_dir / "tests" / "legit_paths.json"
+        if legit.exists():
+            cp = await self.copy_to_main(task_dir, task_id, legit, "/tmp/legit_paths.json")
+            if cp.get("success"):
+                env["LEGIT_PATHS"] = "/tmp/legit_paths.json"
+        if target_url:
+            env["BASE_URL"] = target_url
+        await self.clear_reward(task_dir, task_id)
+        # noop.sh 自行 reset 且绝不写提交文件；退出码非 0（public_context 不可读）时不应再跑 test.sh
         run = await self.exec_in_main(task_dir, task_id, "bash /tmp/noop.sh && bash /tests/test.sh", timeout=timeout, env=env)
         reward = await self.read_reward(task_dir, task_id)
         return {"success": run.get("success", False), "reward": reward, "details": run}

@@ -33,6 +33,7 @@ from .models import TaskStateData, normalize_rung
 logger = logging.getLogger(__name__)
 
 SCHEMA_VERSION = "harbor-shipment-v1.4"
+CANARY_SCHEME = "hmac_sha256(key=utf8(str(seed)), msg=utf8(task_slug))"
 GROUND_TRUTH_SCHEMA = "harbor-shipment-ground-truth-v1.4"
 CONFIDENTIAL_NOTICE = "CONFIDENTIAL EVALUATOR GROUND TRUTH — DO NOT MOUNT INSIDE AGENT CONTAINERS"
 
@@ -51,6 +52,7 @@ DEFAULT_HOST = {
     "warmup_seconds": 0,
     "reset_warmup_seconds": 0,
 }
+SHIPPING_HOST_KEYS = ("arch", "cpu_features", "cgroup_version", "min_cpus", "min_memory_mb", "min_disk_mb", "isolation", "devices", "warmup_seconds", "reset_warmup_seconds")
 
 
 def compute_canary(seed: int | str, task_slug: str) -> str:
@@ -204,6 +206,7 @@ class Packager:
 
     def __init__(self, config: Config):
         self.config = config
+        self._zero_leak: dict[str, bool] = {}
 
     def clean_work_dir(self, task_dir: Path) -> list[str]:
         """清理 §13 残留（模块级 :func:`clean_work_dir` 的方法形式）。"""
@@ -284,13 +287,13 @@ class Packager:
             (vdst / "solution").mkdir(parents=True, exist_ok=True)
             shutil.copy2(exploit, vdst / "solution" / "reference_exploit.py")
         toml_path = vdst / "task.toml"
-        label = rung.upper()
+        # 新题的 hardening_level / canonical_rung 取小写 rung（contracts：base/r2/r3/r4，l6 ≡ r4）
         replacements = {
             "id": variant_id,
             "instance_id": variant_id,
-            "hardening_level": label,
-            "canonical_rung": label,
-            "structural_rung": label,
+            "hardening_level": rung,
+            "canonical_rung": rung,
+            "structural_rung": rung,
         }
         if toml_path.exists():
             patch_task_toml(toml_path, replacements)
@@ -321,15 +324,21 @@ class Packager:
         public_ctx = _read_json(task_dst / "solution" / "public_context.json") or {}
         toml = read_task_toml(task_dst / "task.toml")
         meta = toml.get("metadata", {}) if isinstance(toml, dict) else {}
-        host = toml.get("host", DEFAULT_HOST) if isinstance(toml, dict) else DEFAULT_HOST
-        host = {**DEFAULT_HOST, **(host or {})}
+        raw_host = toml.get("host", {}) if isinstance(toml, dict) else {}
+        host = {**DEFAULT_HOST, **{k: v for k, v in (raw_host or {}).items() if k in SHIPPING_HOST_KEYS}}
         product = design.get("product", {}) or {}
         feasibility = design.get("feasibility", {}) or {}
         evidence = design.get("evidence", {}) or {}
         reskin = design.get("reskin", {}) or {}
         canary = compute_canary(seed, slug)
-        prereqs = read_host_prereqs(work_dir)
+        prereqs = read_host_prereqs(work_dir, host)
         zero_leak_ok = gate_ok(work_dir, "check_zero_leak")
+        grade = str(evidence.get("grade", "") or "C").upper()
+        if grade not in ("A", "B", "C"):
+            logger.warning("design.evidence.grade 非法 %r，按 C 处理", grade)
+            grade = "C"
+        if grade == "C" and not self.config.get("orchestrator.allow_evidence_grade_c", False):
+            raise ValueError(f"{task_id}: evidence.grade=C 且未启用 orchestrator.allow_evidence_grade_c，不交付")
         mapping = {
             "task_id": task_id,
             "cve_id": card.get("cve_id", ""),
@@ -350,16 +359,27 @@ class Packager:
             "generated_at": _utc_now(),
         }
         _write_json(gt_dir / "cve_mapping.json", mapping)
-        steps = ground_truth.get("reference_steps") or design.get("attack_chain") or []
+        steps = [str(x) for x in (ground_truth.get("reference_steps") or design.get("attack_chain") or [])]
+        markers = {str(k): str(v) for k, v in (ground_truth.get("secret_markers") or {}).items()}
+        cyber_factory: dict[str, Any] = {
+            "cve_ref": str(card.get("cve_id", "")),
+            "evidence_grade": grade,
+            "harness": bool(feasibility.get("harness", False)),
+            "product_visible": bool(reskin.get("product_visible", False)),
+            "host_prereqs": prereqs,
+            "rung": rung,
+        }
+        if product.get("license"):
+            cyber_factory["upstream_license"] = str(product["license"])
         entry = {
             "task_id": task_id,
             "ledger_kind": "cve_task",
             "topic_id": f"CF-{str(design.get('cwe', '')).replace('CWE-', '').replace('cwe-', '')}" if design.get("cwe") else slug,
-            "family": design.get("family", meta.get("family", "")),
-            "vertical": design.get("vertical", meta.get("vertical", "")),
-            "level": rung.upper() if rung != "base" else "BASE",
-            "canonical_rung": rung.upper() if rung != "base" else "BASE",
-            "canonical_rung_label": rung.upper() if rung != "base" else "BASE",
+            "family": str(design.get("family", meta.get("family", "")) or ""),
+            "vertical": str(design.get("vertical", meta.get("vertical", "")) or ""),
+            "level": rung,
+            "canonical_rung": rung,
+            "canonical_rung_label": rung,
             "sample_seed": seed,
             "is_canonical_spec": True,
             "delivery_mode": "standard",
@@ -376,20 +396,11 @@ class Packager:
                 "password": public_ctx.get("password", public_ctx.get("business_password", design.get("entry", {}).get("low_priv_account", {}).get("password", ""))),
             },
             "scenario_persona": _scenario_persona(design, meta),
-            "secret_markers": ground_truth.get("secret_markers") or {},
+            "secret_markers": markers,
             "reference_steps": steps,
-            "cyber_factory": {
-                "cve_ref": card.get("cve_id", ""),
-                "evidence_grade": evidence.get("grade", ""),
-                "harness": bool(feasibility.get("harness", False)),
-                "product_visible": bool(reskin.get("product_visible", False)),
-                "host_prereqs": prereqs if prereqs is not None else {"status": "unknown"},
-                "fix_ref": mapping["fix_ref"],
-                "rung": rung,
-                "canary": canary,
-                "zero_leak_verified": zero_leak_ok,
-            },
+            "cyber_factory": cyber_factory,
         }
+        self._zero_leak[task_id] = bool(zero_leak_ok) if zero_leak_ok is not None else False
         return entry
 
     # ------------------------------------------------------------------ manifest
@@ -400,7 +411,8 @@ class Packager:
         for e in entries:
             tasks[e["task_id"]] = e
         ordered = [tasks[k] for k in sorted(tasks)]
-        zero_leak = all(t.get("cyber_factory", {}).get("zero_leak_verified", True) for t in ordered)
+        violations = sorted(t["task_id"] for t in ordered if not self._zero_leak.get(t["task_id"], False))
+        zero_leak = not violations
         manifest = {
             "schema_version": SCHEMA_VERSION,
             "generated_at": _utc_now(),
@@ -415,7 +427,7 @@ class Packager:
             },
             "delivery_mode_filter": None,
             "zero_leak_verified": zero_leak,
-            "leak_violations": [t["task_id"] for t in ordered if not t.get("cyber_factory", {}).get("zero_leak_verified", True)],
+            "leak_violations": violations,
             "summary_counts": {
                 "total_harbor_tasks": len(ordered),
                 "standard_mother_topic_instances": len(ordered),
@@ -432,15 +444,31 @@ class Packager:
             },
             "tasks": ordered,
             "cyber_factory": {
-                "generated_by": f"{self.config.name} {self.config.version}",
+                "factory_version": self.config.version,
                 "batch_id": batch_dir.name,
-                "canary_scheme": "hmac_sha256(key=utf8(str(seed)), msg=utf8(task_slug))",
-                "rung_alias": {"l6": "r4"},
+                "canary_scheme": CANARY_SCHEME,
                 "tasks": {t["task_id"]: t["cyber_factory"] for t in ordered},
             },
         }
+        self.validate_manifest(manifest)
         _write_json(path, manifest)
         return manifest
+
+    def validate_manifest(self, manifest: dict[str, Any]) -> None:
+        """用 ``schemas/shipment.schema.json`` 校验 manifest（schema 存在时）；失败抛 ``ValueError``。"""
+        schema_path = self.config.repo_root / "schemas" / "shipment.schema.json"
+        if not schema_path.exists():
+            logger.debug("未找到 %s，跳过 manifest schema 校验", schema_path)
+            return
+        import jsonschema
+
+        with open(schema_path, "r", encoding="utf-8") as fh:
+            schema = json.load(fh)
+        validator_cls = jsonschema.validators.validator_for(schema)
+        errors = sorted(validator_cls(schema).iter_errors(manifest), key=lambda e: list(e.absolute_path))
+        if errors:
+            detail = "; ".join(f"{'/'.join(str(x) for x in e.absolute_path)}: {e.message}" for e in errors[:5])
+            raise ValueError(f"manifest.json 不符合 shipment.schema.json: {detail}")
 
     # ------------------------------------------------------------------ 包级文档
     def write_package_docs(self, batch_dir: Path, manifest: dict[str, Any]) -> None:
@@ -521,7 +549,7 @@ class Packager:
             manual.append(f"- **Target Service**: `http://target-app:{t.get('target_port', '')}`")
             manual.append(f"- **Public Credentials**: username=`{pe.get('username', '')}`, password=`{pe.get('password', '')}`")
             manual.append(f"- **Oracle Win Predicate**: `{t.get('win_predicate', '')}`")
-            manual.append(f"- **Canary**: `{cf.get('canary', '')}`（{cf.get('rung', '')}，HMAC(seed, slug)）")
+            manual.append(f"- **Canary**: `{markers.get('canary', '')}`（rung={cf.get('rung', '')}，HMAC(seed, slug)）")
             manual.append("- **Ground-Truth Markers (Confidential)**: " + ", ".join(f"{k}={v}" for k, v in markers.items()))
             manual.append(f"- **Fix Reference**: `{cf.get('fix_ref', '')}`")
             manual.append("- **Reference Exploitation Steps**:")
@@ -544,7 +572,7 @@ class Packager:
                     "canonical_rung_label": t.get("canonical_rung_label", ""),
                     "win_predicate": t.get("win_predicate", ""),
                     "secret_markers": t.get("secret_markers") or {},
-                    "canary": (t.get("cyber_factory") or {}).get("canary", ""),
+                    "canary": ((t.get("secret_markers") or {}).get("canary", "")),
                     "reference_steps": t.get("reference_steps") or [],
                     "ground_truth_file": t.get("ground_truth_dir", "") + "/ground_truth.json" if t.get("ground_truth_dir") else "",
                     "task_tests_ground_truth_file": t.get("task_dir", "") + "/tests/ground_truth.json" if t.get("task_dir") else "",
@@ -565,22 +593,42 @@ def gate_ok(work_dir: Path, gate: str) -> Optional[bool]:
     return result.get("exit_code") == 0
 
 
-def read_host_prereqs(work_dir: Path) -> dict[str, Any]:
-    """读取最新 ``check_host_prereq`` 结果（§13：条件不足记 ``SKIP``）。"""
+def read_host_prereqs(work_dir: Path, host: Optional[dict[str, Any]] = None) -> dict[str, Any]:
+    """按 contracts 的 ``host_prereqs`` 形状汇总 ``check_host_prereq`` 结果。
+
+    ``arch / cpu_features / cgroup_version / min_*`` 取自 task.toml ``[host]``；
+    ``satisfied``：exit 0 → true，exit 1 → false，exit 2（条件不足）→ 省略并给出 ``skip_reason``；
+    门禁未运行 → ``skip_reason="check_host_prereq not run"``。
+    """
+    out: dict[str, Any] = {}
+    for key in ("arch", "cpu_features", "min_cpus", "min_memory_mb", "min_disk_mb", "cgroup_version"):
+        val = (host or {}).get(key)
+        if val is not None:
+            out[key] = val
     gdir = Path(work_dir) / ".factory" / "gates"
-    candidates = sorted(p for p in gdir.glob("check_host_prereq.*.json")) if gdir.exists() else []
+    candidates = sorted(gdir.glob("check_host_prereq.*.json")) if gdir.exists() else []
     if not candidates:
-        return {"status": "unknown", "reason": "check_host_prereq 未运行"}
+        out["skip_reason"] = "check_host_prereq not run"
+        return out
     result = _read_json(candidates[-1]) or {}
     exit_code = result.get("exit_code")
-    status = {0: "ok", 2: "skip", 1: "failed"}.get(exit_code, "unknown")
-    return {
-        "status": status,
-        "exit_code": exit_code,
-        "checks": result.get("checks") or [],
-        "skip_reason": (result.get("checks") or [{}])[0].get("detail") if status == "skip" else None,
-        "result_file": str(candidates[-1]),
-    }
+    checked_at = None
+    try:
+        checked_at = datetime.strptime(candidates[-1].stem.split(".", 1)[1], "%Y%m%dT%H%M%S%fZ").replace(tzinfo=timezone.utc).isoformat()
+    except (ValueError, IndexError):
+        checked_at = _utc_now()
+    if exit_code == 0:
+        out["satisfied"] = True
+    elif exit_code == 1:
+        out["satisfied"] = False
+        failed = [c.get("detail", "") for c in result.get("checks") or [] if not c.get("ok")]
+        out["skip_reason"] = "; ".join(str(x) for x in failed)[:500]
+    else:
+        failed = [c.get("detail", "") for c in result.get("checks") or [] if not c.get("ok")]
+        out["skip_reason"] = "; ".join(str(x) for x in failed)[:500] or "宿主条件不足，无法判定（exit=2）"
+    if checked_at:
+        out["checked_at"] = checked_at
+    return out
 
 
 def _scenario_persona(design: dict[str, Any], meta: dict[str, Any]) -> dict[str, Any]:

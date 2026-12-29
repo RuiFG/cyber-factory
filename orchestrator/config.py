@@ -256,16 +256,22 @@ class Config:
         return float(self.get("orchestrator.abort_grace_sec", 10))
 
 
+DEFAULT_CONFIG_PATH: Path = REPO_ROOT / "config.yaml"
+
+
 def load_config(path: str | Path | None = None, *, repo_root: Path | None = None) -> Config:
     """读取 ``config.yaml`` 并与缺省值深合并。
 
     Args:
-        path: 配置文件路径；``None`` 或文件不存在时仅使用缺省值。
+        path: 配置文件路径；``None`` 时读取仓库根的 ``config.yaml``（由 contracts 工作包提供，与 §12 一致）。
+            文件不存在时仅使用 ``DEFAULT_CONFIG`` 中的缺省值。
         repo_root: 仓库根（用于解析 ``paths``）；缺省为本文件所在目录的上一级。
     """
     root = (repo_root or REPO_ROOT).resolve()
     data = deep_merge(DEFAULT_CONFIG, EXTENSION_DEFAULTS)
     source: Path | None = None
+    if path is None and DEFAULT_CONFIG_PATH.exists():
+        path = DEFAULT_CONFIG_PATH
     if path is not None:
         source = Path(path)
         if source.exists():

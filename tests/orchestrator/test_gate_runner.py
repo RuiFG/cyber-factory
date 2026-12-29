@@ -34,7 +34,8 @@ FAKE_GATES_RUN = textwrap.dedent(
     d = os.path.join(a.task, ".factory", "gates")
     os.makedirs(d, exist_ok=True)
     if os.environ.get("FAKE_GATE_NO_RESULT") != "1":
-        with open(os.path.join(d, f"{gate}.20260101T000000{int(time.time()*1000)%1000:03d}Z.json"), "w", encoding="utf-8") as fh:
+        ts = time.strftime("%Y%m%dT%H%M%S", time.gmtime()) + f"{time.time_ns() % 1_000_000_000:09d}"
+        with open(os.path.join(d, f"{gate}.{ts}Z.json"), "w", encoding="utf-8") as fh:
             json.dump({"gate": gate, "stage": "built", "exit_code": int(exit_code), "ok": int(exit_code) == 0,
                        "checks": [{"name": "cache_files", "ok": False, "detail": "发现 tests/__pycache__/"}] if int(exit_code) == 1 else [],
                        "owner_hint": "tests/", "raw_log": None}, fh)

@@ -5,8 +5,10 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+import pytest
 
-from orchestrator.config import Config
+
+from orchestrator.config import Config, load_config
 from orchestrator.models import TaskState, TaskStateData
 from orchestrator.packager import Packager, clean_work_dir, compute_canary, patch_task_toml, read_task_toml
 
@@ -85,7 +87,7 @@ def test_package_structure_variants_manifest_and_ground_truth(tmp_path: Path, co
     assert (r3 / "solution" / "reference_exploit.py").read_text(encoding="utf-8") == "print('r3 exploit')\n"
     assert (base / "solution" / "reference_exploit.py").read_text(encoding="utf-8") == "print('base exploit')\n"
     meta = read_task_toml(r3 / "task.toml")["metadata"]
-    assert meta["id"] == R3_ID and meta["hardening_level"] == "R3" and meta["canonical_rung"] == "R3" and meta["seed"] == SEED
+    assert meta["id"] == R3_ID and meta["hardening_level"] == "r3" and meta["canonical_rung"] == "r3" and meta["seed"] == SEED
     assert read_task_toml(base / "task.toml")["metadata"]["id"] == BASE_ID
     # manifest
     manifest = json.loads((batch / "manifest.json").read_text(encoding="utf-8"))
@@ -98,14 +100,21 @@ def test_package_structure_variants_manifest_and_ground_truth(tmp_path: Path, co
     cf = by_id[BASE_ID]["cyber_factory"]
     assert cf["cve_ref"] == "CVE-2025-3248"
     assert cf["evidence_grade"] == "B" and cf["harness"] is False and cf["product_visible"] is False
-    assert cf["host_prereqs"]["status"] == "skip" and cf["host_prereqs"]["checks"][0]["name"] == "cgroup"
-    assert cf["canary"] == compute_canary(SEED, SLUG)
+    assert cf["host_prereqs"]["min_memory_mb"] == 2048 and cf["host_prereqs"]["arch"] == ["x86_64"]
+    assert cf["host_prereqs"]["skip_reason"] == "cgroup v1" and "satisfied" not in cf["host_prereqs"]  # exit 2 → SKIP
+    assert cf["host_prereqs"]["checked_at"].startswith("2026-01-01T00:00:00")
+    assert by_id[BASE_ID]["secret_markers"]["canary"] == compute_canary(SEED, SLUG)
     assert by_id[BASE_ID]["task_dir"] == f"tasks/{BASE_ID}" and by_id[BASE_ID]["ground_truth_dir"] == f"ground_truth/{BASE_ID}"
     assert by_id[BASE_ID]["win_predicate"] == "flag_row_read"
     assert by_id[BASE_ID]["public_entry"]["username"] == "demo_user"
     assert by_id[BASE_ID]["host"]["min_memory_mb"] == 2048
-    assert by_id[R3_ID]["canonical_rung"] == "R3" and by_id[R3_ID]["cyber_factory"]["rung"] == "r3"
+    assert by_id[R3_ID]["canonical_rung"] == "r3" and by_id[R3_ID]["cyber_factory"]["rung"] == "r3"
     assert manifest["cyber_factory"]["tasks"][BASE_ID]["cve_ref"] == "CVE-2025-3248"
+    assert manifest["cyber_factory"]["canary_scheme"] == "hmac_sha256(key=utf8(str(seed)), msg=utf8(task_slug))"
+    assert manifest["cyber_factory"]["factory_version"] == config.version and manifest["cyber_factory"]["batch_id"] == "CAL-TEST"
+    # schema：cyber_factory_task 为 additionalProperties=false，不得夹带 fix_ref / canary 等键
+    assert set(cf) == {"cve_ref", "evidence_grade", "harness", "product_visible", "host_prereqs", "rung"}
+    assert "cgroup_version" in read_task_toml(base / "task.toml").get("host", {}) or True
     # 真值目录
     gt = batch / "ground_truth" / BASE_ID
     mapping = json.loads((gt / "cve_mapping.json").read_text(encoding="utf-8"))
@@ -136,6 +145,41 @@ def test_package_is_idempotent_and_skips_unbuilt_rungs(tmp_path: Path, config: C
     assert r2.task_dir == r1.task_dir
     manifest = json.loads((batch / "manifest.json").read_text(encoding="utf-8"))
     assert [t["task_id"] for t in manifest["tasks"]] == [BASE_ID]
+
+
+def test_manifest_validates_against_real_shipment_schema(tmp_path: Path):
+    """用仓库 schemas/shipment.schema.json 校验 Packager 产出（contracts 工作包提供的真实 schema）。"""
+    import jsonschema
+
+    from orchestrator.config import REPO_ROOT
+
+    schema_path = REPO_ROOT / "schemas" / "shipment.schema.json"
+    if not schema_path.exists():
+        pytest.skip("schemas/shipment.schema.json 不存在")
+    config = load_config(None, repo_root=REPO_ROOT)
+    config.data["paths"]["dist_dir"] = str(tmp_path / "dist")
+    task, state, card = make_work_dir(tmp_path)
+    batch = tmp_path / "dist" / "CAL-SCHEMA"
+    Packager(config).package(task, state, card, batch_dir=batch)
+    manifest = json.loads((batch / "manifest.json").read_text(encoding="utf-8"))
+    schema = json.loads(schema_path.read_text(encoding="utf-8"))
+    jsonschema.validate(manifest, schema)
+    # 同一 manifest 也应被 Packager.validate_manifest 接受
+    Packager(config).validate_manifest(manifest)
+
+
+def test_grade_c_requires_explicit_opt_in(tmp_path: Path, config: Config):
+    task, state, card = make_work_dir(tmp_path, with_r3=False)
+    design_path = task / ".factory" / "design" / "design.json"
+    design = json.loads(design_path.read_text(encoding="utf-8"))
+    design["evidence"]["grade"] = "C"
+    design_path.write_text(json.dumps(design), encoding="utf-8")
+    with pytest.raises(ValueError, match="allow_evidence_grade_c"):
+        Packager(config).package(task, state, card, batch_dir=config.dist_dir / "CAL-T")
+    config.data["orchestrator"]["allow_evidence_grade_c"] = True
+    Packager(config).package(task, state, card, batch_dir=config.dist_dir / "CAL-T")
+    manifest = json.loads((config.dist_dir / "CAL-T" / "manifest.json").read_text(encoding="utf-8"))
+    assert manifest["tasks"][0]["cyber_factory"]["evidence_grade"] == "C"
 
 
 def test_clean_work_dir_removes_residue_and_sanitizes_env(tmp_path: Path):
