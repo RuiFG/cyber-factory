@@ -1,0 +1,110 @@
+"""报告 md、transcript 导出、--list、CLI 端到端（fake workers）。"""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import yaml
+
+from orchestrator.config import Config
+from orchestrator.intake import run_intake, work_dir_for
+from orchestrator.models import TaskState, TaskStateData, Termination
+from orchestrator.report import export_transcripts, format_task_table, list_tasks, write_report_md
+from orchestrator.run import main
+from tests.orchestrator.conftest import write_cve
+
+
+def _result(cve: str, state: TaskState, task_id: str = "cf-1--base--s1", term: Termination | None = None):
+    from orchestrator.async_orchestrator import TaskRunResult
+
+    st = TaskStateData(task_id=task_id, cve_id=cve, state=state)
+    if term:
+        st.termination = term
+    st.add_usage("analyzer", {"input_tokens": 10, "output_tokens": 5})
+    return TaskRunResult(cve_id=cve, task_id=task_id, task_dir=Path("work") / cve, state=st, status=st.describe(), gate_first_pass={"check_research": "2026-01-01T10:00:00+00:00"}, retries={"analyzer": 1}, transcripts=[Path("work") / cve / ".factory/agents/analyzer/transcript.jsonl"])
+
+
+def test_write_report_md_rows_and_cost(tmp_path: Path):
+    log = tmp_path / "logs" / "orchestrator_20260101_000000.log"
+    log.parent.mkdir()
+    results = [
+        _result("CVE-2025-0001", TaskState.DONE),
+        _result("CVE-2025-0002", TaskState.FAILED, term=Termination(kind="failed", stage="validated", reason="gates failed: check_exploit_ready(exit=1)")),
+    ]
+    md = write_report_md(results, log, batch_id="CAL-T")
+    assert md.name == "orchestrator_20260101_000000.md"
+    text = md.read_text(encoding="utf-8")
+    assert "| CVE-2025-0001 | `cf-1--base--s1` | done |" in text
+    assert "failed(validated, gates failed: check_exploit_ready(exit=1))" in text
+    assert "research@10:00:00" in text
+    assert "| analyzer | 20 | 10 | 2 |" in text
+    assert "transcript.jsonl" in text
+    assert "题数：2；完成 `1`；提前终止 `1`；未完成 `0`" in text
+
+
+def test_export_transcripts_copies_existing_files(tmp_path: Path):
+    src = tmp_path / "work" / "CVE-1" / ".factory" / "agents" / "analyzer"
+    src.mkdir(parents=True)
+    (src / "transcript.jsonl").write_text('{"role":"user"}\n', encoding="utf-8")
+    r = _result("CVE-1", TaskState.DONE)
+    r.transcripts = [src / "transcript.jsonl", tmp_path / "missing.jsonl"]
+    copied = export_transcripts([r], tmp_path / "out")
+    assert copied == [tmp_path / "out" / "cf-1--base--s1" / "analyzer.jsonl"]
+    assert (tmp_path / "out" / "index.md").exists()
+
+
+def test_list_tasks_reads_state(tmp_path: Path, config: Config):
+    md = write_cve(config, "CVE-2025-0001")
+    write_cve(config, "CVE-2025-0002")
+    run_intake(md, config, batch_id="CAL-T")
+    st = TaskStateData.load(work_dir_for(config, "CVE-2025-0001"))
+    st.state = TaskState.BUILT
+    st.task_id = "cf-89-x--base--s1"
+    st.save(work_dir_for(config, "CVE-2025-0001"))
+    rows = list_tasks(config)
+    assert [r["cve_id"] for r in rows] == ["CVE-2025-0001", "CVE-2025-0002"]
+    assert rows[0]["status"] == "built" and rows[1]["status"] == "未处理"
+    table = format_task_table(rows)
+    assert "| CVE-2025-0001 | built | `cf-89-x--base--s1` |" in table and "未处理" in table
+
+
+def _paths(repo: Path) -> dict:
+    """paths 相对路径相对仓库根解析；这里配置文件在临时目录，故写绝对路径。"""
+    return {"paths": {k: str(repo / v) for k, v in {"input_dir": "original_cves_md", "work_dir": "work", "dist_dir": "dist", "logs_dir": "logs"}.items()}}
+
+
+def test_cli_list_and_fake_workers_end_to_end(tmp_path: Path, capsys):
+    repo = tmp_path / "repo"
+    (repo / "original_cves_md").mkdir(parents=True)
+    (repo / "original_cves_md" / "CVE-2025-3248.md").write_text("# CVE-2025-3248\n\nSQL injection in a vendor portal.\n", encoding="utf-8")
+    cfg_path = repo / "config.yaml"
+    cfg_path.write_text(yaml.safe_dump(_paths(repo)), encoding="utf-8")
+
+    assert main(["--list", "--config", str(cfg_path)]) == 0
+    assert "CVE-2025-3248" in capsys.readouterr().out
+
+    out = tmp_path / "transcripts"
+    code = main(["--cve", "CVE-2025-3248", "--config", str(cfg_path), "--fake-workers", "--export-transcripts", str(out), "--no-docker-cleanup"])
+    assert code == 0
+    reports = sorted((repo / "logs").glob("orchestrator_*.md"))
+    assert len(reports) == 1 and (repo / "logs" / (reports[0].stem + ".log")).exists()
+    text = reports[0].read_text(encoding="utf-8")
+    assert "| CVE-2025-3248 | `cf-89-quill--base--s" in text and "| done |" in text
+    assert (out / "index.md").exists()
+    state = json.loads((repo / "work" / "CVE-2025-3248" / ".factory" / "state.json").read_text(encoding="utf-8"))
+    assert state["state"] == "done"
+    # 再次运行（非 resume）会从头开始；--resume 则直接结束
+    assert main(["--cve", "CVE-2025-3248", "--config", str(cfg_path), "--fake-workers", "--resume"]) == 0
+
+
+def test_cli_dry_run_without_gates_reports_undetermined(tmp_path: Path):
+    repo = tmp_path / "repo"
+    (repo / "original_cves_md").mkdir(parents=True)
+    (repo / "original_cves_md" / "CVE-2025-3248.md").write_text("# CVE-2025-3248\n\nx\n", encoding="utf-8")
+    cfg_path = repo / "config.yaml"
+    cfg_path.write_text(yaml.safe_dump(_paths(repo)), encoding="utf-8")
+    code = main(["--cve", "CVE-2025-3248", "--config", str(cfg_path), "--dry-run"])
+    assert code == 0  # 没有 failed 任务
+    state = json.loads((repo / "work" / "CVE-2025-3248" / ".factory" / "state.json").read_text(encoding="utf-8"))
+    assert state["state"] == "intake" and state["gate_results"]["check_research"]["exit_code"] == 2
