@@ -1,0 +1,30 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Node / pi SDK runner
+node_modules/
+runner/dist/
+
+# Factory runtime outputs（由编排器生成，不入库）
+work/
+dist/
+logs/
+original_cves_md/
+
+# Secrets & local env
+.env
+.env.*
+*.key
+
+# Editors / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
