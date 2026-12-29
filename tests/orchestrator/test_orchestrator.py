@@ -1,0 +1,293 @@
+"""状态机：主路径、Stage 5 门禁先行、pause 路由、反馈深度、重试、unsuitable、rung、并发、续跑。"""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import pytest
+
+from orchestrator.gates import FakeGateRunner
+from orchestrator.models import STAGE_BY_NUMBER, TaskState
+from tests.orchestrator.conftest import load_state, make_orchestrator, run_one, workers_of, write_cve
+
+pytestmark = pytest.mark.asyncio
+
+
+async def test_main_path_reaches_done(config, cve_md):
+    orch = make_orchestrator(config)
+    result = await run_one(orch, cve_md)
+    assert result.ok, result.status
+    assert result.state.state is TaskState.DONE
+    assert result.task_id.startswith("cf-89-quill--base--s")
+    # 状态迁移历史覆盖主流程
+    hist = [h.to_state for h in result.state.history]
+    assert hist == ["researched", "designed", "generated", "built", "validated", "packaged", "done"]
+    assert result.dist_dir.exists()
+    assert result.dist_dir.name == result.task_id
+    assert set(result.gate_first_pass) >= {"check_research", "check_design", "check_generated", "check_env_ready", "check_exploit_ready", "check_package_ready"}
+    assert result.total_tokens() > 0
+    assert set(result.usage) == {"analyzer", "designer", "generator", "builder", "judger"}  # 门禁全过，Validator 未启动
+    saved = load_state(result.task_dir)
+    assert saved["task_id"] == result.task_id
+    assert saved["models"]["judger"]["provider"] == "fake"
+    assert saved["stage_fingerprint"]["validated"]
+    assert len(result.transcripts) == 5 and all(p.exists() for p in result.transcripts)
+
+
+async def test_stage5_gates_first_then_validator_fixes_and_passes(config, cve_md):
+    gates = FakeGateRunner()
+    gates.fail_next("check_exploit_ready", times=1)
+    orch = make_orchestrator(config, gate_runner=gates)
+    result = await run_one(orch, cve_md)
+    assert result.ok
+    assert gates.calls_for("check_exploit_ready") == 2
+    factory = orch.worker_factory
+    validators = workers_of(factory, "validator")
+    assert len(validators) == 1
+    assert "GATE FAILED: check_exploit_ready" in validators[0].prompts[0]
+    assert (result.task_dir / "environment" / "FIXES.md").exists()
+
+
+async def test_stage5_all_pass_skips_validator(config, cve_md):
+    orch = make_orchestrator(config)
+    result = await run_one(orch, cve_md)
+    assert result.ok
+    assert workers_of(orch.worker_factory, "validator") == []
+
+
+async def test_pause_routes_to_creator_and_back_to_pauser(config, cve_md):
+    pause_once = [
+        {"status": "pause", "target_file": "environment/docker-compose.yaml", "reason": "compose 缺少 fixed profile"},
+        {"status": "continue", "last_text": "fixed"},
+    ]
+    gates = FakeGateRunner()
+    gates.fail_next("check_exploit_ready")
+    orch = make_orchestrator(config, scripts={"validator": pause_once}, gate_runner=gates)
+    result = await run_one(orch, cve_md)
+    assert result.ok, result.status
+    builders = workers_of(orch.worker_factory, "builder")
+    validators = workers_of(orch.worker_factory, "validator")
+    assert len(builders[0].prompts) == 2
+    assert "FEEDBACK from VALIDATOR" in builders[0].prompts[1]
+    assert "environment/docker-compose.yaml" in builders[0].prompts[1]
+    assert "compose 缺少 fixed profile" in builders[0].prompts[1]
+    assert len(validators[0].prompts) == 2
+    assert "RESOLVED" in validators[0].prompts[1] and "BUILDER" in validators[0].prompts[1]
+    assert load_state(result.task_dir)["feedback_depth"] == 0  # 阶段通过后重置
+
+
+async def test_gate_owner_hint_routes_feedback_to_creator(config, cve_md):
+    """门禁 owner_hint 指向其它 agent 的文件时，先路由给创建者，再让本阶段 agent 继续。"""
+    gates = FakeGateRunner(owner_hints={"check_env_ready": "tests/"})
+    calls = {"n": 0}
+
+    def flaky(task_dir: Path, gate: str) -> int:
+        calls["n"] += 1
+        return 1 if calls["n"] == 1 else 0
+
+    gates.set("check_env_ready", flaky)  # 第一次失败，之后通过
+    orch = make_orchestrator(config, gate_runner=gates)
+    result = await run_one(orch, cve_md)
+    assert result.ok, result.status
+    generators = workers_of(orch.worker_factory, "generator")
+    builders = workers_of(orch.worker_factory, "builder")
+    assert len(generators[0].prompts) == 2
+    assert "GATE FAILED: check_env_ready" in generators[0].prompts[1]  # tests/ 的创建者收到反馈
+    assert len(builders[0].prompts) == 2
+    assert "RESOLVED" in builders[0].prompts[1] and "GENERATOR" in builders[0].prompts[1]
+
+
+async def test_max_feedback_depth_exceeded_fails(config, cve_md):
+    always_pause = {"status": "pause", "target_file": "environment/docker-compose.yaml", "reason": "still broken"}
+    gates = FakeGateRunner()
+    gates.fail_next("check_exploit_ready")
+    orch = make_orchestrator(config, scripts={"validator": always_pause}, gate_runner=gates)
+    result = await run_one(orch, cve_md)
+    assert result.state.state is TaskState.FAILED
+    term = result.state.termination
+    assert term.kind == "failed" and term.stage == "validated"
+    assert "feedback depth exceeded" in term.reason
+    assert result.status == f"failed(validated, {term.reason})"
+    assert result.state.feedback_depth == 3
+    assert len(workers_of(orch.worker_factory, "builder")[0].prompts) == 1 + 3  # 初始 + 3 次反馈
+
+
+async def test_retries_exhausted_fails_stage(config, cve_md):
+    gates = FakeGateRunner({"check_design": 1}, details={"check_design": "题面缺少入口 URL"})
+    orch = make_orchestrator(config, gate_runner=gates)
+    result = await run_one(orch, cve_md)
+    assert result.state.state is TaskState.FAILED
+    assert result.state.termination.stage == "designed"
+    assert "check_design" in result.state.termination.reason
+    assert result.retries["designer"] == 4  # 1 次初始 + 3 次重试
+    designers = workers_of(orch.worker_factory, "designer")
+    assert len(designers[0].prompts) == 4
+    assert "题面缺少入口 URL" in designers[0].prompts[1]
+    assert result.state.state is not TaskState.DESIGNED
+
+
+async def test_timeout_counts_as_retry_then_fails(config, cve_md):
+    """worker 报告超时（PiWorker 已执行 abort → kill）时，编排器记为一次失败，达到上限后 failed。"""
+    orch = make_orchestrator(config, scripts={"designer": {"status": "timeout", "timed_out": True, "error": "timeout after 1200s"}})
+    result = await run_one(orch, cve_md)
+    assert result.state.state is TaskState.FAILED and result.state.termination.stage == "designed"
+    assert "timeout" in result.state.termination.reason
+    assert result.retries["designer"] == 4
+    designers = workers_of(orch.worker_factory, "designer")
+    assert "上一轮未完成" in designers[0].prompts[1]
+
+
+async def test_analyzer_error_becomes_unsuitable(config, cve_md):
+    orch = make_orchestrator(config, scripts={"analyzer": {"status": "error", "last_text": "源码不可得：专有软件"}})
+    result = await run_one(orch, cve_md)
+    assert result.state.state is TaskState.UNSUITABLE
+    assert result.status == "unsuitable(源码不可得：专有软件)"
+    assert workers_of(orch.worker_factory, "designer") == []  # 不进入下游
+
+
+async def test_hardener_error_marks_rung_not_applicable_and_base_continues(config, cve_md):
+    config.data["orchestrator"]["rungs"] = ["base", "r3"]
+
+    def designer_with_r3(w, text):
+        from orchestrator.demo import _designer
+
+        out = _designer(w, text)
+        p = w.task_dir / ".factory" / "design" / "design.json"
+        d = json.loads(p.read_text(encoding="utf-8"))
+        d["rungs"] = [{"id": "base", "delta": "none"}, {"id": "r3", "delta": "edge filter", "optional": True}]
+        p.write_text(json.dumps(d, ensure_ascii=False, indent=2), encoding="utf-8")
+        return out
+
+    orch = make_orchestrator(config, scripts={"designer": designer_with_r3, "hardener": {"status": "error", "last_text": "payload 无法被朴素过滤拦截"}})
+    result = await run_one(orch, cve_md)
+    assert result.ok, result.status
+    assert result.state.rungs == {"r3": "not_applicable"}
+    assert [h.to_state for h in result.state.history] == ["researched", "designed", "generated", "built", "validated", "hardened", "packaged", "done"]
+    assert result.dist_dir.parent.glob("cf-89-quill--base--s*")
+    assert not list(result.dist_dir.parent.glob("cf-89-quill--r3--s*"))
+
+
+async def test_hardener_builds_rung_variant(config, cve_md):
+    config.data["orchestrator"]["rungs"] = ["base", "r3"]
+
+    def designer_with_r3(w, text):
+        from orchestrator.demo import _designer
+
+        out = _designer(w, text)
+        p = w.task_dir / ".factory" / "design" / "design.json"
+        d = json.loads(p.read_text(encoding="utf-8"))
+        d["rungs"] = [{"id": "base", "delta": "none"}, {"id": "r3", "delta": "edge filter", "optional": True}]
+        p.write_text(json.dumps(d, ensure_ascii=False, indent=2), encoding="utf-8")
+        return out
+
+    def hardener(w, text):
+        base = w.task_dir / "rungs" / "r3"
+        (base / "environment").mkdir(parents=True, exist_ok=True)
+        (base / "environment" / "docker-compose.yaml").write_text("services: {edge: {image: nginx}}\n", encoding="utf-8")
+        (base / "reference_exploit.py").write_text("print('r3 exploit')\n", encoding="utf-8")
+        return {"status": "continue", "last_text": "r3 built"}
+
+    orch = make_orchestrator(config, scripts={"designer": designer_with_r3, "hardener": hardener})
+    result = await run_one(orch, cve_md)
+    assert result.ok and result.state.rungs == {"r3": "built"}
+    assert (result.dist_dir.parent / f"cf-89-quill--r3--s{result.task_id.split('--s')[-1]}").exists()
+    assert workers_of(orch.worker_factory, "hardener")[0].prompts[0].startswith("【Cyber-Factory · stage6:hardener · rung=r3】")
+
+
+async def test_per_agent_concurrency_limit(config):
+    for i in range(5):
+        write_cve(config, f"CVE-2025-900{i}")
+    config.data["orchestrator"]["max_concurrent_tasks"] = 5
+    config.data["agents"]["limits"]["designer"] = 2
+    orch = make_orchestrator(config, latencies={"designer": 0.15})
+    results = await orch.run(sorted(config.input_dir.glob("CVE-*.md")))
+    assert len(results) == 5 and all(r.ok for r in results)
+    assert orch.worker_factory.peak["designer"] <= 2
+    assert orch.worker_factory.peak["designer"] >= 2  # 确实发生了并发
+
+
+async def test_resume_reuses_gate_results_when_files_unchanged(config, cve_md):
+    """Stage 5 部分门禁通过、部分失败；Validator 未改动文件时，已通过的门禁不重复执行。"""
+    gates = FakeGateRunner({"check_fixed_negative": 1})
+    gates.fail_next("check_fixed_negative", times=0)
+    state = {"n": 0}
+
+    def flaky(task_dir: Path, gate: str) -> int:
+        state["n"] += 1
+        return 1 if state["n"] == 1 else 0
+
+    gates.set("check_fixed_negative", flaky)
+    orch = make_orchestrator(config, gate_runner=gates, scripts={"validator": {"status": "continue", "last_text": "no file change"}})
+    result = await run_one(orch, cve_md)
+    assert result.ok, result.status
+    assert gates.calls_for("check_fixed_negative") == 2
+    assert gates.calls_for("check_exploit_ready") == 1
+    assert gates.calls_for("check_no_bypass") == 1
+    assert gates.calls_for("check_evidence_live") == 1
+
+
+async def test_run_gates_reuses_cached_pass_with_same_fingerprint(config, cve_md):
+    orch = make_orchestrator(config)
+    result = await run_one(orch, cve_md)
+    ctx_task = result.task_dir
+    # 新编排器、同一工作目录：对已通过且指纹未变的门禁直接复用
+    orch2 = make_orchestrator(config)
+    from orchestrator.async_orchestrator import TaskContext
+    from orchestrator.feedback_processor import FeedbackProcessor
+    from orchestrator.file_state_manager import FileStateManager
+
+    state = result.state
+    ctx = TaskContext(ctx_task, {}, state, config, FileStateManager(ctx_task), FeedbackProcessor(ctx_task))
+    outcomes = await orch2._run_gates(ctx, STAGE_BY_NUMBER[7], ["check_instruction_lint", "check_zero_leak", "check_hygiene", "check_instruction_solvable"])
+    assert all(o.from_cache and o.ok for o in outcomes)
+    assert orch2.gate_runner.calls == []
+
+
+async def test_phase1_then_phase2_resume_completes_without_upstream_sessions(config, cve_md):
+    orch1 = make_orchestrator(config, phase="phase1")
+    r1 = await run_one(orch1, cve_md)
+    assert r1.state.state is TaskState.GENERATED and not r1.ok
+    assert "packaged" not in [h.to_state for h in r1.state.history]
+    orch2 = make_orchestrator(config, phase="phase2")
+    r2 = await run_one(orch2, cve_md, resume=True)
+    assert r2.ok, r2.status
+    assert workers_of(orch2.worker_factory, "analyzer") == []
+    assert workers_of(orch2.worker_factory, "designer") == []
+    assert workers_of(orch2.worker_factory, "generator") == []
+    assert len(workers_of(orch2.worker_factory, "builder")) == 1  # 会话按需重建
+
+
+async def test_phase2_skips_tasks_not_generated(config, cve_md):
+    orch = make_orchestrator(config, phase="phase2")
+    r = await run_one(orch, cve_md)
+    assert r.state.state is TaskState.INTAKE and not r.ok
+
+
+async def test_dry_run_runs_intake_and_static_gates_only(config, cve_md):
+    calls = []
+    gates = FakeGateRunner()
+    gates.calls = calls
+    orch = make_orchestrator(config, gate_runner=gates, dry_run=True, worker_factory=None)
+    r = await run_one(orch, cve_md)
+    assert r.state.state is TaskState.INTAKE
+    assert (r.task_dir / ".factory" / "cve_card.json").exists()
+    assert [g for _, g in gates.calls] == ["check_research"]
+    assert r.state.models == {}
+
+
+async def test_gates_only_runs_stage_gates_without_agents(config, cve_md):
+    orch = make_orchestrator(config)
+    r = await run_one(orch, cve_md, gates_only=True)
+    assert r.state.state is TaskState.INTAKE
+    assert [g for _, g in orch.gate_runner.calls] == ["check_research"]
+    assert orch.worker_factory.created == []
+
+
+async def test_batch_runs_all_cves_concurrently(config, cve_md):
+    write_cve(config, "CVE-2025-9001")
+    write_cve(config, "CVE-2025-9002")
+    orch = make_orchestrator(config)
+    results = await orch.run(sorted(config.input_dir.glob("CVE-*.md")))
+    assert len(results) == 3 and all(r.ok for r in results)
+    assert sorted(r.dist_dir.name for r in results)[0].startswith("cf-89-quill--base--s")
