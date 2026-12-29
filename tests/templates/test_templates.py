@@ -721,8 +721,9 @@ def test_gitignore_required_entries_and_template_env_tracked() -> None:
     )
     for entry in required:
         assert entry in gi, entry
+    # 已跟踪或未跟踪都适用：git check-ignore 退出 1 表示未被忽略
     proc = subprocess.run(
-        ["git", "ls-files", "--others", "--exclude-standard", "templates/harbor_task/environment/.env"],
+        ["git", "check-ignore", "-q", "templates/harbor_task/environment/.env"],
         cwd=REPO_ROOT, capture_output=True, text=True,
     )
-    assert "templates/harbor_task/environment/.env" in proc.stdout, "模板 .env 不应被 .gitignore 忽略"
+    assert proc.returncode == 1, "模板 .env 不应被 .gitignore 忽略"
