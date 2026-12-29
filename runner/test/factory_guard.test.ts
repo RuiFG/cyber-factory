@@ -167,6 +167,43 @@ test("规则2 盲建（bash 侧，尽力而为）", () => {
 /* 规则 3：judger 只读可见范围                                           */
 /* ------------------------------------------------------------------ */
 
+test("规则 1 / 2：.factory/templates/ 下的骨架路径对所有 agent 放行（含 builder 读骨架内的 solution/、tests/）", () => {
+  // 编排器在 Intake 阶段把仓库的 templates/ 复制到 <task_dir>/.factory/templates/；盲建规则只针对 task-dir 顶层的
+  // solution/、tests/，会话目录规则只针对 .factory/agents/，骨架里的同名目录不受影响。
+  const skeleton = [
+    ".factory/templates/harbor_task/README.md",
+    ".factory/templates/harbor_task/environment/docker-compose.yaml",
+    ".factory/templates/harbor_task/environment/Dockerfile",
+    ".factory/templates/harbor_task/environment/.env",
+    ".factory/templates/harbor_task/environment/target-app/Dockerfile",
+    ".factory/templates/harbor_task/solution/reference_exploit.py",
+    ".factory/templates/harbor_task/solution/public_context.json",
+    ".factory/templates/harbor_task/tests/check.py",
+    ".factory/templates/harbor_task/tests/legit_paths.json",
+    ".factory/templates/noop.sh",
+    ".factory/templates/evidence/vault/README.md",
+  ];
+  for (const agent of ["generator", "designer", "validator", "builder", "analyzer", "hardener"] as const) {
+    for (const f of skeleton) {
+      for (const tool of ["read", "grep", "find", "ls"]) allowed(file(agent, tool, f), `${agent} ${tool} ${f}`);
+      allowed(bash(agent, `cat ${f}`), `${agent} bash cat ${f}`);
+    }
+  }
+  allowed(bash("generator", "cp -rn .factory/templates/harbor_task/. ."), "generator 复制骨架到工作目录");
+  allowed(bash("generator", "grep -rn '__CF_' .factory/templates/harbor_task"), "generator 在骨架中查找占位符");
+  allowed(bash("builder", "cp -r .factory/templates/evidence/vault environment/evidence/vault"), "builder 复制 vault sidecar 模板");
+  allowed(bash("builder", "diff -r .factory/templates/harbor_task/environment environment"), "builder 对照骨架");
+  allowed(
+    bash("validator", `docker compose -p ${TASK_ID} cp .factory/templates/noop.sh main:/tmp/noop.sh`),
+    "validator 把 noop.sh 题内副本复制进容器",
+  );
+  // 对照：顶层的 solution/、tests/ 与会话目录仍受限制，../ 回绕进 .factory/agents/ 也会被识别
+  blocked(file("builder", "read", "tests/check.py"), "builder read 顶层 tests/");
+  blocked(file("builder", "read", "solution/reference_exploit.py"), "builder read 顶层 solution/");
+  blocked(file("generator", "read", ".factory/agents/judger/plan.json"), "generator read 会话目录");
+  blocked(bash("builder", "cat .factory/templates/harbor_task/../../agents/builder/transcript.jsonl"), "经骨架目录回绕到会话目录");
+});
+
 test("规则3 judger：仅可见四个文件", () => {
   for (const p of ["instruction.md", "solution/public_context.json", ".factory/research/public.md", "task.toml"]) {
     allowed(file("judger", "read", p), `judger read ${p}`);

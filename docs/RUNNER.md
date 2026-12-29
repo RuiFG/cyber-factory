@@ -126,7 +126,10 @@ Node ≥ 22.18 可直接运行 `.ts`（原生类型剥离）；更旧的 Node �
 | 3' | bash：目录之外的绝对路径 | 全部 | 参数是 `task-dir` 之外的绝对路径（`/x`、`C:/x`、`~`、`$HOME`）或以 `../` 开头的逃逸，且命令不是 docker / git / node / npm 等；放行 `/tmp`、`/var/tmp`、系统临时目录、`/dev/null` 等设备、`/proc` 与 `/sys`（`*/environ` 除外）、node 可执行文件、runner 自身路径、`allowedOutsidePaths` | block |
 
 放行说明：`task-deps/` 内的 `fix.diff` 对 builder **可见**（`fixed` profile 的 `patched` 阶段需要它，
-见 `templates/harbor_task/`）；`docker run … pip install`、`docker compose exec … npm install`、`cat > Dockerfile <<EOF … RUN pip install` 等
+见 `templates/harbor_task/`）；编排器在 Intake 阶段把仓库的 `templates/` 复制到 `<task-dir>/.factory/templates/`，
+该目录下的骨架路径（含 `harbor_task/solution/…`、`harbor_task/tests/…`）对所有 agent 可读——盲建规则只针对 task-dir
+顶层的 `solution/`、`tests/`，会话目录规则只针对 `.factory/agents/`；仓库根目录的 `templates/`、`schemas/`、`docs/`
+位于 task-dir 之外，agent 不能直接访问；`docker run … pip install`、`docker compose exec … npm install`、`cat > Dockerfile <<EOF … RUN pip install` 等
 容器内 / Dockerfile 内的安装不被规则 6 拦截；路径解析是纯词法的，不解析符号链接。
 
 ### bash 路径规则（1' / 2' / 3'）如何工作
@@ -163,6 +166,10 @@ Node ≥ 22.18 可直接运行 `.ts`（原生类型剥离）；更旧的 Node �
 
 ## 4. 用假会话跑测试
 
+除了 runner 自身的单元测试，`test/prompt_commands.test.ts` 还会把 `agents/*.md` 里示范的全部命令（行内代码与 shell 代码块）
+逐条过一遍 guard：除提示词中明确作为禁例的命令外都必须放行，禁例都必须被拦截。修改提示词里的命令写法或 guard 规则任一方时，
+另一方的不一致都会在这里暴露。
+
 ```bash
 cd runner
 npm install            # 默认 registry；不可达时 npm_config_registry=https://registry.npmmirror.com npm install
@@ -188,6 +195,12 @@ node runner/scripts/smoke.ts --agent judger --task-dir <dir> --config <cfg.json>
 ## 6. 集成注意事项
 
 - `prompts_dir` 请传绝对路径（或以仓库根为 cwd 启动 worker）；提示词文件名固定为 `agents/<agent>.md`。
+- 提示词里的模板引用一律指向题内副本 `.factory/templates/harbor_task/…` 与 `.factory/templates/noop.sh`（Intake 阶段复制）。
+- compose 项目名 `<project>` = `docker.compose_project_prefix`（默认 `cf-`）+ `task_id`，与门禁脚本一致；提示词要求 agent 以
+  编排器本轮提示给出的项目名为准，没有给出时读 `.factory/state.json` 的 `task_id` 再加前缀。guard 只要求项目名包含 `task_id`，
+  但用别的名字会与门禁各起一套容器。
+- `/solution`、`/tests`、`/logs/verifier`、`/workspace` 是容器内路径，提示词一律写成 `docker compose -p <project> exec main …` 的形式；
+  在宿主上直接执行会被目录外路径规则拦截。
 - `settled.res_xml` / `transcript.jsonl` 的路径是绝对路径；`.factory/agents/<agent>/` 由 worker 自行创建。
 - pause 路由：`settled.status == "pause"` 时 `settled.target_file` 与 `-res.xml` 的 `<target_file>` 一致，可直接用于 `ownership.json` 查表。
 - Judger 没有写工具，`plan.json` / `review.md` 由 worker 从 `<plan>` / `<message>` 落盘；`<plan>` 不是合法 JSON 时写入 `{"steps":[],"_error":…}`。

@@ -26,7 +26,7 @@
 
 ## Resources
 
-**可读**：`.factory/cve_card.json`（含 CVE 编号，保密）、`docs/HARBOR_CONTRACT.md`、工作目录内任意文件。
+**可读**：`.factory/cve_card.json`（含 CVE 编号，保密）、工作目录内任意文件（含 `.factory/templates/harbor_task/README.md`）。仓库根目录的 `docs/`、`schemas/`、`templates/` 位于工作目录之外，guard 不允许访问；模板的题内副本在 `.factory/templates/`（Intake 阶段由编排器复制）。
 **可写**（全部在 `.factory/research/` 下）：
 
 | 路径 | 内容 | 读者 |

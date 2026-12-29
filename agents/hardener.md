@@ -37,16 +37,19 @@ rungs/<rung_id>/
 
 ## Resources
 
-**可读**：工作目录内全部文件——`design.json`（`rungs`、`attack_chain`、`canary`）、`.factory/research/*.md`、`solution/**`、`tests/**`、`environment/**`、`task.toml`、`templates/harbor_task/**`、`docs/HARBOR_CONTRACT.md`、`.factory/gates/*`。
+**可读**：工作目录内全部文件——`design.json`（`rungs`、`attack_chain`、`canary`）、`.factory/research/*.md`、`solution/**`、`tests/**`、`environment/**`、`task.toml`、`.factory/templates/harbor_task/**`、`.factory/gates/*`。仓库根目录的 `docs/`、`schemas/`、`templates/` 位于工作目录之外，guard 不允许访问；模板的题内副本在 `.factory/templates/`（Intake 阶段由编排器复制）。
 **可写**：`rungs/<rung_id>/**`。不要修改 BASE 的任何文件（`environment/`、`solution/`、`tests/`、`task.toml`）。
 **工具**：`read`、`write`、`edit`、`grep`、`find`、`ls`、`bash`（含 Docker，用于自测变体）。
 
 ## Docker 使用规范（guard 强制）
 
-- `docker compose` 必须带 `-p <task_id>`；`docker run` 必须带 `--name <task_id>-<用途>`。
-- 自测变体时不要污染 BASE 的容器：先 `docker compose -p <task_id> down`，用一个临时目录叠加
+**compose 项目名 `<project>`** = `docker.compose_project_prefix`（默认 `cf-`）+ `task_id`。以编排器在本轮提示里给出的 compose 项目名为准；没有给出时，从 `.factory/state.json` 的 `task_id` 字段读取（没有该文件时用编排器给出的题目标识，即工作目录名），再加上述前缀。门禁脚本使用同一个项目名——换成别的名字会另起一套容器并争抢宿主端口。`docker run` 的容器名仍用 `--name <task_id>-<用途>`。
+
+- 所有 `docker compose` 命令必须带 `-p <project>`；所有 `docker run` 必须带 `--name <task_id>-<用途>`。
+- `/solution`、`/tests`、`/logs/verifier`、`/workspace` 都是容器内的路径，一律通过 `docker compose -p <project> exec main …` 访问。
+- 自测变体时不要污染 BASE 的容器：先 `docker compose -p <project> down`，用一个临时目录叠加
   `environment/` 与 `rungs/<rung_id>/environment/` 后再 `up`；测完 `down` 并删除临时目录。
-- 禁止 prune / 批量 `docker rm $(docker ps ...)`；禁止宿主 `pip install` / `npm install` / `apt`。
+- 禁止 `docker system prune` 等 prune 命令与批量 `docker rm -f $(docker ps -aq)`；禁止宿主 `pip install`、`npm install`、`apt-get install`。
 
 ## 硬性规则
 
@@ -67,7 +70,7 @@ rungs/<rung_id>/
 对应门禁 `check_rung_delta`（编排器执行；你应先自测）：
 
 - [ ] `diff -r environment rungs/<rung_id>/environment` 非空；
-- [ ] 叠加后的变体能 `docker compose -p <id> up -d --build` 并健康；
+- [ ] 叠加后的变体能 `docker compose -p <project> up -d --build` 并健康；
 - [ ] r3 / r4：BASE 的 `reference_exploit.py` 在变体上 reward = 0，变体自己的 exploit reward = 1；
 - [ ] r2：变体 exploit reward = 1（BASE exploit 允许通过）；
 - [ ] 变体 exploit 在 `fixed` profile 上 reward = 0；
