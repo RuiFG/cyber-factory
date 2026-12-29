@@ -1,0 +1,3 @@
+# 本地依赖与构建产物（根 .gitignore 亦有同样规则，此处保证 runner/ 可独立识别）
+node_modules/
+dist/
