@@ -1,6 +1,7 @@
 """§8 · check_env_ready —— Stage 4 Builder 产物验收（Docker）。
 
-判定：``docker compose -p <prefix><task_id> --profile vuln up -d --build`` 在 build_timeout_sec 内健康；
+静态子项：compose 文件存在、含 main / target-app、新契约的 profile / 网络 / working_dir / .env 要求。
+动态子项（Docker）：``docker compose -p <prefix><task_id> --profile vuln up -d --build`` 在 build_timeout_sec 内健康；
 ``/healthz`` 200；``--profile fixed`` 同样健康；镜像内无 ``.git``、``fix.diff``、``tests/``、``solution/``。
 Docker 不可用 → 退出码 2。compose 缺 ``main`` 服务按缺陷计（对应现有 22 题）。
 
@@ -175,6 +176,10 @@ def run(task_dir: Path, ctx: TaskContext) -> GateResult:
     else:
         res.add(Check.skip("fixed_profile_declared", "旧契约：vuln / fixed profile 与 .env 为 §6.5 新增要求，单列为版本差异", owner="builder"))
 
+    if ctx.static_only:
+        for name in ("up_vuln", "up_fixed", "image_clean_main", "profile_isolation"):
+            res.add(Check.unknown(name, "静态模式（--static）未执行动态子项", owner="builder", target="environment/"))
+        return res.finalize(OWNER_DEFAULT)
     res.add(docker_check())
     if not docker_available():
         res.add(Check.unknown("up_vuln", "Docker 不可用", owner="builder", target="environment/"))

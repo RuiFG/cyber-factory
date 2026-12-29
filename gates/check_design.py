@@ -20,7 +20,6 @@ from gates.common import (
     TaskContext,
     leak_check,
     lint_instruction,
-    load_json,
     validate_schema,
 )
 

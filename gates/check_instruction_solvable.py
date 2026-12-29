@@ -102,6 +102,9 @@ def run(task_dir: Path, ctx: TaskContext) -> GateResult:
         res.add(Check.fail("plan_valid", f"Judger 计划只有 {len(steps)} 步，不足 {MIN_STEPS} 步", owner="judger", target=PLAN_TARGET))
         return res.finalize(OWNER_DEFAULT)
     res.add(Check.pass_("plan_valid", f"Judger 计划 {len(steps)} 步", owner="judger", target=PLAN_TARGET))
+    if ctx.static_only:
+        res.add(Check.unknown("plan_steps_execute", "静态模式（--static）未执行动态子项", owner="judger", target=OWNER_DEFAULT))
+        return res.finalize(OWNER_DEFAULT)
     res.add(docker_check())
     if not docker_available():
         res.add(Check.unknown("plan_steps_execute", "Docker 不可用", owner="judger", target=OWNER_DEFAULT))

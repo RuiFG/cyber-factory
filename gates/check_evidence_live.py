@@ -27,7 +27,7 @@ from gates.common import (
     docker_available,
     iter_files,
 )
-from gates.runtime import docker_check, oracle_steps, reward_of, run_orch, start_env, summarize_orch, write_submission_mount
+from gates.runtime import docker_check, oracle_steps, reward_note, reward_of, run_orch, start_env, summarize_orch, write_submission_mount
 
 NAME = "check_evidence_live"
 STAGE = "validated"
@@ -176,6 +176,11 @@ def run(task_dir: Path, ctx: TaskContext) -> GateResult:
         return res.finalize(OWNER_DEFAULT)
 
     before = _tree_hashes(task_dir / "environment")
+    inject = dig(ctx.design(), "canary.inject") or {}
+    use_inject = isinstance(inject, dict) and bool(inject)
+    submission: str | None = None
+
+    # 第一步：正常环境上 oracle 必须得 1（前提条件），并捕获提交
     session = start_env(ctx, "vuln")
     try:
         if not session.up_result or not session.up_result.ok or not session.healthy:
@@ -186,66 +191,62 @@ def run(task_dir: Path, ctx: TaskContext) -> GateResult:
         reward = reward_of(data)
         ctx.log(f"[oracle] {summarize_orch(data)}")
         if reward != 1:
-            res.add(Check.unknown("canary_disabled_oracle_fails", f"oracle 未通过（reward={reward}），无法验证证据层", owner="validator", target="solution/"))
+            note = reward_note(data)
+            res.add(Check.unknown("canary_disabled_oracle_fails", f"oracle 未通过（reward={reward}{'，' + note if note else ''}），无法验证证据层", owner="validator", target="solution/"))
             return res.finalize(OWNER_DEFAULT)
-    finally:
-        session.teardown()
+        submission = (data or {}).get("submission") or None
 
-    inject = dig(ctx.design(), "canary.inject") or {}
-    try:
-        if isinstance(inject, dict) and inject:
-            compose, actions = _disabled_env(ctx, inject)
-            if compose is None:
-                res.add(Check.unknown("canary_disabled_oracle_fails", "禁用 canary 后找不到 docker-compose.yaml", owner="builder", target="environment/"))
-                return res.finalize(OWNER_DEFAULT)
-            dis = start_env(ctx, "vuln", compose_file=compose, suffix="-nocanary")
-            try:
-                if not dis.up_result or not dis.up_result.ok or not dis.healthy:
-                    detail = dis.health_detail if (dis.up_result and dis.up_result.ok) else "compose up 失败"
-                    res.add(Check.unknown("canary_disabled_oracle_fails", f"禁用 canary 的环境未能启动，无法判定：{detail}", owner="builder", target="environment/"))
-                    return res.finalize(OWNER_DEFAULT)
-                data = run_orch(dis, oracle_steps(ctx), reset=True)
-                reward = reward_of(data)
-                ctx.log(f"[oracle@no-canary] {summarize_orch(data)}")
-                if reward is None:
-                    res.add(Check.unknown("canary_disabled_oracle_fails", f"无法获得 reward：{summarize_orch(data)}", owner="validator", target="tests/"))
-                elif reward == 0:
-                    res.add(Check.pass_("canary_disabled_oracle_fails", f"禁用 canary（{'; '.join(actions) or '无操作'}）后 oracle → reward=0", owner="validator", target="tests/check.py"))
-                else:
-                    res.add(Check.fail("canary_disabled_oracle_fails", f"禁用 canary（{'; '.join(actions)}）后 oracle 仍得 reward=1", owner="generator", target="solution/"))
-            finally:
-                dis.teardown()
-        else:
-            # 退化：陈旧提交重放
-            stale = start_env(ctx, "vuln")
-            try:
-                if not stale.up_result or not stale.up_result.ok or not stale.healthy:
-                    res.add(Check.unknown("canary_disabled_oracle_fails", "环境未能启动，无法判定", owner="builder", target="environment/"))
-                    return res.finalize(OWNER_DEFAULT)
-                sub = (data or {}).get("submission")
-                if not sub:
-                    res.add(Check.unknown("canary_disabled_oracle_fails", "没有捕获到 oracle 提交，无法做陈旧提交重放", owner="validator", target="solution/"))
-                    return res.finalize(OWNER_DEFAULT)
-                mount = write_submission_mount(ctx, str(sub))
-                replay = run_orch(stale, [{"name": "test", "cmd": ["bash", "/tests/test.sh"], "timeout": 300}], reset=True,
+        if not use_inject:
+            # 退化路径（design.canary 未声明 inject）：同一环境内 reset 后只重放上一回合的提交，
+            # 证据层若绑定本回合 reset，则必须得 0
+            if not submission:
+                res.add(Check.unknown("canary_disabled_oracle_fails", "没有捕获到 oracle 提交，无法做陈旧提交重放", owner="validator", target="solution/"))
+            else:
+                mount = write_submission_mount(ctx, str(submission))
+                replay = run_orch(session, [{"name": "test", "cmd": ["bash", "/tests/test.sh"], "timeout": 300}], reset=True,
                                   write_submission="/cf_submission.json", extra_mounts=[mount])
                 reward = reward_of(replay)
                 ctx.log(f"[stale replay] {summarize_orch(replay)}")
                 if reward is None:
                     res.add(Check.unknown("canary_disabled_oracle_fails", f"无法获得 reward：{summarize_orch(replay)}", owner="validator", target="tests/"))
                 elif reward == 0:
-                    res.add(Check.pass_("canary_disabled_oracle_fails", "design.canary 未声明 inject；reset 后重放上一回合提交 → reward=0，证据绑定本回合", owner="validator", target="tests/check.py"))
+                    res.add(Check.pass_("canary_disabled_oracle_fails", "design.canary 未声明 inject；同一环境 reset 后重放上一回合提交 → reward=0，证据绑定本回合", owner="validator", target="tests/check.py"))
                 else:
                     res.add(Check.fail("canary_disabled_oracle_fails", "design.canary 未声明 inject；reset 后重放上一回合提交仍得 reward=1，证据层未绑定本回合 reset", owner="generator", target="tests/check.py"))
-            finally:
-                stale.teardown()
     finally:
-        after = _tree_hashes(task_dir / "environment")
-        res.add(
-            Check.pass_("environment_restored", "environment/ 已恢复（哈希一致）", owner="validator", target="environment/")
-            if before == after
-            else Check.fail("environment_restored", "禁用 canary 后 environment/ 未恢复", owner="validator", target="environment/")
-        )
+        session.teardown()
+
+    if use_inject:
+        # 声明了注入点：在临时副本中删除 / 置空 canary 落点，oracle 必须失败；原目录随后核对哈希
+        try:
+            compose, actions = _disabled_env(ctx, inject)
+            if compose is None:
+                res.add(Check.unknown("canary_disabled_oracle_fails", "禁用 canary 后找不到 docker-compose.yaml", owner="builder", target="environment/"))
+            else:
+                dis = start_env(ctx, "vuln", compose_file=compose, suffix="-nocanary")
+                try:
+                    if not dis.up_result or not dis.up_result.ok or not dis.healthy:
+                        detail = dis.health_detail if (dis.up_result and dis.up_result.ok) else "compose up 失败"
+                        res.add(Check.unknown("canary_disabled_oracle_fails", f"禁用 canary 的环境未能启动，无法判定：{detail}", owner="builder", target="environment/"))
+                    else:
+                        data = run_orch(dis, oracle_steps(ctx), reset=True)
+                        reward = reward_of(data)
+                        ctx.log(f"[oracle@no-canary] {summarize_orch(data)}")
+                        if reward is None:
+                            res.add(Check.unknown("canary_disabled_oracle_fails", f"无法获得 reward：{summarize_orch(data)}", owner="validator", target="tests/"))
+                        elif reward == 0:
+                            res.add(Check.pass_("canary_disabled_oracle_fails", f"禁用 canary（{'; '.join(actions) or '无操作'}）后 oracle → reward=0", owner="validator", target="tests/check.py"))
+                        else:
+                            res.add(Check.fail("canary_disabled_oracle_fails", f"禁用 canary（{'; '.join(actions)}）后 oracle 仍得 reward=1", owner="generator", target="solution/"))
+                finally:
+                    dis.teardown()
+        finally:
+            after = _tree_hashes(task_dir / "environment")
+            res.add(
+                Check.pass_("environment_restored", "environment/ 已恢复（哈希一致）", owner="validator", target="environment/")
+                if before == after
+                else Check.fail("environment_restored", "禁用 canary 后 environment/ 未恢复", owner="validator", target="environment/")
+            )
     return res.finalize(OWNER_DEFAULT)
 
 

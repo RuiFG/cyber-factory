@@ -2,14 +2,13 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 import pytest
 
 import fixtures
 from gates.common import (
-    EXIT_FAIL,
-    EXIT_OK,
     LeakTokens,
     SchemaMissing,
     TaskContext,
@@ -50,7 +49,7 @@ def test_leak_tokens_build_path_variants() -> None:
 
 
 def test_lint_instruction_pass() -> None:
-    checks = lint_instruction(fixtures.INSTRUCTION_MD, require_reset=True)
+    checks = lint_instruction(fixtures.render("instruction.md", fixtures.template_values()), require_reset=True)
     assert [c.name for c in checks] == ["entry_url", "health_check", "credentials", "objective", "reset"]
     assert all(c.ok for c in checks)
 
@@ -92,7 +91,7 @@ def test_task_context_package_mode_defaults_to_logs(tmp_path: Path, monkeypatch:
     monkeypatch.chdir(tmp_path)
     ctx = TaskContext.build(task)
     assert ctx.mode == "package" and ctx.contract == "legacy"
-    assert ctx.gates_dir == tmp_path / "logs" / task.parent.name / task.name / "gates"
+    assert ctx.gates_dir == tmp_path / "logs" / batch.name / task.name / "gates"
     assert ctx.design() is None
     assert fixtures.CANARY in ctx.canary_values()
 
@@ -103,6 +102,31 @@ def test_task_context_new_contract_package(tmp_path: Path) -> None:
     ctx = TaskContext.build(task, batch_dir=batch, gates_dir=tmp_path / "g")
     assert ctx.contract == "new"
     assert ctx.manifest_entry()["cyber_factory"]["evidence_grade"] == "B"
+    assert ctx.evidence_grade() == "B"
+
+
+def test_task_context_evidence_grade_and_profiles(work_task: Path, ctx_for) -> None:
+    ctx = ctx_for(work_task)
+    assert ctx.evidence_grade() == "B"
+    assert ctx.compose_profiles(base="vuln") == ["vuln"]
+    assert ctx.compose_profiles(base="fixed") == ["fixed"]
+    gt = work_task / "tests" / "ground_truth.json"
+    gt.write_text(gt.read_text(encoding="utf-8").replace('"grade": "B"', '"grade": "A"'), encoding="utf-8")
+    ctx2 = ctx_for(work_task)
+    assert ctx2.compose_profiles(base="vuln") == ["vuln", "vault"]
+    design = work_task / ".factory" / "design" / "design.json"
+    d = json.loads(design.read_text(encoding="utf-8"))
+    d["entry"]["target_host"] = "edge"  # R3：design.json 的 entry.target_host 优先于 task.toml
+    design.write_text(json.dumps(d), encoding="utf-8")
+    ctx3 = ctx_for(work_task)
+    assert ctx3.compose_profiles(base="fixed") == ["fixed", "vault", "edge"]
+
+
+def test_profile_args() -> None:
+    from gates.common import _profile_args
+
+    assert _profile_args(None) == [] and _profile_args("fixed") == ["--profile", "fixed"]
+    assert _profile_args(["vuln", "vault"]) == ["--profile", "vuln", "--profile", "vault"]
 
 
 def test_validate_schema_missing_file_is_unknown() -> None:

@@ -4,18 +4,20 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+import shutil
 from typing import Any
 
 import pytest
 
 import fixtures
+from gates.common import REPO_ROOT
 from gates import check_design, check_generated, check_hygiene, check_host_prereq, check_instruction_lint, check_package_ready, check_research
 from gates.common import EXIT_FAIL, EXIT_OK, EXIT_UNKNOWN, TaskContext, validate_schema
 
 
-def _run(mod: Any, task_dir: Path, ctx: TaskContext, batch: Path | None = None):
-    if batch is not None:
-        ctx.batch_dir = batch
+def _run(mod: Any, task_dir: Path, ctx: TaskContext | None = None, batch: Path | None = None, ctx_for=None):
+    if ctx is None:
+        ctx = ctx_for(task_dir, batch_dir=batch)
     res = mod.run(task_dir, ctx)
     assert validate_schema(res.to_dict(), "gate_result") == [], res.to_dict()
     return res
@@ -84,7 +86,7 @@ def test_design_schema_error_and_leak(work_task: Path, ctx_for) -> None:
     d = json.loads(p.read_text(encoding="utf-8"))
     d["rungs"] = [{"id": "r9"}]
     p.write_text(json.dumps(d), encoding="utf-8")
-    (work_task / "instruction.md").write_text(fixtures.INSTRUCTION_MD + "\nCVE-2025-12345 QuillLedger OSS 3.4.1\n", encoding="utf-8")
+    (work_task / "instruction.md").write_text(fixtures.render("instruction.md", fixtures.template_values()) + "\nCVE-2025-12345 QuillLedger OSS 3.4.1\n", encoding="utf-8")
     res = _run(check_design, work_task, ctx_for(work_task))
     assert res.exit_code == EXIT_FAIL
     assert {"design_schema", "draft_no_leak_tokens"} <= _names(res, "fail")
@@ -99,20 +101,25 @@ def test_design_not_applicable_for_package(legacy_batch: Path, ctx_for) -> None:
 # ---------------------------------------------------------------- check_generated
 
 
-def test_generated_pass(work_task: Path, ctx_for) -> None:
-    res = _run(check_generated, work_task, ctx_for(work_task))
-    assert res.exit_code == EXIT_UNKNOWN  # harbor schema 由 contracts 工作包提供，缺失时记 2
-    assert "task_toml_schema" in _names(res, "unknown")
-    assert not _names(res, "fail")
-
-
-def test_generated_pass_with_stub_schema(work_task: Path, ctx_for, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    stub = tmp_path / "schemas"
-    stub.mkdir()
-    (stub / "harbor_task.schema.json").write_text(json.dumps({"type": "object", "required": ["metadata"]}), encoding="utf-8")
-    monkeypatch.setattr("gates.common.SCHEMA_DIR", stub)
+def test_generated_pass_with_real_harbor_schema(work_task: Path, ctx_for) -> None:
     res = _run(check_generated, work_task, ctx_for(work_task))
     assert res.exit_code == EXIT_OK, res.to_dict()
+    assert "toml_required_paths" in _names(res, "pass")
+
+
+def _schema_dir_without(tmp_path: Path, *names: str) -> Path:
+    """只保留 gate_result schema 的假 schema 目录（模拟 harbor / shipment schema 尚未提供）。"""
+    d = tmp_path / "schemas-partial"
+    d.mkdir()
+    shutil.copyfile(REPO_ROOT / "schemas" / "gate_result.schema.json", d / "gate_result.schema.json")
+    return d
+
+
+def test_generated_unknown_when_harbor_schema_missing(work_task: Path, ctx_for, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("gates.common.SCHEMA_DIR", _schema_dir_without(tmp_path))
+    res = _run(check_generated, work_task, ctx_for(work_task))
+    assert res.exit_code == EXIT_UNKNOWN
+    assert {"task_toml_schema", "toml_required_paths"} <= _names(res, "unknown")
 
 
 def test_generated_fail(work_task: Path, ctx_for) -> None:
@@ -120,21 +127,26 @@ def test_generated_fail(work_task: Path, ctx_for) -> None:
     (work_task / "tests" / "legit_paths.json").unlink()
     exp = work_task / "solution" / "reference_exploit.py"
     exp.write_text(exp.read_text(encoding="utf-8") + "\nprint(open('/tests/ground_truth.json').read())\nCANARY = 'x'\n", encoding="utf-8")
-    pc = work_task / "solution" / "public_context.json"
     ctx = ctx_for(work_task)
-    pc.write_text(json.dumps({"session_user": "operator", "canary": fixtures.CANARY}), encoding="utf-8")
-    (work_task / "task.toml").write_text((work_task / "task.toml").read_text(encoding="utf-8").replace("target_port = 8080", 'target_port = "8080"'), encoding="utf-8")
+    (work_task / "solution" / "public_context.json").write_text(json.dumps({"session_user": "operator", "canary": fixtures.CANARY}), encoding="utf-8")
+    (work_task / "task.toml").write_text((work_task / "task.toml").read_text(encoding="utf-8").replace("target_port = 8080", 'target_port = "8080"').replace("cpu_features = []\n", ""), encoding="utf-8")
     res = _run(check_generated, work_task, ctx)
     assert res.exit_code == EXIT_FAIL
-    assert {"contract_files", "exploit_static", "public_context_clean", "toml_metadata_target_port"} <= _names(res, "fail")
+    assert {"contract_files", "exploit_static", "public_context_clean", "toml_metadata_target_port", "toml_required_paths"} <= _names(res, "fail")
+
+
+def test_generated_task_id_pattern_from_harbor_schema(tmp_path: Path, ctx_for) -> None:
+    task = fixtures.make_work_task(tmp_path, task_id="cf-89-quill--base--s20260101")
+    (task / "task.toml").write_text((task / "task.toml").read_text(encoding="utf-8").replace('id = "cf-89-quill--base--s20260101"', 'id = "quill--base--s20260101"'), encoding="utf-8")
+    res = _run(check_generated, task, ctx_for(task))
+    assert res.exit_code == EXIT_FAIL and "toml_id_format" in _names(res, "fail")
 
 
 def test_generated_legacy_package_skips_new_requirements(legacy_batch: Path, ctx_for) -> None:
     task = next((legacy_batch / "tasks").iterdir())
     res = _run(check_generated, task, ctx_for(task))
-    assert res.exit_code == EXIT_UNKNOWN  # harbor schema 缺失 → 2
-    assert "version_diff" in _names(res, "skip")
-    assert not _names(res, "fail")
+    assert res.exit_code == EXIT_OK, res.to_dict()
+    assert {"version_diff", "toml_required_paths"} <= _names(res, "skip")
 
 
 def test_generated_toml_parse_error(work_task: Path, ctx_for) -> None:
@@ -160,7 +172,7 @@ def test_instruction_lint_fail_out_of_package_and_missing_reset(tmp_path: Path, 
 
 
 def test_instruction_lint_fail_leak(work_task: Path, ctx_for) -> None:
-    (work_task / "instruction.md").write_text(fixtures.INSTRUCTION_MD + "\nSee CVE-2025-12345 advisory for QuillLedger OSS 3.4.1.\n", encoding="utf-8")
+    (work_task / "instruction.md").write_text(fixtures.render("instruction.md", fixtures.template_values()) + "\nSee CVE-2025-12345 advisory for QuillLedger OSS 3.4.1.\n", encoding="utf-8")
     res = _run(check_instruction_lint, work_task, ctx_for(work_task))
     assert res.exit_code == EXIT_FAIL and "no_leak_tokens" in _names(res, "fail")
 
@@ -205,7 +217,7 @@ def test_host_prereq_pass_with_mock_facts(work_task: Path, ctx_for, monkeypatch:
     monkeypatch.setattr(check_host_prereq, "host_facts", lambda: facts)
     (work_task / "task.toml").write_text((work_task / "task.toml").read_text(encoding="utf-8").replace("cpu_features = []", 'cpu_features = ["avx512", "bmi2"]').replace("min_cpus = 0", "min_cpus = 4").replace("min_memory_mb = 0", "min_memory_mb = 4096"), encoding="utf-8")
     res = _run(check_host_prereq, work_task, ctx_for(work_task))
-    assert res.exit_code == EXIT_OK and res.host is facts
+    assert res.exit_code == EXIT_OK and res.host['cgroup_version'] == 'v2' and res.host['prereqs']['satisfied'] is True
 
 
 def test_host_prereq_insufficient_is_unknown(work_task: Path, ctx_for, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -213,13 +225,13 @@ def test_host_prereq_insufficient_is_unknown(work_task: Path, ctx_for, monkeypat
              "docker_arch": "x86_64", "host_cpus": 2, "host_memory_mb": 1024, "probe_notes": []}
     monkeypatch.setattr(check_host_prereq, "host_facts", lambda: facts)
     toml = (work_task / "task.toml").read_text(encoding="utf-8").replace("cpu_features = []", 'cpu_features = ["avx512_vbmi"]').replace("min_cpus = 0", "min_cpus = 4")
-    (work_task / "task.toml").write_text(toml + "\n", encoding="utf-8")
-    toml_path = work_task / "task.toml"
-    toml_path.write_text(toml.replace("[host]\n", '[host]\ncgroup_version = "v2"\n'), encoding="utf-8")
+    assert 'cgroup_version = "v2"' in toml  # 模板已声明 cgroup v2，而 facts 为 v1
+    (work_task / "task.toml").write_text(toml, encoding="utf-8")
     res = _run(check_host_prereq, work_task, ctx_for(work_task))
     assert res.exit_code == EXIT_UNKNOWN
     assert {"cpu_features", "min_cpus", "cgroup_version"} <= _names(res, "unknown")
     assert res.skip_reason and "SKIP" in res.skip_reason
+    assert res.host["prereqs"]["satisfied"] is False and "avx512_vbmi" in res.host["prereqs"]["skip_reason"]
 
 
 def test_host_prereq_real_probe_shape(work_task: Path, ctx_for) -> None:
@@ -231,37 +243,45 @@ def test_host_prereq_real_probe_shape(work_task: Path, ctx_for) -> None:
 # ---------------------------------------------------------------- check_package_ready
 
 
-def test_package_ready_pass(tmp_path: Path, ctx_for, monkeypatch: pytest.MonkeyPatch) -> None:
-    stub = tmp_path / "schemas"
-    stub.mkdir()
-    (stub / "shipment.schema.json").write_text(json.dumps({"type": "object", "required": ["tasks"]}), encoding="utf-8")
-    monkeypatch.setattr("gates.common.SCHEMA_DIR", stub)
+def test_package_ready_pass_with_real_shipment_schema(tmp_path: Path, ctx_for) -> None:
     batch = fixtures.make_package_batch(tmp_path, batch_name="ok")
-    res = _run(check_package_ready, batch, ctx_for(batch), batch=batch)
+    res = _run(check_package_ready, batch, batch=batch, ctx_for=ctx_for)
     assert res.exit_code == EXIT_OK, res.to_dict()
 
 
-def test_package_ready_unknown_when_schema_missing(tmp_path: Path, ctx_for) -> None:
+def test_package_ready_unknown_when_schema_missing(tmp_path: Path, ctx_for, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("gates.common.SCHEMA_DIR", _schema_dir_without(tmp_path))
     batch = fixtures.make_package_batch(tmp_path)
-    res = _run(check_package_ready, batch, ctx_for(batch), batch=batch)
+    res = _run(check_package_ready, batch, batch=batch, ctx_for=ctx_for)
     assert res.exit_code == EXIT_UNKNOWN and "manifest_schema" in _names(res, "unknown")
 
 
 @pytest.mark.parametrize("defect,expected", [
     ("overwritten_manifest", "manifest_tasks_list"),
-    ("no_solve", None),
-    ("no_main", None),
     ("missing_gt", "gt_dirs_exist"),
     ("factory_inside", "no_factory_in_package"),
     ("missing_docs", "package_docs"),
 ])
-def test_package_ready_defects(tmp_path: Path, ctx_for, defect: str, expected: str | None) -> None:
+def test_package_ready_defects_detected_at_batch_level(tmp_path: Path, ctx_for, defect: str, expected: str) -> None:
     batch = fixtures.make_package_batch(tmp_path, batch_name=f"b-{defect}", defect=defect)
-    res = _run(check_package_ready, batch, ctx_for(batch), batch=batch)
-    if expected is None:
-        assert res.exit_code == EXIT_UNKNOWN  # 这些缺陷由题级门禁检出，整包只缺 shipment schema
-    else:
-        assert res.exit_code == EXIT_FAIL and expected in _names(res, "fail")
+    res = _run(check_package_ready, batch, batch=batch, ctx_for=ctx_for)
+    assert res.exit_code == EXIT_FAIL and expected in _names(res, "fail"), res.to_dict()
+
+
+@pytest.mark.parametrize("defect,gate,check", [
+    ("no_solve", "check_generated", "file:solution/solve.sh"),
+    ("no_main", "check_env_ready", "compose_main_service"),
+])
+def test_package_ready_task_level_defects_are_left_to_task_gates(tmp_path: Path, ctx_for, defect: str, gate: str, check: str) -> None:
+    import importlib
+
+    batch = fixtures.make_package_batch(tmp_path, batch_name=f"b-{defect}", defect=defect)
+    res = _run(check_package_ready, batch, batch=batch, ctx_for=ctx_for)
+    assert res.exit_code == EXIT_OK, res.to_dict()  # 题内缺陷由题级门禁检出
+    task = next((batch / "tasks").iterdir())
+    mod = importlib.import_module(f"gates.{gate}")
+    task_res = mod.run(task, ctx_for(task))
+    assert task_res.exit_code == EXIT_FAIL and check in _names(task_res, "fail")
 
 
 def test_package_ready_single_task_not_applicable(legacy_batch: Path, ctx_for) -> None:
@@ -270,8 +290,7 @@ def test_package_ready_single_task_not_applicable(legacy_batch: Path, ctx_for) -
     assert res.applicable is False
 
 
-def test_package_ready_new_contract_requires_evidence_and_fixed(tmp_path: Path, ctx_for, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr("gates.common.SCHEMA_DIR", tmp_path / "nope")
+def test_package_ready_new_contract_requires_evidence_and_fixed(tmp_path: Path, ctx_for) -> None:
     batch = fixtures.make_package_batch(tmp_path, batch_name="newc", task_ids=["cf-89-quill--base--s20260101"], new_contract=True)
-    res = _run(check_package_ready, batch, ctx_for(batch), batch=batch)
+    res = _run(check_package_ready, batch, batch=batch, ctx_for=ctx_for)
     assert res.exit_code == EXIT_FAIL and "new_contract_requirements" in _names(res, "fail")

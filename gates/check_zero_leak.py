@@ -68,7 +68,7 @@ def run(task_dir: Path, ctx: TaskContext) -> GateResult:
     else:
         hits = []
         for d in dirs:
-            hits.extend(tk.scan_tree(d, root=task_dir))
+            hits.extend(tk.scan_tree(d))
         if hits:
             sample = "; ".join(str(h) for h in hits[:4])
             res.add(Check.fail("static:target_app_static_dirs", f"{len(hits)} 处命中：{sample}", owner="generator", target="environment/target-app/"))

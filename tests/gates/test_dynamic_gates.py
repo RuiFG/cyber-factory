@@ -26,23 +26,20 @@ def _names(res, status: str) -> set[str]:
 
 
 class FakeSession:
-    def __init__(self, healthy: bool = True):
+    def __init__(self, ctx=None, healthy: bool = True):
         self.up_result = CmdResult(["up"], 0, "", "", 1.0)
         self.healthy = healthy
         self.health_detail = "ok" if healthy else "unhealthy"
         self.compose_file = Path("compose.yaml")
         self.suffix = ""
+        self.profiles = ["vuln"]
         self.solution_dir = None
         self.tests_dir = None
         self.extra_mounts = {}
-        torn = self
-
-        class _Ctx:
-            base_url = "http://target-app:8080"
-
-        self.ctx = _Ctx()  # type: ignore[assignment]
+        self.ctx = ctx
 
     base_url = "http://target-app:8080"
+    host = None
 
     def teardown(self) -> None:
         self.torn_down = True
@@ -53,7 +50,8 @@ def _patch(monkeypatch: pytest.MonkeyPatch, rewards: list[int | None], healthy: 
     seq = iter(rewards)
 
     def start_env(ctx, profile, **kw):
-        s = FakeSession(healthy)
+        s = FakeSession(ctx, healthy)
+        s.profiles = [profile] if isinstance(profile, str) else list(profile)
         sessions.append(s)
         return s
 
@@ -251,10 +249,31 @@ def test_solvable_unknown_without_plan(tmp_path: Path, ctx_for, monkeypatch: pyt
     assert res.exit_code == EXIT_UNKNOWN and "plan_exists" in _names(res, "unknown")
 
 
+def test_solvable_invalid_plan_is_failure_for_judger(work_task: Path, ctx_for) -> None:
+    plan = work_task / ".factory" / "agents" / "judger" / "plan.json"
+    plan.write_text(json.dumps({"steps": [], "_error": "invalid JSON in <plan>"}), encoding="utf-8")
+    res = _run(check_instruction_solvable, work_task, ctx_for(work_task))
+    assert res.exit_code == EXIT_FAIL and res.owner_hint == ".factory/agents/judger/plan.json"
+    plan.write_text(json.dumps({"steps": [{"method": "GET", "url": "/healthz", "expect": {"status": 200}}]}), encoding="utf-8")
+    res = _run(check_instruction_solvable, work_task, ctx_for(work_task))
+    assert res.exit_code == EXIT_FAIL and "plan_valid" in _names(res, "fail")
+
+
+def test_build_request_handles_body_and_relative_url() -> None:
+    from gates.check_instruction_solvable import build_request
+
+    req = build_request({"method": "post", "url": "/api/login", "headers": {"X-A": "1"}, "body": {"username": "u"}}, "http://target-app:8080")
+    assert req["url"] == "http://target-app:8080/api/login" and req["method"] == "POST"
+    assert req["headers"] == {"X-A": "1", "Content-Type": "application/json"} and json.loads(req["body"]) == {"username": "u"}
+    req = build_request({"method": "GET", "url": "http://other/api", "body": None}, "http://target-app:8080")
+    assert req["url"] == "http://other/api" and req["body"] is None and "Content-Type" not in req["headers"]
+    req = build_request({"method": "GET", "url": "api/me", "body": "raw=text"}, "http://target-app:8080")
+    assert req["url"] == "http://target-app:8080/api/me" and req["body"] == "raw=text"
+
+
 def test_solvable_pass_and_fail(work_task: Path, ctx_for, monkeypatch: pytest.MonkeyPatch) -> None:
     _patch(monkeypatch, [])
     good = {"results": [{"status": 200, "body": "{\"ok\": true}"}, {"status": 200, "body": ""}, {"status": 200, "body": "{\"user\": \"operator\"}"}]}
-    monkeypatch.setattr("gates.runtime.parse_tagged", lambda out, tag: good)
     monkeypatch.setattr("gates.check_instruction_solvable.parse_tagged", lambda out, tag: good)
 
     class _R:
@@ -268,6 +287,31 @@ def test_solvable_pass_and_fail(work_task: Path, ctx_for, monkeypatch: pytest.Mo
     monkeypatch.setattr("gates.check_instruction_solvable.parse_tagged", lambda out, tag: bad)
     res = _run(check_instruction_solvable, work_task, ctx_for(work_task))
     assert res.exit_code == EXIT_FAIL and "plan_steps_execute" in _names(res, "fail")
+
+
+# ---------------------------------------------------------------- reward 一致性
+
+
+def test_reward_of_requires_txt_json_consistency() -> None:
+    from gates.runtime import reward_note, reward_of
+
+    assert reward_of({"reward": 1}) == 1
+    assert reward_of({"reward": 1, "reward_json": 1}) == 1
+    assert reward_of({"reward": 1, "reward_json": 0}) is None
+    assert reward_of({"reward": 0, "reward_json": "invalid"}) is None
+    assert reward_of({"reward": None}) is None and reward_of(None) is None
+    assert "不一致" in reward_note({"reward": 1, "reward_json": 0})
+
+
+def test_exploit_ready_unknown_when_reward_files_disagree(work_task: Path, ctx_for, monkeypatch: pytest.MonkeyPatch) -> None:
+    _patch(monkeypatch, [])
+
+    def run_orch(session, steps, **kw):
+        return {"reset": 200, "steps": [{"name": "solve", "rc": 0}], "reward": 1, "reward_json": 0}
+
+    monkeypatch.setattr(check_exploit_ready, "run_orch", run_orch)
+    res = _run(check_exploit_ready, work_task, ctx_for(work_task))
+    assert res.exit_code == EXIT_UNKNOWN and "oracle_on_vuln" in _names(res, "unknown")
 
 
 # ---------------------------------------------------------------- check_evidence_live（静态部分）

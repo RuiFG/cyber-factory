@@ -13,7 +13,6 @@ from pathlib import Path
 from typing import Any
 
 from gates.common import (
-    SCHEMA_DIR,
     STAGE_3_SOLUTION_FILES,
     STAGE_3_TEST_FILES,
     STAGE_3_TOP_FILES,
@@ -35,14 +34,17 @@ OWNER_DEFAULT = "solution/"
 
 RE_FORBIDDEN = re.compile(r"/tests|ground_truth|CANARY\s*=", re.IGNORECASE)
 RE_ORACLE_IO = re.compile(r"\b(urllib|requests|socket|subprocess|http\.client|open)\s*[.(]")
-RE_LOCAL_FILE_READ = re.compile(r"Path\(\s*['\"]/|open\(\s*['\"]/")
+# 读取容器内绝对路径文件（/workspace 除外：run_solution.py 会把提交写到 /workspace）
+RE_LOCAL_FILE_READ = re.compile(r"(?:Path\(\s*|open\(\s*)['\"]/(?!workspace)")
 
 LEGIT_PATHS_REQUIRED_KEYS = ("method", "path", "expect_status")
 
 
 def harbor_extension() -> dict[str, Any]:
     """读取 harbor_task_v1_4.schema.json 的 ``x-cyber-factory`` 注解（required_paths / task_id_pattern）；缺失时返回 {}。"""
-    path = SCHEMA_DIR / "harbor_task_v1_4.schema.json"
+    from gates import common
+
+    path = common.SCHEMA_DIR / "harbor_task_v1_4.schema.json"  # 运行时取值，便于测试替换 schema 目录
     if not path.is_file():
         return {}
     try:
@@ -195,7 +197,7 @@ def run(task_dir: Path, ctx: TaskContext) -> GateResult:
             res.add(*_toml_type_checks(toml, ctx))
             res.add(*_required_paths_checks(toml, ctx))
             try:
-                errors = validate_schema(toml, "harbor_task")
+                errors = validate_schema(toml, "harbor_task_v1_4")
                 res.add(
                     Check.fail("task_toml_schema", "; ".join(errors[:5]), owner="generator", target="task.toml")
                     if errors

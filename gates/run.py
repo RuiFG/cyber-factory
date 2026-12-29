@@ -59,6 +59,10 @@ GATE_NAMES: tuple[str, ...] = (
 )
 
 
+#: 既有静态子项又有动态子项的门禁：--static 模式仍执行其静态部分，动态子项记为无法判定
+HYBRID_GATES: frozenset[str] = frozenset({"check_zero_leak", "check_evidence_live", "check_env_ready", "check_rung_delta", "check_instruction_solvable"})
+
+
 def load_gate(name: str) -> Any:
     if name not in GATE_NAMES:
         raise KeyError(f"未知门禁 {name!r}，可用：{', '.join(GATE_NAMES)}")
@@ -78,7 +82,8 @@ def select_gates(args: argparse.Namespace) -> list[str]:
                 raise SystemExit(f"未知门禁 {n!r}，可用：{', '.join(GATE_NAMES)}")
         return names
     if args.static:
-        return [g for g in GATE_NAMES if not gate_meta(g).needs_docker]
+        # 静态模式：纯静态门禁 + 混合门禁的静态子项（动态子项记为无法判定）
+        return [g for g in GATE_NAMES if not gate_meta(g).needs_docker or g in HYBRID_GATES]
     if args.dynamic:
         return [g for g in GATE_NAMES if gate_meta(g).needs_docker]
     return list(GATE_NAMES)

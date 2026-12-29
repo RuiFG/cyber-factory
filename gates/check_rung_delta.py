@@ -19,7 +19,6 @@ import re
 import shutil
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
 
 from gates.common import (
     RUNG_ALIASES,
@@ -28,7 +27,6 @@ from gates.common import (
     TaskContext,
     docker_available,
     iter_files,
-    parse_task_id,
 )
 from gates.runtime import docker_check, oracle_steps, reward_of, run_orch, start_env, summarize_orch
 
@@ -147,8 +145,11 @@ def run(task_dir: Path, ctx: TaskContext) -> GateResult:
     pairs, why = discover_pairs(task_dir, ctx)
     if not pairs:
         return res.not_applicable(why or "无配对档位", OWNER_DEFAULT)
-    docker_ok = docker_available()
-    res.add(docker_check())
+    if ctx.static_only:
+        docker_ok = False
+    else:
+        docker_ok = docker_available()
+        res.add(docker_check())
 
     for pair in pairs:
         tag = pair.rung
@@ -164,9 +165,10 @@ def run(task_dir: Path, ctx: TaskContext) -> GateResult:
             else Check.fail(f"env_diff_{tag}", f"{pair.label} 的 environment/ 与 BASE 逐字节相同（伪加固）", owner="hardener", target="rungs/")
         )
         if not docker_ok:
-            res.add(Check.unknown(f"low_on_high_{tag}", "Docker 不可用", owner="hardener", target="rungs/"))
-            res.add(Check.unknown(f"high_on_high_{tag}", "Docker 不可用", owner="hardener", target="rungs/"))
-            res.add(Check.unknown(f"high_on_fixed_{tag}", "Docker 不可用", owner="hardener", target="rungs/"))
+            why = "静态模式（--static）未执行动态子项" if ctx.static_only else "Docker 不可用"
+            res.add(Check.unknown(f"low_on_high_{tag}", why, owner="hardener", target="rungs/"))
+            res.add(Check.unknown(f"high_on_high_{tag}", why, owner="hardener", target="rungs/"))
+            res.add(Check.unknown(f"high_on_fixed_{tag}", why, owner="hardener", target="rungs/"))
             continue
 
         compose_file = pair.rung_env / "docker-compose.yaml"
@@ -180,9 +182,13 @@ def run(task_dir: Path, ctx: TaskContext) -> GateResult:
             continue
 
         # 2) 高档环境（vuln profile）
-        session = start_env(ctx, "vuln", compose_file=compose_file, suffix=f"-{tag}")
-        if "edge" in ctx.declared_profiles(compose_file):
-            session.host = "edge"  # R3：被测入口为 edge 反向代理（task.toml target_host=edge）
+        # R3 变体经 edge 反向代理（Hardener 提供 environment/edge/nginx.conf）：显式启用 edge profile，入口 host 为 edge。
+        # 模板 compose 对所有题都声明了 edge 服务，因此以 nginx.conf 是否存在为准，而不是看 profile 是否声明。
+        uses_edge = "edge" in ctx.declared_profiles(compose_file) and (compose_file.parent / "edge" / "nginx.conf").is_file()
+        rung_profiles = ["vuln"] + (["edge"] if uses_edge else [])
+        session = start_env(ctx, rung_profiles, compose_file=compose_file, suffix=f"-{tag}")
+        if "edge" in rung_profiles:
+            session.host = "edge"
         try:
             if not session.up_result or not session.up_result.ok or not session.healthy:
                 detail = session.health_detail if (session.up_result and session.up_result.ok) else "compose up 失败"
@@ -220,7 +226,7 @@ def run(task_dir: Path, ctx: TaskContext) -> GateResult:
             session.teardown()
 
         # 3) 高档环境 fixed profile
-        fixed = start_env(ctx, "fixed", compose_file=compose_file, suffix=f"-{tag}")
+        fixed = start_env(ctx, [p for p in session.profiles if p != "vuln"] + ["fixed"], compose_file=compose_file, suffix=f"-{tag}")
         fixed.host = session.host
         try:
             if not fixed.up_result or not fixed.up_result.ok or not fixed.healthy:

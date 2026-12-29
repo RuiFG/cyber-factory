@@ -17,7 +17,6 @@ import platform
 import re
 import shutil
 import subprocess
-import sys
 import tempfile
 import time
 import tomllib
@@ -1106,7 +1105,9 @@ class TaskContext:
         elif mode == "work":
             gdir = factory_dir / "gates"
         else:
-            batch_name = batch.name if batch else task_dir.parent.name
+            # 交付包单题：<batch>/tasks/<task_id> → logs/<batch>/<task_id>/gates/
+            parent = task_dir.parent
+            batch_name = batch.name if batch else (parent.parent.name if parent.name == "tasks" else parent.name)
             gdir = Path.cwd() / "logs" / batch_name / task_id / "gates"
         ctx = cls(
             task_dir=task_dir,
