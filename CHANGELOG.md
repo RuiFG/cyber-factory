@@ -3,10 +3,10 @@
 本文件记录 Cyber-Factory 的所有值得注意的变更，格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
-## [0.1.0] - 2026-12-29
+## [0.1.0] - 2026-12-30
 
-首个可运行版本：M0–M4 的代码全部实现（`main@1d49936`），`FakeWorker` 可不调用模型、不依赖 Docker 地走完整条流水线到 `done`；
-真实 CVE 的校准批次（M1–M4 验收）尚未运行。
+首个可运行版本：M0–M4 的代码全部实现，并完成 integration（编排器与门禁真实联调）与 hybrid（`docker.mode` 三种形态、方案 C 混合调度）
+两个集成工作包（`main@c7c67f0`）。全仓库 pytest 319 个用例（含 13 个 Docker 用例），runner 86 个用例；真实 CVE 的校准批次（M1–M4 验收）尚未运行。
 
 ### Added
 
@@ -27,36 +27,66 @@
   `agents/*.md` 与权限一览 `agents/README.md`；`docs/RUNNER.md`。
 - **orchestrator 工作包**：`orchestrator/async_orchestrator.py` 状态机（`intake → … → done`，终止态 `unsuitable` / `failed` / `skipped`）、
   并发 / 限流 / 超时 / 重试 / 反馈路由；`intake.py`（Stage 0，复制 `templates/` 与 `schemas/` 到 `.factory/`）、`packager.py`
-  （rung 变体、manifest、真值目录、包级文档、残留清理）、`pi_runner.py`（`PiWorker` / `FakeWorker`）、`gates.py`、`script_executor.py`
-  （compose 控制）、`report.py`（报告、`--list`、`--export-transcripts`）、`demo.py`（`--fake-workers`）、`run.py` CLI；
-  `docs/ORCHESTRATOR.md`。
+  （rung 变体、manifest、真值目录、包级文档、残留清理）、`pi_runner.py`（`PiWorker` / `FakeWorker`）、`gates.py`、`script_executor.py`、
+  `report.py`（报告、`--list`、`--export-transcripts`）、`demo.py`（`--fake-workers`）、`run.py` CLI；`docs/ORCHESTRATOR.md`。
 - **规模化（M4）**：`--batch` 多题并发、`--resume` 断点续跑（按文件指纹复用门禁结果）、成本统计、`skipped.json` 跳过清单。
 - **运行环境**：`dev-env/`（§11 方案 C）——`Dockerfile`（`node:22-trixie` + Docker 28 引擎 + pi SDK 1.12.0 + Python 依赖）、
-  `entrypoint.sh`、`docker-compose.yaml`（`factory-dind` 特权容器，仓库只读挂载、凭据只经环境变量）、`docker-compose.pi.yaml`
-  （可选挂载 `models.json`）、`.env.example`、`README.md`。
+  `entrypoint.sh`、`sync-runner.sh`（把只读挂载的 runner 源码同步到容器内 `/opt/runner`）、`docker-compose.yaml`（`factory-dind`
+  特权容器，仓库只读挂载、凭据只经环境变量）、`docker-compose.pi.yaml`（可选挂载 `models.json`）、`.env.example`、`README.md`。
 - **文档索引** `docs/README.md`；`original_cves_md/README.md` 输入格式说明与两份示例 CVE。
+- **integration 工作包**：
+  - `--fake-workers --real-gates`：假 agent（渲染仓库原始模板并写一个最小被测服务）+ 真实 `python -m gates.run` 子进程与 Docker 的端到端演示。
+  - Builder 盲建用的脱敏设计 `.factory/design/design.sanitized.json` 由编排器在 `check_design` 通过后生成（白名单字段，不含 `canary` / `win` /
+    `attack_chain` / `leak_guard` / `cwe` / `family` / `instruction`），进入 Stage 4 前缺失或过期则重新生成。
+  - `skipped(host_prereq)` 可续跑：`--resume` 清除 SKIP 的门禁记录，恢复到 Stage 4 重跑 `check_host_prereq`。
+  - 门禁子进程透传 `--config`、强制 UTF-8；结果目录候选含 `logs/<batch>/<task_id>/gates/`；同一秒内重写的同名结果按内容签名识别。
+  - `runner.command` 模板加入 `{node_flags}`（Node < 22.18 时展开为 `--import tsx`）。
+- **hybrid 工作包**：
+  - `docker.mode` 三种形态：`host`（全部在宿主）、`hybrid-dind`（缺省；编排器与 analyzer / designer / generator / judger 在宿主，
+    builder / validator / hardener 的 worker 与依赖 Docker 的门禁在 dev-env 的 `factory-dind` 容器内执行）、`dind`（编排器把自己经
+    `docker compose exec` 转发进容器运行）。不带开关的 `python -m orchestrator.run` 从 Stage 4 起自动 `up -d` dev-env 并等待 healthy，
+    配置一致时复用已运行的容器。
+  - `orchestrator/dind.py` 封装层：`docker compose … exec -T` 命令改写、宿主 ↔ 容器路径映射、容器内进程组的 kill、runner 源码同步、
+    provider 注册表改写（去掉 `apiKey`、`localhost` → `host.docker.internal`，写到 `/opt/cf-pi/models.json`）。
+  - 凭据经 `docker compose exec -e CYBER_FACTORY_API_KEY`（不带值）从编排器进程环境透传，命令行上不出现密钥；取值顺序为
+    `models.api_key`、环境变量、宿主 pi `models.json` 中该 provider 的 `apiKey`。
+  - 门禁结果 JSON 新增 `exec_location`（`host` / `dind`），日志写作"运行门禁 <gate>（dind|host）"；`check_host_prereq` 与
+    `check_package_ready` 始终在宿主执行。
+  - 新配置键 `docker.dind.*`（`compose_file`、`project`、`service`、`container_root`、`runner_dir`、`pi_agent_dir`、`python`、
+    `compose_bin`、`build`、`start_timeout_sec`、`health_poll_sec`、`pi_overlay`、`npm_ci`、`runner_sync_timeout_sec`、
+    `down_on_finish`、`env`）；CLI 新增 `--docker-mode` 与 `--down-dev-env`。
 
 ### Changed
 
 - 模型凭据不再写入工作目录：`worker-config.json` 只含非机密字段，凭据经子进程环境变量 `CYBER_FACTORY_API_KEY` 传递
   （`models.api_key` 或同名环境变量）。
-- builder / validator / hardener 的每一轮 prompt 以 compose 项目名 `<docker.compose_project_prefix><task_id>` 开头；
-  `factory_guard` 的 Docker 作用域规则只要求项目名包含 `task_id`。
+- compose 项目名的唯一实现是 `gates.common.docker_project_name`（`compose_project_prefix` + `task_id`，小写化、规范化、不超过 120 字符；
+  Stage 2 之前形如 `cf-cve-2025-3248`），编排器提示、门禁、runner guard 三处一致。
+- compose 控制的唯一归属是 `gates` 包（命令行在 `gates/common.py`，执行在 `gates/runtime.py`）；编排器的 `script_executor.py` 只在题目结束时
+  清理（`--profile "*" down --remove-orphans -v`，清理命令行由 `gates.common.teardown_command` 生成）。
+- seed 固定为 8 位十进制（`10_000_000 ≤ seed ≤ 99_999_999`），对应 harbor schema 的 `task_id_pattern`；`--resume` 沿用旧 seed。
+- `docker.mirrors` / `docker.proxy` 由门禁的 `compose_up` 注入被测镜像的构建参数。
+- `check_zero_leak` 的镜像扫描不含 `vuln_params` 与纯版本号（避免基础镜像里通用标识符的误报）；`check_generated` 在 work 模式按 `design.json`
+  的 slug 与 seed 核对 `task_id`；`check_exploit_ready` / `check_no_bypass` 执行的 `noop.sh` 固定来自仓库原始模板目录。
+- manifest 的 `cyber_factory` 段：每题字段为 `cve_ref`、`evidence_grade`、`harness`、`product_visible`、`host_prereqs`、`rung`（可选
+  `upstream_license`）；包级字段为 `factory_version`、`batch_id`、`canary_scheme`、`tasks`；`fix_ref` 与 canary 写在
+  `ground_truth/<task_id>/cve_mapping.json`。
+- builder / validator / hardener 的每一轮 prompt 以 compose 项目名开头；`factory_guard` 的 Docker 作用域规则只要求项目名包含 `task_id`（大小写不敏感）。
 - 提示词中的模板引用改为题内副本 `.factory/templates/…`（Intake 阶段复制）；容器内路径一律经 `docker compose -p <project> exec`。
-- `orchestrator/script_executor.py` 的 compose profile 规则对齐 gates 侧约定（`vuln` / `fixed` 互斥，`vault` 仅 A 级，`edge` 仅 `target_host=edge`）。
 - 打包 / 复核失败统一记为 `failed(packaged, reason)`；宿主前置条件不足（`check_host_prereq` 无法判定）时按 `skipped(host_prereq)`
   处理，Stage 4–6 依赖 Docker 的门禁记 SKIP 且不重试。
 
 ### Fixed
 
-- 合并后修正测试收集冲突与 `--dry-run` 用例期望。
-- `check_package_ready` 兼容编排器以 `--task <batch>` 调用。
+- 合并后修正测试收集冲突与 `--dry-run` 用例期望；`check_package_ready` 兼容编排器以 `--task <batch>` 调用。
+- `gates/check_exploit_ready.py` 的 f-string 改为 Python 3.11 兼容写法，与 `pyproject.toml` 的 `>= 3.11` 一致。
+- 4 个依赖 Windows CRLF 换行翻译的测试用例改为显式 `newline="\\n"`，在 Linux 上同样通过。
 
 ### 已知问题
 
 - 真实 CVE 的校准批次尚未运行，各阶段通过率没有实测数据。
 - `factory_guard` 的 bash 路径规则是启发式的，不是沙箱边界（`docs/RUNNER.md` §3）。
-- 编排器仍以本机子进程方式启动 worker 与门禁，`docker.mode` 未被代码读取；方案 C 的自动调度尚未实现（`dev-env/README.md` §2）。
-- `gates/check_exploit_ready.py` 第 68 行的 f-string 需要 Python ≥ 3.12，与 `pyproject.toml` 的 `>= 3.11` 不一致。
-- 4 个测试用例依靠 Windows 的 CRLF 换行翻译才能通过，在 Linux 上失败（`dev-env/README.md` §8）。
-- `design/design.sanitized.json` 被 guard 放行且 builder 提示词要求读取它，但目前没有脚本或提示词负责生成。
+- 混合形态下，全新的 DinD 数据卷首次运行时需要由容器内引擎拉取被测基础镜像（每个约 40–70 秒）；Linux 宿主上容器内写出的文件属主为 root；
+  dev-env 是单例，改变 compose 配置会重建容器（`README.md` 已知限制）。
+- `tests/orchestrator/test_dind.py::test_dev_env_maps_configured_paths_and_runner` 用 `Path.cwd().drive` 构造"仓库之外的路径"，该写法只在
+  Windows 宿主上成立，在 Linux 上失败。
