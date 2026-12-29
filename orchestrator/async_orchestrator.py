@@ -836,7 +836,7 @@ class AsyncOrchestrator:
             except Exception as exc:
                 ctx.log.error("打包异常: %s\n%s", exc, traceback.format_exc())
                 if attempts > self.config.max_retries:
-                    ctx.state.terminate(failed_termination(TaskState.DONE.value, f"packager exception: {exc}"))
+                    ctx.state.terminate(failed_termination(TaskState.PACKAGED.value, f"packager exception: {exc}"))
                     ctx.save()
                     return
                 continue
@@ -855,7 +855,7 @@ class AsyncOrchestrator:
                 return
             ctx.log.warning("check_package_ready 未通过（exit=%s）: %s", outcome.exit_code, outcome.summary()[:300])
             if attempts > self.config.max_retries:
-                ctx.state.terminate(failed_termination(TaskState.DONE.value, f"check_package_ready failed: {outcome.summary()[:300]}"))
+                ctx.state.terminate(failed_termination(TaskState.PACKAGED.value, f"check_package_ready failed: {outcome.summary()[:300]}"))
                 ctx.save()
                 return
             self._cleanup_before_packaging(ctx)
