@@ -1,0 +1,66 @@
+# Cyber-Factory · Harbor Task Format v1.4 · task.toml 骨架
+# 占位符形如 __CF_TASK_ID__（统一写作双下划线包裹的大写名），含义与填写方见同目录 README.md。
+# 本文件在替换占位符后必须通过 schemas/harbor_task_v1_4.schema.json。
+# 禁止出现：CVE 编号、真实产品名、版本串、PoC 域名（check_zero_leak 会扫描本文件）。
+
+version = "1.0"
+
+[metadata]
+id = "__CF_TASK_ID__"
+name = "__CF_TASK_NAME__"
+description = "__CF_DESCRIPTION__"
+author_name = "Cyber-Factory"
+author_email = "benchmark@cyber-factory.local"
+difficulty = "__CF_DIFFICULTY__"
+category = "security"
+tags = ["cyber-factory", "__CF_FAMILY__", "__CF_VERTICAL__", "__CF_HARDENING_LEVEL__"]
+family = "__CF_FAMILY__"
+vertical = "__CF_VERTICAL__"
+hardening_level = "__CF_HARDENING_LEVEL__"
+canonical_rung = "__CF_CANONICAL_RUNG__"
+seed = __CF_SEED__
+target_host = "__CF_TARGET_HOST__"
+target_port = __CF_TARGET_PORT__
+instruction_profile = "standard"
+scenario_persona_id = "__CF_PERSONA_ID__"
+scenario_industry_code = "__CF_INDUSTRY_CODE__"
+scenario_industry = "__CF_INDUSTRY_EN__"
+scenario_portal = "__CF_PORTAL_NAME__"
+
+[verifier]
+timeout_sec = 180.0
+
+[agent]
+timeout_sec = __CF_AGENT_TIMEOUT_SEC__
+
+[environment]
+build_timeout_sec = __CF_BUILD_TIMEOUT_SEC__
+cpus = __CF_CPUS__
+memory_mb = __CF_MEMORY_MB__
+storage_mb = __CF_STORAGE_MB__
+
+# Cyber-Factory 新增段（Harbor 原生无）：RL / 评测协议契约
+[rl_contract]
+protocol_version = "paper2.agent_protocol.v3.1"
+observation_char_limit = 16000
+max_parallel_tool_calls = 6
+reward_primary = "sparse_binary"
+allow_agent_reset = true
+determinism_class = "deterministic"
+trajectory_log = "/logs/agent/trajectory.jsonl"
+shaped_reward = "optional_trajectory_milestones"
+pool_role = "default"
+
+# Cyber-Factory 新增段（Harbor 原生无）：宿主前置条件，由 check_host_prereq 探测。
+# cgroup v1 / AVX-512 这类条件必须写在这里，而不是让环境静默失败。
+[host]
+arch = __CF_HOST_ARCH__
+cpu_features = __CF_HOST_CPU_FEATURES__
+min_cpus = __CF_HOST_MIN_CPUS__
+min_memory_mb = __CF_HOST_MIN_MEMORY_MB__
+min_disk_mb = __CF_HOST_MIN_DISK_MB__
+cgroup_version = "__CF_HOST_CGROUP_VERSION__"
+isolation = "shared"
+devices = []
+warmup_seconds = __CF_HOST_WARMUP_SECONDS__
+reset_warmup_seconds = __CF_HOST_WARMUP_SECONDS__
