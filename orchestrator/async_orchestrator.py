@@ -36,7 +36,8 @@ from .feedback_processor import (
     RouteAction,
 )
 from .file_state_manager import FileStateManager
-from .gates import GateRunner, SubprocessGateRunner, load_result
+from .gates import EXIT_UNDETERMINED, GateRunner, SubprocessGateRunner, load_result
+from .host_facts import collect_host_facts, read_host_requirements, unmet_requirements
 from .intake import default_batch_id, extract_cve_id, run_intake, work_dir_for
 from .models import (
     DOCKER_AGENTS,
@@ -87,11 +88,37 @@ class TaskRunResult:
     duration_sec: float = 0.0
     transcripts: list[Path] = field(default_factory=list)
     dist_dir: Path | None = None
-    skipped_reason: str | None = None
+    skipped_reason: str | None = None  # 兼容字段：跳过原因（skipped 时与 state.skip["reason"] 相同）
 
     @property
     def ok(self) -> bool:
         return self.state.state is TaskState.DONE
+
+    @property
+    def is_skipped(self) -> bool:
+        return self.state.state is TaskState.SKIPPED
+
+    @property
+    def is_failed(self) -> bool:
+        """计入失败的终止：failed / unsuitable（skipped 不算）。"""
+        return self.state.state in (TaskState.FAILED, TaskState.UNSUITABLE)
+
+    def skip_entry(self) -> dict[str, Any] | None:
+        """``logs/<batch>/skipped.json`` 的条目。"""
+        if not self.is_skipped:
+            return None
+        skip = dict(self.state.skip or {})
+        return {
+            "task_id": self.task_id,
+            "cve_id": self.cve_id,
+            "skip_reason": skip.get("reason", self.state.termination.reason if self.state.termination else ""),
+            "skip_detail": skip.get("skip_reason", ""),
+            "host_facts": skip.get("host_facts", {}),
+            "requirements": skip.get("requirements", {}),
+            "unmet": skip.get("unmet", []),
+            "skipped_gates": sorted(g for g, r in self.state.gate_results.items() if r.skipped),
+            "at": self.state.completed_at,
+        }
 
     def total_tokens(self) -> int:
         return int(self.state.total_usage().total_tokens)
@@ -198,7 +225,39 @@ class AsyncOrchestrator:
         tasks = [self.run_task(src, resume=resume, gates_only=gates_only) for src in inputs]
         results = await asyncio.gather(*tasks)
         self.results = list(results)
+        skipped = [r for r in results if r.is_skipped]
+        if skipped:
+            self.write_skipped_log(skipped)
         return list(results)
+
+    def write_skipped_log(self, results: list[TaskRunResult]) -> Path:
+        """批次结束后把 skipped 清单写到 ``logs/<batch>/skipped.json``（按 task_id 合并同一批次的既有条目）。"""
+        path = self.config.logs_dir / self.batch_id / "skipped.json"
+        entries: dict[str, dict[str, Any]] = {}
+        if path.exists():
+            try:
+                existing = json.loads(path.read_text(encoding="utf-8"))
+                for e in existing.get("skipped", []) if isinstance(existing, dict) else []:
+                    if isinstance(e, dict) and e.get("task_id"):
+                        entries[str(e["task_id"])] = e
+            except (OSError, json.JSONDecodeError):
+                pass
+        for r in results:
+            entry = r.skip_entry()
+            if entry:
+                entries[r.task_id] = entry
+        payload = {
+            "batch_id": self.batch_id,
+            "generated_at": utc_now_iso(),
+            "total_skipped": len(entries),
+            "skipped": [entries[k] for k in sorted(entries)],
+        }
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with open(path, "w", encoding="utf-8", newline="\n") as fh:
+            json.dump(payload, fh, ensure_ascii=False, indent=2)
+            fh.write("\n")
+        logger.info("skipped 清单已写入 %s（%d 题）", path, len(entries))
+        return path
 
     async def run_task(self, source: str | Path, *, resume: bool = False, gates_only: bool = False) -> TaskRunResult:
         """处理单题：Intake（或恢复）→ 驱动状态机 → 清理会话与容器。"""
@@ -258,6 +317,7 @@ class AsyncOrchestrator:
             duration_sec=time.monotonic() - started,
             transcripts=list(ctx.transcripts),
             dist_dir=(self.config.dist_dir / self.batch_id / "tasks" / ctx.task_id) if done else None,
+            skipped_reason=(ctx.state.skip or {}).get("reason") if ctx.state.state is TaskState.SKIPPED else None,
         )
         ctx.log.info("结束：%s（%.0fs, tokens=%s）", result.status, result.duration_sec, result.total_tokens())
         return result
@@ -333,9 +393,62 @@ class AsyncOrchestrator:
             await self._final_stage(ctx, stage)
         else:
             if stage.number == 4:
-                # 宿主前置条件：结果只记录（SKIP 不计失败），供 Packager 写入 manifest
-                await self._run_gates(ctx, stage, ["check_host_prereq"])
+                # 宿主前置条件：exit 0 / 1 只记录（供 Packager 写入 manifest）；exit 2（无法判定）→ 整题 SKIP
+                host = await self._run_gates(ctx, stage, ["check_host_prereq"])
+                if host and host[0].exit_code == EXIT_UNDETERMINED:
+                    await self._skip_for_host_prereq(ctx, stage, host[0])
+                    return
             await self._agent_stage(ctx, stage, self._stage_gates(ctx, stage))
+
+    # ================================================================== SKIP（§13 宿主前置条件）
+    async def _skip_for_host_prereq(self, ctx: TaskContext, stage: StageDef, outcome: GateOutcome) -> None:
+        """``check_host_prereq`` 无法判定（exit 2）：记录宿主事实与前置条件，Docker 门禁记 SKIP，题目进入 ``skipped(host_prereq)``。"""
+        detail = outcome.summary() or "宿主条件不足，无法判定"
+        try:
+            facts = await collect_host_facts(self.executor.run_command)
+        except Exception as exc:  # pragma: no cover - 采集失败不阻塞
+            facts = {"error": str(exc)}
+        checks = outcome.checks
+        if checks and facts.get("cpu_features") is None:
+            facts["cpu_features"] = [c.get("name") for c in checks if "cpu" in str(c.get("name", "")).lower() and not c.get("ok")] or None
+        requirements = read_host_requirements(ctx.task_dir)
+        unmet = unmet_requirements(checks, requirements)
+        ctx.state.skip = {
+            "reason": "host_prereq",
+            "gate": outcome.gate,
+            "skip_reason": detail,
+            "host_facts": facts,
+            "requirements": requirements,
+            "unmet": unmet,
+            "gate_result": str(outcome.result_path) if outcome.result_path else None,
+            "at": utc_now_iso(),
+        }
+        docker_gates = ["check_env_ready", *STAGE_BY_NUMBER[5].gates, "check_rung_delta"]
+        ctx.state.mark_skipped(docker_gates, stage.to_state.value, "SKIP: check_host_prereq 无法判定（宿主前置条件不足）")
+        ctx.log.warning("check_host_prereq 无法判定 → 题目 skipped(host_prereq)；宿主事实: %s；所需前置条件: %s", _brief(facts), _brief(unmet))
+        ctx.state.terminate(Termination(kind="skipped", reason="host_prereq", stage=stage.to_state.value))
+        ctx.save()
+
+    def _host_skip_pending(self, ctx: TaskContext, stage: StageDef, gates: list[str]) -> bool:
+        """续跑等路径：若 ``check_host_prereq`` 记录为无法判定，本阶段的 Docker 门禁直接 SKIP 并终止为 skipped。"""
+        rec = ctx.state.gate_results.get("check_host_prereq")
+        if rec is None or rec.exit_code != EXIT_UNDETERMINED or ctx.state.state is TaskState.SKIPPED:
+            return False
+        if not ctx.state.skip:
+            ctx.state.skip = {
+                "reason": "host_prereq",
+                "gate": "check_host_prereq",
+                "skip_reason": rec.detail or "宿主条件不足，无法判定",
+                "host_facts": {},
+                "requirements": read_host_requirements(ctx.task_dir),
+                "unmet": [],
+                "at": rec.at,
+            }
+        ctx.state.mark_skipped(gates, stage.to_state.value, "SKIP: check_host_prereq 无法判定（宿主前置条件不足）")
+        ctx.log.warning("%s 的 Docker 门禁记为 SKIP（宿主前置条件不足），不重试", stage.label)
+        ctx.state.terminate(Termination(kind="skipped", reason="host_prereq", stage=stage.to_state.value))
+        ctx.save()
+        return True
 
     # ================================================================== 会话
     async def _get_worker(self, ctx: TaskContext, agent: AgentType) -> Worker:
@@ -686,6 +799,8 @@ class AsyncOrchestrator:
     # ================================================================== Stage 5（门禁先行）
     async def _validator_stage(self, ctx: TaskContext, stage: StageDef) -> None:
         gates = self._stage_gates(ctx, stage)
+        if self._host_skip_pending(ctx, stage, gates):
+            return
         outcomes = await self._run_gates(ctx, stage, gates)
         if self._all_ok(outcomes):
             self._pass_stage(ctx, stage, gates)
@@ -704,6 +819,8 @@ class AsyncOrchestrator:
 
     # ================================================================== Stage 6（可选变体）
     async def _hardener_stage(self, ctx: TaskContext, stage: StageDef) -> None:
+        if self._host_skip_pending(ctx, stage, ["check_rung_delta"]):
+            return
         design = ctx.design()
         optional = self.config.optional_rungs
         rung_defs = [r for r in design.get("rungs", []) if isinstance(r, dict) and normalize_rung(str(r.get("id", ""))) in optional]
@@ -876,6 +993,11 @@ class AsyncOrchestrator:
                 ctx.save()
                 return
             self._cleanup_before_packaging(ctx)
+
+
+def _brief(value: Any, limit: int = 300) -> str:
+    text = json.dumps(value, ensure_ascii=False, default=str)
+    return text if len(text) <= limit else text[: limit - 1] + "…"
 
 
 def infer_cve_id(source: Path) -> str:

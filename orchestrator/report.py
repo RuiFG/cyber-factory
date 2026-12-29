@@ -12,7 +12,7 @@ from typing import Any
 
 from .config import Config
 from .intake import discover_cve_files, work_dir_for
-from .models import TaskStateData
+from .models import TaskState, TaskStateData
 
 
 def setup_logging(config: Config, *, verbose: bool = False, log_path: Path | None = None) -> Path:
@@ -62,7 +62,7 @@ def write_report_md(
         "",
         f"- 生成时间：{now}",
         f"- 批次：`{batch_id or '—'}`",
-        f"- 题数：{len(results)}；完成 `{sum(1 for r in results if r.ok)}`；提前终止 `{sum(1 for r in results if r.state.state.is_terminal and not r.ok)}`；未完成 `{sum(1 for r in results if not r.state.state.is_terminal)}`",
+        f"- 题数：{len(results)}；完成 `{sum(1 for r in results if r.ok)}`；提前终止（failed / unsuitable）`{sum(1 for r in results if r.state.termination and r.state.termination.kind in ('failed', 'unsuitable'))}`；跳过（SKIP，不计入失败）`{sum(1 for r in results if r.state.state is TaskState.SKIPPED)}`；未完成 `{sum(1 for r in results if not r.state.state.is_terminal)}`",
         "",
         "## 每题一行",
         "",
@@ -76,18 +76,34 @@ def write_report_md(
             f"| {r.cve_id} | `{r.task_id}` | {r.status} | {_fmt_gates(r.gate_first_pass)} | {retries} | "
             f"{u.input_tokens} / {u.output_tokens} / {u.total_tokens} | {r.duration_sec:.0f} | `{r.task_dir}` |"
         )
-    lines += ["", "## 终止与跳过", ""]
+    lines += ["", "## 终止（failed / unsuitable，计入失败）", ""]
     any_term = False
     for r in results:
-        if r.skipped_reason:
-            lines.append(f"- {r.cve_id}: 跳过（{r.skipped_reason}）")
-            any_term = True
-        elif r.state.termination:
+        if r.state.termination and r.state.termination.kind in ("failed", "unsuitable"):
             t = r.state.termination
             lines.append(f"- {r.cve_id}: `{t.describe()}` @ {t.at}")
             any_term = True
     if not any_term:
         lines.append("- 无")
+    lines += ["", "## 跳过（SKIP，不计入失败）", ""]
+    skipped = [r for r in results if r.state.state is TaskState.SKIPPED]
+    if not skipped:
+        lines.append("- 无")
+    for r in skipped:
+        skip = r.state.skip or {}
+        req = skip.get("requirements") or {}
+        unmet = skip.get("unmet") or []
+        facts = skip.get("host_facts") or {}
+        req_text = "; ".join(f"{k}={v}" for k, v in req.items() if v not in (None, [], 0, "")) or "（task.toml [host] 未声明）"
+        unmet_text = "; ".join(str(u.get("check", "")) + (f"（{u.get('detail')}）" if u.get("detail") else "") for u in unmet if isinstance(u, dict)) or "—"
+        facts_text = "; ".join(
+            f"{k}={facts[k]}" for k in ("cgroup_version", "cpu_count", "memory_mb", "docker_cpu_count", "docker_memory_mb", "os") if facts.get(k) is not None
+        )
+        lines.append(
+            f"- {r.cve_id}（`{r.task_id}`）：`{r.status}` — 原因：{skip.get('skip_reason', '—')}；"
+            f"SKIP 的门禁：{', '.join(sorted(g for g, rec in r.state.gate_results.items() if rec.skipped)) or '—'}；"
+            f"所需前置条件：{req_text}；未满足 / 无法判定：{unmet_text}；宿主事实：{facts_text or '—'}"
+        )
     lines += ["", "## 成本统计（按 agent）", "", "| agent | tokens in | tokens out | prompts | 会话耗时(s) |", "|---|---|---|---|---|"]
     totals: dict[str, dict[str, float]] = {}
     for r in results:

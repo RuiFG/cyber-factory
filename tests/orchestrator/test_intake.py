@@ -9,6 +9,7 @@ from orchestrator.config import Config
 from orchestrator.file_state_manager import FileStateManager
 from orchestrator.intake import (
     build_cve_card,
+    copy_repo_assets,
     copy_templates,
     default_batch_id,
     derive_seed,
@@ -155,9 +156,18 @@ def test_copy_templates_into_task_dir(tmp_path: Path, config: Config):
     fp = mgr.snapshot_fingerprint()
     (dst / "noop.sh").write_text("changed again\n", encoding="utf-8")
     assert mgr.snapshot_fingerprint() == fp
+    # schemas/ 同样复制（--resume 缺失补齐）
+    schemas = config.repo_root / "schemas"
+    (schemas).mkdir()
+    (schemas / "shipment.schema.json").write_text("{}", encoding="utf-8")
+    run_intake(src, config, batch_id="CAL-T", reset_state=False)
+    sdst = config.work_dir / "CVE-2025-3248" / ".factory" / "schemas"
+    assert (sdst / "shipment.schema.json").exists()
+    assert not any(".factory/schemas/" in p for p in FileStateManager(config.work_dir / "CVE-2025-3248").file_states)
     # 仓库没有 templates/ 时返回 None
     shutil.rmtree(templates)
     assert copy_templates(config, config.work_dir / "CVE-2025-3248", force=True) is None
+    assert copy_repo_assets(config, config.work_dir / "CVE-2025-3248", force=True) == {"templates": None, "schemas": sdst}
 
 
 def test_copy_templates_helper_force_and_missing(tmp_path: Path, config: Config):

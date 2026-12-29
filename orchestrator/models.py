@@ -61,6 +61,7 @@ class TaskState(StrEnum):
     DONE = "done"
     UNSUITABLE = "unsuitable"
     FAILED = "failed"
+    SKIPPED = "skipped"  # §13：宿主不满足前置条件等外部原因，不计入失败
 
     @property
     def is_terminal(self) -> bool:
@@ -70,7 +71,7 @@ class TaskState(StrEnum):
     def is_success(self) -> bool:
         return self is TaskState.DONE
 
-_TERMINAL_STATES = frozenset({TaskState.DONE, TaskState.UNSUITABLE, TaskState.FAILED})
+_TERMINAL_STATES = frozenset({TaskState.DONE, TaskState.UNSUITABLE, TaskState.FAILED, TaskState.SKIPPED})
 
 # 主流程顺序（不含终止态）
 MAIN_FLOW: tuple[TaskState, ...] = (
@@ -370,6 +371,8 @@ class GateRecord:
     fingerprint: str | None = None
     owner_hint: str | None = None
     stage: str | None = None
+    skipped: bool = False  # 宿主前置条件不足等外部原因未执行（§13 SKIP，不计入失败）
+    detail: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -383,6 +386,8 @@ class GateRecord:
             "fingerprint": self.fingerprint,
             "owner_hint": self.owner_hint,
             "stage": self.stage,
+            "skipped": self.skipped,
+            "detail": self.detail,
         }
 
     @classmethod
@@ -398,7 +403,14 @@ class GateRecord:
             fingerprint=d.get("fingerprint"),
             owner_hint=d.get("owner_hint"),
             stage=d.get("stage"),
+            skipped=bool(d.get("skipped", False)),
+            detail=d.get("detail"),
         )
+
+    @classmethod
+    def skip_record(cls, gate: str, stage: str | None, reason: str) -> GateRecord:
+        """一条 SKIP 记录：未执行（attempts=0）、exit_code=2、skipped=True。"""
+        return cls(gate=gate, exit_code=2, ok=False, at=utc_now_iso(), attempts=0, stage=stage, skipped=True, detail=reason)
 
 # =============================================================================
 # state.json
@@ -423,9 +435,9 @@ class HistoryEntry:
 
 @dataclass
 class Termination:
-    """提前终止原因：``unsuitable(reason)`` 或 ``failed(stage, reason)``。"""
+    """提前终止原因：``unsuitable(reason)``、``failed(stage, reason)`` 或 ``skipped(reason)``。"""
 
-    kind: str  # "unsuitable" | "failed"
+    kind: str  # "unsuitable" | "failed" | "skipped"
     reason: str
     stage: str | None = None
     at: str = field(default_factory=utc_now_iso)
@@ -433,6 +445,8 @@ class Termination:
     def describe(self) -> str:
         if self.kind == "unsuitable":
             return f"unsuitable({self.reason})"
+        if self.kind == "skipped":
+            return f"skipped({self.reason})"
         return f"failed({self.stage}, {self.reason})"
 
     def to_dict(self) -> dict[str, Any]:
@@ -456,6 +470,7 @@ class TaskStateData:
     usage: dict[str, Usage] = field(default_factory=dict)
     rungs: dict[str, str] = field(default_factory=dict)  # rung → pending | built | not_applicable
     termination: Termination | None = None
+    skip: dict[str, Any] | None = None  # skipped 时：reason / host_facts / requirements / unmet / gate
     started_at: str = field(default_factory=utc_now_iso)
     completed_at: str | None = None
     updated_at: str = field(default_factory=utc_now_iso)
@@ -472,8 +487,22 @@ class TaskStateData:
 
     def terminate(self, termination: Termination) -> None:
         self.termination = termination
-        target = TaskState.UNSUITABLE if termination.kind == "unsuitable" else TaskState.FAILED
+        target = {"unsuitable": TaskState.UNSUITABLE, "skipped": TaskState.SKIPPED}.get(termination.kind, TaskState.FAILED)
         self.transition(target, gate=termination.stage, note=termination.describe())
+
+    def mark_skipped(self, gates: list[str], stage: str | None, reason: str) -> list[GateRecord]:
+        """把一组门禁记为 SKIP（未执行、不计重试），返回记录列表。"""
+        records = []
+        for gate in gates:
+            rec = GateRecord.skip_record(gate, stage, reason)
+            prev = self.gate_results.get(gate)
+            if prev is not None:
+                rec.attempts = prev.attempts
+                rec.result_path = prev.result_path
+            self.gate_results[gate] = rec
+            records.append(rec)
+        self.updated_at = utc_now_iso()
+        return records
 
     def inc_retry(self, agent: str) -> int:
         self.retries[agent] = self.retries.get(agent, 0) + 1
@@ -532,6 +561,7 @@ class TaskStateData:
             "usage": {k: v.to_dict() for k, v in self.usage.items()},
             "rungs": dict(self.rungs),
             "termination": self.termination.to_dict() if self.termination else None,
+            "skip": self.skip,
             "started_at": self.started_at,
             "completed_at": self.completed_at,
             "updated_at": self.updated_at,
@@ -562,6 +592,7 @@ class TaskStateData:
             usage=usage,
             rungs={str(k): str(v) for k, v in (d.get("rungs") or {}).items()},
             termination=Termination(**{k: v for k, v in term.items() if k in ("kind", "reason", "stage", "at")}) if term else None,
+            skip=dict(d["skip"]) if isinstance(d.get("skip"), dict) else None,
             started_at=str(d.get("started_at") or utc_now_iso()),
             completed_at=d.get("completed_at"),
             updated_at=str(d.get("updated_at") or utc_now_iso()),

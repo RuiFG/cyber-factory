@@ -24,6 +24,7 @@ from pathlib import Path
 
 from .config import load_config
 from .intake import discover_cve_files, resolve_cve_input
+from .models import TaskState
 from .report import (
     export_transcripts,
     format_task_table,
@@ -110,7 +111,10 @@ async def _run(args: argparse.Namespace) -> int:
         logger.info("已导出 %d 份 transcript 到 %s", len(copied), args.export_transcripts)
     for r in results:
         logger.info("%s: %s", r.cve_id, r.status)
-    failed = [r for r in results if r.state.state.is_terminal and not r.ok]
+    failed = [r for r in results if r.state.termination and r.state.termination.kind in ("failed", "unsuitable")]
+    skipped = [r for r in results if r.state.state is TaskState.SKIPPED]
+    if skipped:
+        logger.info("跳过 %d 题（宿主前置条件不足，不计入失败），清单见 logs/%s/skipped.json", len(skipped), orch.batch_id)
     return 1 if failed else 0
 
 

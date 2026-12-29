@@ -200,28 +200,40 @@ def build_cve_card(
     return card
 
 
+# Intake 阶段复制进工作目录的仓库级只读资产（factory_guard 拦截 task-dir 之外的绝对路径，agent 读不到仓库根）
+REPO_ASSETS: tuple[str, ...] = ("templates", "schemas")
 TEMPLATES_TARGET = ".factory/templates"
+SCHEMAS_TARGET = ".factory/schemas"
+
+
+def copy_repo_assets(config: Config, task_dir: Path, *, force: bool = False, names: tuple[str, ...] = REPO_ASSETS) -> dict[str, Path | None]:
+    """把仓库 ``templates/`` 与 ``schemas/`` 复制到 ``<task_dir>/.factory/<name>/``。
+
+    ``--resume`` 时缺失则补齐（``force`` 为真时覆盖刷新；否则已存在的目录不动，agent 可做本地修改）。
+    Designer / Generator 可据此在提交前自行做 schema 校验，减少门禁返工。返回 ``{name: 目标路径 | None}``。
+    """
+    copied: dict[str, Path | None] = {}
+    for name in names:
+        src = config.repo_root / name
+        if not src.is_dir():
+            logger.debug("仓库无 %s/ 目录，跳过复制: %s", name, src)
+            copied[name] = None
+            continue
+        dst = Path(task_dir) / ".factory" / name
+        if dst.exists() and not force:
+            copied[name] = dst
+            continue
+        if dst.exists():
+            shutil.rmtree(dst)
+        shutil.copytree(src, dst, ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+        logger.info("[%s] 已复制 %s/ → %s", Path(task_dir).name, name, dst)
+        copied[name] = dst
+    return copied
 
 
 def copy_templates(config: Config, task_dir: Path, *, force: bool = False) -> Path | None:
-    """把仓库 ``templates/`` 完整复制到 ``<task_dir>/.factory/templates/``。
-
-    runner 的 ``factory_guard`` 会拦截 agent 通过 bash 访问 task-dir 之外的绝对路径，仓库根的 ``templates/``
-    对 agent 不可达，因此在 Intake 阶段复制进工作目录（``--resume`` 时缺失则补齐；``force`` 为真时覆盖刷新）。
-    仓库没有 ``templates/`` 时返回 ``None``。
-    """
-    src = config.templates_dir
-    if not src.is_dir():
-        logger.debug("仓库无 templates/ 目录，跳过复制: %s", src)
-        return None
-    dst = Path(task_dir) / TEMPLATES_TARGET
-    if dst.exists() and not force:
-        return dst
-    if dst.exists():
-        shutil.rmtree(dst)
-    shutil.copytree(src, dst, ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
-    logger.info("[%s] 已复制 templates/ → %s", Path(task_dir).name, dst)
-    return dst
+    """只复制 ``templates/``（见 :func:`copy_repo_assets`）。"""
+    return copy_repo_assets(config, task_dir, force=force, names=("templates",))["templates"]
 
 
 def work_dir_for(config: Config, cve_id: str) -> Path:
@@ -269,8 +281,8 @@ def run_intake(
     factory_dir.mkdir(parents=True, exist_ok=True)
     card_path = factory_dir / "cve_card.json"
     _write_json(card_path, card)
-    # 模板：首次 Intake 覆盖刷新，--resume 时缺失才补齐
-    copy_templates(config, wdir, force=reset_state)
+    # 模板与 schema：首次 Intake 覆盖刷新，--resume 时缺失才补齐
+    copy_repo_assets(config, wdir, force=reset_state)
 
     state: TaskStateData | None = None
     if not reset_state:
@@ -325,9 +337,12 @@ def _write_json(path: Path, data: dict[str, Any]) -> None:
 
 
 __all__ = [
+    "REPO_ASSETS",
+    "SCHEMAS_TARGET",
     "STATE_FILE",
     "TEMPLATES_TARGET",
     "build_cve_card",
+    "copy_repo_assets",
     "copy_templates",
     "default_batch_id",
     "derive_seed",
