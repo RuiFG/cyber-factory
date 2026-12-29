@@ -110,8 +110,6 @@ def _resolve_path(value: Any, task_dir: Path) -> Optional[Path]:
 class PiWorker:
     """一个 ``node runner/agent_worker.ts`` 子进程 = 一个 pi 会话。"""
 
-    READY_TIMEOUT_DEFAULT = 120.0
-
     def __init__(
         self,
         config: Config,
@@ -122,7 +120,6 @@ class PiWorker:
         cwd: Optional[Path] = None,
         env: Optional[dict[str, str]] = None,
         on_event: Optional[Callable[[dict[str, Any]], None]] = None,
-        startup_timeout: Optional[float] = None,
     ):
         self.config = config
         self.agent = agent
@@ -131,9 +128,6 @@ class PiWorker:
         self.cwd = Path(cwd) if cwd else config.repo_root
         self.env = env
         self.on_event = on_event
-        self.startup_timeout = startup_timeout if startup_timeout is not None else float(
-            config.get("orchestrator.worker_startup_timeout_sec", self.READY_TIMEOUT_DEFAULT)
-        )
         self.proc: Optional[asyncio.subprocess.Process] = None
         self._pending: Optional[asyncio.Future] = None
         self._reader_task: Optional[asyncio.Task] = None

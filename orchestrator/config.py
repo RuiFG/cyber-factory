@@ -97,7 +97,6 @@ EXTENSION_DEFAULTS: dict[str, Any] = {
         "batch_id": None,  # None → 自动 CAL-YYYY-MM
         "gate_timeout_sec": 1800,  # 单个门禁子进程的超时
         "abort_grace_sec": 10,  # 超时 abort 后等待 settled 的秒数，之后 kill
-        "worker_startup_timeout_sec": 120,  # 等待 worker 报告 ready 的时间
     },
     "runner": {
         # 启动命令前缀；占位符由 pi_runner 填充：

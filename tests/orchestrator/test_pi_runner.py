@@ -58,7 +58,7 @@ def make_worker(config: Config, tmp_path: Path, script: Path, **kw) -> PiWorker:
     task_dir = tmp_path / "task"
     task_dir.mkdir(exist_ok=True)
     command = kw.pop("command", [sys.executable, str(script)])
-    return PiWorker(config, AgentType.BUILDER, task_dir, command=command, startup_timeout=5, **kw)
+    return PiWorker(config, AgentType.BUILDER, task_dir, command=command, **kw)
 
 
 @pytest.mark.asyncio
