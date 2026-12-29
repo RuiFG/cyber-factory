@@ -1,0 +1,136 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://cyber-factory.local/schemas/gate_result.schema.json",
+  "title": "门禁结果（ARCHITECTURE.md §6.4）",
+  "type": "object",
+  "additionalProperties": true,
+  "required": ["gate", "stage", "exit_code", "ok", "checks", "owner_hint", "raw_log"],
+  "properties": {
+    "gate": {
+      "type": "string",
+      "pattern": "^check_[a-z_]+$",
+      "description": "门禁名称，与 gates/check_<name>.py 同名"
+    },
+    "stage": {
+      "type": "string",
+      "enum": [
+        "intake",
+        "researched",
+        "designed",
+        "generated",
+        "built",
+        "validated",
+        "hardened",
+        "packaged",
+        "done"
+      ],
+      "description": "待验收的目标状态（§6.3）"
+    },
+    "exit_code": {
+      "type": "integer",
+      "enum": [0, 1, 2],
+      "description": "与进程退出码一致：0 通过 / 1 发现缺陷 / 2 无法判定"
+    },
+    "ok": {
+      "type": "boolean",
+      "description": "仅当 exit_code 为 0 且 applicable 不为 false 时为 true"
+    },
+    "applicable": {
+      "type": "boolean",
+      "description": "不适用时为 false，此时不执行脚本，exit_code 记为 0 且 ok 为 false"
+    },
+    "reason": {
+      "type": "string",
+      "description": "applicable 为 false 时说明不适用原因"
+    },
+    "skip_reason": {
+      "type": "string",
+      "description": "exit_code 为 2 时说明无法判定的原因（宿主条件不足 / Docker 不可用 / 缺少外部输入等）"
+    },
+    "checks": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": true,
+        "required": ["name", "ok", "detail"],
+        "properties": {
+          "name": { "type": "string", "minLength": 1 },
+          "ok": { "type": "boolean" },
+          "detail": { "type": "string" },
+          "status": {
+            "type": "string",
+            "enum": ["pass", "fail", "unknown", "skip"],
+            "description": "可选；缺省时由 ok 推断。fail → 门禁 1；unknown → 门禁 2；skip 不影响退出码"
+          },
+          "owner": {
+            "type": "string",
+            "description": "可选：责任 agent（analyzer | designer | generator | builder | validator | hardener | judger | packager）"
+          },
+          "target": {
+            "type": "string",
+            "description": "可选：需要修改的文件或目录（相对题目录）"
+          }
+        }
+      }
+    },
+    "owner_hint": {
+      "type": "string",
+      "description": "供反馈路由使用：第一个未通过子项的目标路径，缺省为门禁默认目标"
+    },
+    "raw_log": {
+      "type": "string",
+      "description": "原始日志文件名，相对于结果 JSON 所在目录解析；为空表示没有日志"
+    },
+    "task_id": { "type": "string" },
+    "task_dir": { "type": "string" },
+    "mode": { "type": "string", "enum": ["work", "package"] },
+    "contract": {
+      "type": "string",
+      "enum": ["new", "legacy"],
+      "description": "按交付版本核对：new = Cyber-Factory 契约；legacy = 现有 48 题的原契约"
+    },
+    "timestamp": {
+      "type": "string",
+      "pattern": "^\\d{8}T\\d{6}Z$",
+      "description": "UTC，格式 YYYYMMDDTHHMMSSZ"
+    },
+    "duration_sec": { "type": "number", "minimum": 0 },
+    "host": {
+      "type": "object",
+      "description": "可选：check_host_prereq 探测到的宿主事实，供 Packager 写入 manifest"
+    },
+    "summary": {
+      "type": "string",
+      "description": "可选：一行人类可读摘要"
+    }
+  },
+  "allOf": [
+    {
+      "if": { "properties": { "exit_code": { "const": 0 } }, "required": ["exit_code"] },
+      "then": {
+        "properties": {
+          "ok": { "type": "boolean" },
+          "checks": {
+            "items": {
+              "properties": {
+                "status": { "not": { "enum": ["fail", "unknown"] } }
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": { "properties": { "exit_code": { "const": 2 } }, "required": ["exit_code"] },
+      "then": { "required": ["skip_reason"], "properties": { "ok": { "const": false } } }
+    },
+    {
+      "if": { "properties": { "exit_code": { "const": 1 } }, "required": ["exit_code"] },
+      "then": { "properties": { "ok": { "const": false } } }
+    },
+    {
+      "if": { "properties": { "applicable": { "const": false } }, "required": ["applicable"] },
+      "then": { "required": ["reason"], "properties": { "ok": { "const": false } } }
+    }
+  ]
+}

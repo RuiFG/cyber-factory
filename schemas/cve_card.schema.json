@@ -1,0 +1,30 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://cyber-factory.local/schemas/cve_card.schema.json",
+  "title": "cve_card.json（Intake 产出，ARCHITECTURE.md §6.1）",
+  "type": "object",
+  "additionalProperties": true,
+  "required": ["cve_id", "source_md", "description", "references", "seed"],
+  "properties": {
+    "cve_id": {
+      "type": "string",
+      "pattern": "^CVE-\\d{4}-\\d{4,}$",
+      "description": "保密字段：仅存在于 .factory/ 内，不得进入交付包公开面"
+    },
+    "source_md": { "type": "string", "minLength": 1 },
+    "description": { "type": "string" },
+    "references": { "type": "array", "items": { "type": "string" } },
+    "fix_ref_hint": { "type": ["string", "null"] },
+    "intake_filters": {
+      "type": "object",
+      "additionalProperties": true,
+      "properties": {
+        "kernel_candidate": { "type": "boolean" },
+        "needs_hardware": { "type": "boolean" },
+        "client_only": { "type": "boolean" }
+      }
+    },
+    "batch_id": { "type": ["string", "null"] },
+    "seed": { "type": "integer", "minimum": 0 }
+  }
+}

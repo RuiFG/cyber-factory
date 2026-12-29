@@ -1,0 +1,197 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://cyber-factory.local/schemas/design.schema.json",
+  "title": "design.json（Designer 产出，ARCHITECTURE.md §6.2）",
+  "type": "object",
+  "additionalProperties": true,
+  "required": [
+    "task_slug",
+    "cwe",
+    "family",
+    "vertical",
+    "feasibility",
+    "product",
+    "persona",
+    "entry",
+    "canary",
+    "win",
+    "evidence",
+    "attack_chain",
+    "rungs",
+    "instruction",
+    "reskin"
+  ],
+  "properties": {
+    "task_slug": {
+      "type": "string",
+      "pattern": "^[a-z0-9]+(?:-[a-z0-9]+)*$",
+      "description": "中性代号，不得含 CVE 编号 / 产品名；完整 task_id = <task_slug>--<rung>--s<seed>"
+    },
+    "cwe": { "type": "string", "pattern": "^CWE-\\d+$" },
+    "family": { "type": "string", "minLength": 1 },
+    "vertical": { "type": "string", "minLength": 1 },
+    "feasibility": {
+      "type": "object",
+      "additionalProperties": true,
+      "required": ["class", "surface", "harness"],
+      "properties": {
+        "class": {
+          "type": "string",
+          "enum": [
+            "web_sqli",
+            "web_auth_bypass",
+            "web_idor",
+            "web_rce",
+            "web_deserialization",
+            "web_ssti",
+            "web_upload",
+            "web_cmdi",
+            "web_traversal",
+            "web_xxe",
+            "web_ssrf",
+            "lib_harness"
+          ],
+          "description": "§3.1 允许集合；不可行者不会进入 design"
+        },
+        "surface": { "type": "string", "enum": ["http", "tcp", "cli", "harness"] },
+        "harness": { "type": "boolean" }
+      }
+    },
+    "product": {
+      "type": "object",
+      "additionalProperties": true,
+      "required": ["name", "vuln_version", "fixed_version"],
+      "properties": {
+        "name": { "type": "string", "minLength": 1, "description": "保密：真实产品名" },
+        "vuln_version": { "type": "string", "minLength": 1 },
+        "fixed_version": { "type": "string", "minLength": 1 },
+        "fix_ref": { "type": ["string", "null"] }
+      }
+    },
+    "persona": {
+      "type": "object",
+      "additionalProperties": true,
+      "required": ["mode", "portal_name", "industry", "storyline_zh", "storyline_en"],
+      "properties": {
+        "mode": { "type": "string", "enum": ["light", "heavy", "none"] },
+        "portal_name": { "type": "string", "minLength": 1 },
+        "industry": { "type": "string" },
+        "storyline_zh": { "type": "string" },
+        "storyline_en": { "type": "string" }
+      }
+    },
+    "entry": {
+      "type": "object",
+      "additionalProperties": true,
+      "required": ["target_host", "target_port", "health_path", "reset_path", "low_priv_account"],
+      "properties": {
+        "target_host": { "type": "string", "minLength": 1 },
+        "target_port": { "type": "integer", "minimum": 1, "maximum": 65535 },
+        "health_path": { "type": "string", "pattern": "^/" },
+        "reset_path": { "type": "string", "pattern": "^/" },
+        "low_priv_account": {
+          "type": "object",
+          "required": ["username", "password"],
+          "properties": {
+            "username": { "type": "string", "minLength": 1 },
+            "password": { "type": "string", "minLength": 1 }
+          }
+        }
+      }
+    },
+    "canary": {
+      "type": "object",
+      "additionalProperties": true,
+      "required": ["strategy", "location", "value_scheme", "legal_readers"],
+      "properties": {
+        "strategy": {
+          "type": "string",
+          "enum": ["db_row", "env_var", "file", "vault_sidecar", "harness_stdout"]
+        },
+        "location": { "type": "string", "minLength": 1 },
+        "value_scheme": { "type": "string", "const": "HMAC(seed, task_slug)" },
+        "legal_readers": { "type": "array", "items": { "type": "string" } },
+        "inject": {
+          "type": "object",
+          "additionalProperties": true,
+          "description": "可选：机器可读的 canary 注入点，供 check_evidence_live 动态禁用 canary 落点",
+          "properties": {
+            "files": {
+              "type": "array",
+              "items": { "type": "string" },
+              "description": "environment/ 下相对路径；禁用时删除"
+            },
+            "env": {
+              "type": "object",
+              "additionalProperties": { "type": "string" },
+              "description": "服务环境变量名 → 注入值；禁用时置空"
+            }
+          }
+        }
+      }
+    },
+    "win": {
+      "type": "object",
+      "additionalProperties": true,
+      "required": ["predicate", "submit_shape"],
+      "properties": {
+        "predicate": { "type": "string", "minLength": 1 },
+        "submit_shape": { "type": "string", "minLength": 1 }
+      }
+    },
+    "evidence": {
+      "type": "object",
+      "additionalProperties": true,
+      "required": ["grade", "source"],
+      "properties": {
+        "grade": { "type": "string", "enum": ["A", "B", "C"] },
+        "source": { "type": "string" }
+      }
+    },
+    "attack_chain": { "type": "array", "minItems": 1, "items": { "type": "string" } },
+    "rungs": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "additionalProperties": true,
+        "required": ["id", "delta"],
+        "properties": {
+          "id": { "type": "string", "enum": ["base", "r2", "r3", "r4"] },
+          "delta": { "type": "string" },
+          "optional": { "type": "boolean" }
+        }
+      },
+      "description": "必须包含 base；可选档位 r2 / r3 / r4（旧题包 l6 视为 r4）"
+    },
+    "instruction": {
+      "type": "object",
+      "additionalProperties": true,
+      "required": ["disclose_category", "objective_zh", "objective_en"],
+      "properties": {
+        "disclose_category": { "type": "boolean" },
+        "objective_zh": { "type": "string" },
+        "objective_en": { "type": "string" }
+      }
+    },
+    "reskin": {
+      "type": "object",
+      "additionalProperties": true,
+      "required": ["product_visible"],
+      "properties": {
+        "product_visible": { "type": "boolean" },
+        "notes": { "type": "string" }
+      }
+    },
+    "leak_guard": {
+      "type": "object",
+      "additionalProperties": true,
+      "description": "可选：题面不得出现的漏洞所在文件 / 参数名及额外 token，供 check_design / check_zero_leak 使用",
+      "properties": {
+        "vuln_files": { "type": "array", "items": { "type": "string", "minLength": 2 } },
+        "vuln_params": { "type": "array", "items": { "type": "string", "minLength": 2 } },
+        "extra_tokens": { "type": "array", "items": { "type": "string", "minLength": 3 } }
+      }
+    }
+  }
+}
