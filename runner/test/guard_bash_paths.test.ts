@@ -228,7 +228,9 @@ test("规则3 bash：allowedOutsidePaths 可额外放行目录", () => {
   blocked(bash("generator", "cat /repo/templates/harbor_task/README.md"), "默认拦截仓库级模板路径");
   allowed(bash("generator", "cat /repo/templates/harbor_task/README.md", ["/repo/templates"]), "配置放行后");
   if (process.platform === "win32") {
-    allowed(bash("generator", "cp -r /repo/templates/harbor_task .", ["C:/repo/templates"]), "Windows 写法的放行目录");
+    // Git Bash 的 /repo/… 按当前盘符解析，放行目录必须与当前工作目录同盘，不能写死 C:
+    const drive = process.cwd()[0]?.toUpperCase() ?? "C";
+    allowed(bash("generator", "cp -r /repo/templates/harbor_task .", [`${drive}:/repo/templates`]), "Windows 写法的放行目录");
   }
   blocked(bash("generator", "cat /repo/README.md", ["/repo/templates"]), "放行目录之外的路径仍拦截");
 });
