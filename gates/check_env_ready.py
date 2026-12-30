@@ -58,8 +58,10 @@ def _profile_services(services: dict[str, Any], profile: str) -> list[str]:
 
 def _image_clean(ctx: TaskContext, session: EnvSession, label: str, res: GateResult) -> None:
     service = label.split("@")[0]
-    result = ctx.in_container(service, ["sh", "-c", FIND_SCRIPT], timeout=300, compose_file=session.compose_file,
-                              project_suffix=session.suffix, profile=session.profiles)
+    # 显式覆盖 ENTRYPOINT：被测服务镜像的入口通常是完整的服务进程（s6 / nginx / 重启循环），不覆盖时
+    # `compose run <service> sh -c …` 会启动整个服务而不执行扫描命令，直到超时也无法判定
+    result = ctx.in_container(service, ["-c", FIND_SCRIPT], timeout=300, compose_file=session.compose_file,
+                              project_suffix=session.suffix, profile=session.profiles, entrypoint="sh")
     if result.returncode != 0:
         res.add(Check.unknown(f"image_clean_{label}", f"无法在 {service} 镜像内执行扫描（rc={result.returncode}）：{result.stderr.strip()[:200]}",
                               owner="builder", target="environment/"))
