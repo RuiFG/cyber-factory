@@ -237,6 +237,7 @@ export async function createPiSession(ctx: SessionContext, deps: PiSessionDeps =
       taskId: config.task_id,
       composeProject: config.compose_project,
       allowedOutsidePaths: config.allowed_outside_paths,
+      bashDefaultTimeoutSec: config.bash_default_timeout_sec,
       onBlock: (info: GuardBlockInfo) => {
         log?.("warn", `[factory_guard] blocked ${info.toolName}: ${info.reason}${info.terminate ? " (terminate)" : ""}`);
         dispatch({ type: "guard_block", info });

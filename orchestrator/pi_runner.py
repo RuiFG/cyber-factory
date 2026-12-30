@@ -301,6 +301,10 @@ class PiWorker:
         web_search_url = self.config.get("runner.web_search_url")
         if web_search_url:
             payload["web_search_url"] = str(web_search_url)
+        # bash 工具的缺省超时（秒）：未配置时不写，runner 用自己的缺省值（factory_guard.DEFAULT_BASH_TIMEOUT_SEC）
+        bash_timeout = self.config.get("runner.bash_default_timeout_sec")
+        if isinstance(bash_timeout, (int, float)) and not isinstance(bash_timeout, bool) and bash_timeout > 0:
+            payload["bash_default_timeout_sec"] = float(bash_timeout)
         # 宿主模式下的只读补充：bash 路径规则 3 额外放行仓库 templates/（DinD 内不可达时 agent 用 .factory/templates/）
         templates_dir = self.config.templates_dir
         payload["allowed_outside_paths"] = [map_path(templates_dir.resolve())] if templates_dir.is_dir() else []

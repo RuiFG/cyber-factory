@@ -201,6 +201,20 @@ async def test_api_key_never_written_under_task_dir_but_passed_via_env(config: C
     assert "CYBER_FACTORY_API_KEY" not in PiWorker(config, AgentType.ANALYZER, task_dir, command=[sys.executable, str(script), str(dump)]).worker_env() or not PiWorker(config, AgentType.ANALYZER, task_dir, command=[sys.executable, str(script), str(dump)]).api_key()
 
 
+def test_worker_config_carries_bash_default_timeout_only_when_configured(config: Config, tmp_path: Path):
+    """`runner.bash_default_timeout_sec` → worker-config.json 的 `bash_default_timeout_sec`（runner 据此给未指定 timeout 的 bash 调用补缺省超时）。"""
+    task_dir = tmp_path / "task"
+    w = PiWorker(config, AgentType.BUILDER, task_dir, command=["node", "x"])
+    w.write_worker_config()
+    assert "bash_default_timeout_sec" not in json.loads(w.worker_config_path.read_text(encoding="utf-8"))
+    config.data.setdefault("runner", {})["bash_default_timeout_sec"] = 600
+    w.write_worker_config()
+    assert json.loads(w.worker_config_path.read_text(encoding="utf-8"))["bash_default_timeout_sec"] == 600.0
+    config.data["runner"]["bash_default_timeout_sec"] = 0
+    w.write_worker_config()
+    assert "bash_default_timeout_sec" not in json.loads(w.worker_config_path.read_text(encoding="utf-8"))
+
+
 # ---------------------------------------------------------------- 启动命令模板与 node_flags
 
 

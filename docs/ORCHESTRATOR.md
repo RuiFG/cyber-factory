@@ -227,6 +227,7 @@ python -m orchestrator.run --cve CVE-2025-3248 --down-dev-env              # 混
 | `runner.script` | `runner/agent_worker.ts` | worker 脚本（相对仓库根） |
 | `runner.python` | `sys.executable` | 门禁子进程使用的解释器 |
 | `runner.web_search_url` | — | 透传给 worker 的 `web_search_url`（analyzer 的检索提供方模板） |
+| `runner.bash_default_timeout_sec` | `900`（runner 侧缺省） | agent 的 bash 工具未指定 `timeout` 时注入的缺省超时（秒）。pi 的 bash 工具本身没有缺省超时，一条落入交互 REPL 或等待 stdin 的命令会占满整个 `agents.timeouts.<agent>` 并消耗一次重试；配置为正数时写入 `worker-config.json` 的 `bash_default_timeout_sec`，`<= 0` 表示不注入。模型显式给出的 `timeout` 不受影响 |
 | `models.api_key` | 环境变量 `CYBER_FACTORY_API_KEY` | 以环境变量 `CYBER_FACTORY_API_KEY` 传给 worker 子进程（DinD 容器内没有 `auth.json` 时使用）；绝不写入 `task_dir` 下的任何文件 |
 | `docker.dind.*` | 见下 | 混合形态的 dev-env 封装层（§6.4），只在 `docker.mode` 为 `hybrid-dind` / `dind` 时使用 |
 | `docker.cleanup_images` | `true` | 题目进入终止态（done / failed / unsuitable / skipped）后是否按 compose 项目标签删除本题镜像（§6.5）；`false` 时只做 `compose down` |

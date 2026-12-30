@@ -51,7 +51,12 @@ export interface GuardOptions {
   onBlock?: (info: GuardBlockInfo) => void;
   /** bash 规则 3 额外放行的 task-dir 之外目录（绝对路径），例如编排器挂进来的模板目录。 */
   allowedOutsidePaths?: readonly string[];
+  /** bash 工具未指定 timeout 时注入的缺省超时（秒）；未给出时用 DEFAULT_BASH_TIMEOUT_SEC，<= 0 表示不注入。 */
+  bashDefaultTimeoutSec?: number;
 }
+
+/** bash 工具的缺省超时（秒）。pi 的 bash 工具没有缺省超时：一条落入交互 REPL 或等待 stdin 的命令会占满整个会话超时并消耗一次重试。 */
+export const DEFAULT_BASH_TIMEOUT_SEC = 900;
 
 export interface GuardBlockInfo {
   agent: AgentName;
@@ -403,6 +408,12 @@ export function checkToolCall(
   if (toolName === "bash") {
     const command = typeof input.command === "string" ? input.command : "";
     if (!command.trim()) return { block: true, reason: "bash 命令为空。" };
+
+    // 缺省超时：模型没有给出 timeout 时就地补一个（pi 的 tool_call 事件允许原地修改 input）。长构建请模型显式给更大的 timeout。
+    const defaultTimeout = options.bashDefaultTimeoutSec ?? DEFAULT_BASH_TIMEOUT_SEC;
+    if (defaultTimeout > 0 && !(typeof input.timeout === "number" && Number.isFinite(input.timeout) && input.timeout > 0)) {
+      input.timeout = defaultTimeout;
+    }
 
     // 规则 4：危险命令 → block + terminate
     const dangerous = dangerousCommandReason(command);

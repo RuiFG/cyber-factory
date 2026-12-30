@@ -30,6 +30,8 @@ export interface WorkerConfig {
   api_key?: string;
   /** 可选：factory_guard 规则 3（bash 中位于 task-dir 之外的绝对路径）额外放行的目录（绝对路径）。 */
   allowed_outside_paths?: string[];
+  /** 可选：bash 工具未指定 timeout 时的缺省超时（秒）。pi 的 bash 工具本身没有缺省超时，落入 REPL / 等待 stdin 的命令会占满整个会话超时。 */
+  bash_default_timeout_sec?: number;
 }
 
 /** transcript.jsonl 的一行。 */

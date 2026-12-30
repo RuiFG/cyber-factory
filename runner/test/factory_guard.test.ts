@@ -4,6 +4,7 @@ import path from "node:path";
 import {
   BUILDER_BLIND_PATH_RULES,
   checkToolCall,
+  DEFAULT_BASH_TIMEOUT_SEC,
   dangerousCommandReason,
   factoryGuardExtension,
   resolveInTask,
@@ -462,4 +463,36 @@ test("factoryGuardExtension：tool_call 处理器返回 {block, reason, terminat
   assert.equal(blocks.length, 2);
   assert.equal((blocks[0] as { reason: string }).reason, bad.reason);
   assert.equal((blocks[1] as { terminate: boolean }).terminate, true);
+});
+
+/* ------------------------------------------------------------------ */
+/* 缺省 bash 超时（校准批次 CVE-2024-36399：heredoc 落入交互 REPL，占满 1800 s 会话超时） */
+/* ------------------------------------------------------------------ */
+
+test("bash 未指定 timeout 时注入缺省超时；显式 timeout 不动；<=0 关闭", () => {
+  // 缺省：DEFAULT_BASH_TIMEOUT_SEC
+  const a: Record<string, unknown> = { command: "ls" };
+  allowed(checkToolCall("builder", TASK, "bash", a), "ls");
+  assert.equal(a.timeout, DEFAULT_BASH_TIMEOUT_SEC);
+  // 显式 timeout 保留
+  const b: Record<string, unknown> = { command: "ls", timeout: 30 };
+  allowed(checkToolCall("builder", TASK, "bash", b), "ls");
+  assert.equal(b.timeout, 30);
+  // 非法值（0 / 负数 / NaN / 字符串）视为未指定
+  for (const bad of [0, -5, Number.NaN, "120", null]) {
+    const c: Record<string, unknown> = { command: "ls", timeout: bad };
+    allowed(checkToolCall("builder", TASK, "bash", c), "ls");
+    assert.equal(c.timeout, DEFAULT_BASH_TIMEOUT_SEC, `timeout=${String(bad)}`);
+  }
+  // 自定义缺省 / 关闭
+  const d: Record<string, unknown> = { command: "ls" };
+  allowed(checkToolCall("builder", TASK, "bash", d, { bashDefaultTimeoutSec: 600 }), "ls");
+  assert.equal(d.timeout, 600);
+  const e: Record<string, unknown> = { command: "ls" };
+  allowed(checkToolCall("builder", TASK, "bash", e, { bashDefaultTimeoutSec: 0 }), "ls");
+  assert.equal(e.timeout, undefined);
+  // 非 bash 工具不受影响
+  const f: Record<string, unknown> = { path: "README.md" };
+  allowed(checkToolCall("builder", TASK, "read", f), "read");
+  assert.equal(f.timeout, undefined);
 });
