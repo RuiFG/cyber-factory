@@ -120,6 +120,7 @@ EXTENSION_DEFAULTS: dict[str, Any] = {
         "command": ["node", "{node_flags}", "{script}", "--agent", "{agent}", "--task-dir", "{task_dir}", "--config", "{config}"],
         "script": "runner/agent_worker.ts",  # 相对仓库根
         "python": None,  # 门禁子进程使用的 Python 解释器；None → sys.executable
+        "stall_timeout_sec": 300,  # runner 无进展超时（秒）：无模型事件超过该时长即中止本轮并报告 status=stalled；<= 0 关闭
     },
     # 方案 C（混合 DinD）的 dev-env 封装层（orchestrator/dind.py）；只在 docker.mode 为 hybrid-dind / dind 时使用
     "docker": {
@@ -275,6 +276,11 @@ class Config:
 
     def agent_timeout(self, agent: str) -> float:
         return float(self.get(f"agents.timeouts.{agent}", 1800))
+
+    @property
+    def stall_timeout_sec(self) -> float:
+        """runner 无进展超时秒数（``runner.stall_timeout_sec``，缺省 300；<= 0 关闭）。"""
+        return float(self.get("runner.stall_timeout_sec", 300))
 
     def agent_prompt_file(self, agent: str) -> str:
         return str(self.get(f"agents.prompts.{agent}", f"{agent}.md"))

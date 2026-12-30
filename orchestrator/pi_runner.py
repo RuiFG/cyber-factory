@@ -8,8 +8,9 @@
       Worker ──▶ {"type":"event","kind":"tool_call"|"tool_result"|"text_delta"|"agent_settled"|"usage"
                                         |"guard_block"|"guard_terminate", ...}
       Worker ──▶ {"type":"log","level":"info|warn|error","message":"..."}
-      Worker ──▶ {"type":"settled","status":"continue|pause|error","res_xml":"<path>","last_text":"...",
-                  |            "usage":{...}, "turn_usage":{...}, "turn":N, "aborted":bool, "target_file":"(pause)"}
+      Worker ──▶ {"type":"settled","status":"continue|pause|error|stalled","res_xml":"<path>","last_text":"...",
+                  |            "usage":{...}, "turn_usage":{...}, "turn":N, "aborted":bool, "target_file":"(pause)",
+                  |            "error":"no progress for N s（status=stalled 时）"}
       Python ──▶ {"type":"abort"} / {"type":"shutdown"}
 
 - 超时：``abort`` → runner 中止本轮并照常输出 ``settled``（``aborted=true``）→ 等待 ``abort_grace_sec``
@@ -314,6 +315,8 @@ class PiWorker:
         bash_timeout = self.config.get("runner.bash_default_timeout_sec")
         if isinstance(bash_timeout, (int, float)) and not isinstance(bash_timeout, bool) and bash_timeout > 0:
             payload["bash_default_timeout_sec"] = float(bash_timeout)
+        # 无进展超时（秒）：缺省 300，总是写入（含 <= 0 关闭值），runner 不再依赖自身的隐式缺省
+        payload["stall_timeout_sec"] = float(self.config.stall_timeout_sec)
         # 宿主模式下的只读补充：bash 路径规则 3 额外放行仓库 templates/（DinD 内不可达时 agent 用 .factory/templates/）
         templates_dir = self.config.templates_dir
         payload["allowed_outside_paths"] = [map_path(templates_dir.resolve())] if templates_dir.is_dir() else []

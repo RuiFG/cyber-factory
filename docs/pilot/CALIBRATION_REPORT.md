@@ -494,3 +494,117 @@ $ docker compose ... --profile vuln run --rm --no-deps -T ... main python3 /cf_h
 
 [TIMEOUT after 240.0s]
 ```
+
+---
+
+# 附录：后续修复「模型请求卡死只能等满会话超时」（无进展超时）
+
+本部分在同一分支 `klein/cf-calibration` 上完成（未合并到 `main`、未 push）；只启动了下文唯一一次最小连通性探测，没有启动任何流水线模型会话或续跑批次。
+
+## A. 校准报告要点摘要（详见上文 §1–§10）
+
+- 4 题均未到达 `done`：`state.json` 账面费用 **$29.9120**（已知约 $29.91），transcript 实时实耗 **$31.2745**（差额 $1.3625 为被外部强杀而未 `settled` 的轮次费用）。前 3 个阶段 `check_research` / `check_design` / `check_generated` **最终 4/4 全部通过**，但只有 Kanboard 到达 `built`（`check_env_ready` 第 2 次才过），随后 `check_exploit_ready` / `check_fixed_negative` / `check_no_bypass` 通过，`check_evidence_live` 因 CANARY 置空时种子脚本退出 1、环境未启动而记 `exit=2` 无法判定。
+- **失败机制核对结论**：任务给出的「最后一轮工具正常返回后模型请求再也没返回、直到 1800s 超时，重试后再次发生，最终失败于 Connection lost / stdout closed」这一判断**经核对不成立**。memos Builder 最后一轮在最后一次正常 `toolResult` 后仅约 **4 秒**就被外部 $10 成本看门狗 `kill_task.py`（`taskkill /F /T`）杀掉；Kanboard Validator **0 次工具调用、0 条 assistant 回复**，每次 prompt 发出约 **8 秒**就被该看门狗杀掉；Vite Builder 最后一轮在最后一次正常 `toolResult` 后约 **4 秒**死于 17:01:14Z 启动的批次人工终止。`Connection lost` 是编排器在 worker 刚被强杀、管道未回收时对死管道 **1 秒内连续重发 prompt** 所致；此前 `stall_analysis.txt` 的「0s 无事件」则是把 assistant 消息创建时间误当成 abort 时刻造成的计算假象。
+- 全批 8 次真实会话超时（1200s designer / 1800s builder、generator）耗费 **$9.8968（占账面费用 33.1%）**：其中 6 次在最后一次正常工具结果返回后仅 3.8–207.8s 就被整轮总预算切断（多数只是下一轮模型请求刚开始几秒），1 次是 bash 双 heredoc 在 Windows 落入 `_pyrepl` 挂起，1 次是长 bash 命令被会话超时中止（`Command aborted`）。这正说明需要无进展超时来快速识别真正无响应的请求，同时不能用无进展超时误伤工具执行或持续有事件的轮次。
+
+## B. 无进展超时的实现
+
+### B.1 配置传递与开关
+
+- 配置键 **`runner.stall_timeout_sec`**：缺省 **300 秒**，`<= 0` 关闭。在 `orchestrator/config.py` 的 `EXTENSION_DEFAULTS["runner"]` 中设缺省 300，并提供 `Config.stall_timeout_sec` 属性（浮点数）。
+- `PiWorker.write_worker_config()` 总是把 `stall_timeout_sec`（float，含 `0` / 负数值）写入 `worker-config.json`；混合形态下同一个函数也写 **`worker-config.dind.json`**（容器路径副本），所以 host、hybrid-dind、dind 三种形态传参一致。
+- `runner/agent_worker.ts::loadConfig()` 同样解析 `stall_timeout_sec`：未配置或非有限数字时回落 `DEFAULT_STALL_TIMEOUT_SEC = 300`；显式配置 `0` 或负数原样保留并关闭计时（直接以编程方式构造 `WorkerConfig` 调用 `runWorker` 时也在 `runWorker` 内做同样的缺省与关闭判断）。
+
+### B.2 runner 侧（`runner/agent_worker.ts`、`session_factory.ts`、`protocol.ts`、`session_types.ts`）
+
+- **进展事件**：`WorkerEvent` 新增 `thinking` 事件（`session_factory.ts` 把 pi SDK `message_update` 中的 `thinking_delta` 转发出来），出站 `event.kind` 同步新增 `"thinking"`。以下事件都会刷新该轮的 `lastProgressAt` 并重排计时器：`text_delta`、`thinking`、`tool_call`、`tool_result`、assistant `message`（含 `usage` 与工具调用消息）/ `toolResult` `message`（兜底清理工具集合）。
+- **工具执行期间不误判**：用 `activeTools: Set<string>`（按 `toolCallId` 去重）记录尚未返回结果的并行工具；`tool_call` 加入集合后**撤掉无进展计时器**，直到对应 `tool_result` 把它移出集合、且集合重新为空时才从新的 `lastProgressAt` 重新计时。因此长命令哪怕跑超过 300s（由 bash 自身 timeout 管）也不会被判模型卡死，且两个并行工具中第一个先返回也不会在第二个仍在执行时误开计时器。
+- **超时触发与保证 settled**：计时器触发时核对仍处于该轮、非外部 abort、无在执行工具、且 `now() - lastProgressAt` 确实达到阈值；随后：
+  1. 标记 `stallTriggered`，调用 `session.abort()`（后台带异常捕获，不阻塞等待其完成）；
+  2. `runTurn` 用 `Promise.race` 同时等待 `session.prompt()` 结果与 stall 信号——**即使 `session.prompt()` 在 abort 后永远不 resolve，worker 也不会被拖住**；
+  3. 命中 stall 后最多再等 `STALL_ABORT_GRACE_MS`（缺省 10s，测试可调短）让会话回到空闲，避免下一轮 prompt 被 pi SDK 的 `isStreaming` 检查当作队列消息塞进未结束的旧 run；
+  4. 输出一次 JSON `settled`：`status: "stalled"`、`aborted: true`、`error: "no progress for N s"`（N 为配置秒数，如 `300`），**不带 `protocol_error`**，`res_xml` 落盘为合法 `<status>error</status>` XML（`Judger` 的 `plan.json` / `review.md` 不被 stalled 空结果覆盖），然后正常清理计时器并继续接收下一轮 prompt（会话进程保持存活、可复用）。
+- **外部 abort 优先、总时长兜底不变**：外部 `abort` 消息、`shutdown` 或 `agent_settled(aborted=true)` 会先把该轮标记为 `externalAbort` 并停掉无进展计时器；Python 侧 `PiWorker.prompt` 的 `agents.timeouts.<agent>` 总时长计时完全未改（仍按 `abort` → `abort_grace_sec` → `kill` 流程，并把状态置为 `timeout`），会话总时长依然是最终兜底。
+- 结果 XML 类型与 JSON settled 类型分离：`runner/result_xml.ts` 引入 `ResultStatus = "continue" | "pause" | "error"`，`<status>` 不会出现 `stalled`；`SettledStatus` 扩展为含 `"stalled"`，`SettledMessage` 增加可选 `error` 字段。
+
+### B.3 编排器侧（`orchestrator/pi_runner.py`、`async_orchestrator.py`、`prompts.py`）
+
+- `PiWorker._dispatch` 原样读取 `settled` 中的 `status`、`error`、`aborted`，因此 `Settled.status == "stalled"`、`timed_out=False`、`error="no progress for N s"`，不会误判为 `timeout` 或 `protocol_error`。
+- 新增 `prompts.stall_retry_prompt(agent, reason)`，文案逐字包含：
+  > 上一轮因模型无响应而中断，工作目录中的已完成产物仍然有效，请从中断处继续
+  并附 `（no progress for N s）` 原因和「先检查已有产物进度、不要推倒重做、以 `<result>` 块收尾、不要自己写 `*-res.xml`」的提醒。
+- 三处消费 `settled` 的重试循环均处理 `stalled`：
+  1. `_agent_stage` 主循环：调用 `_count_retry(ctx, agent)` **计入该 agent 的 `retries`**（达到 `max_retries` 上限即走原有 `on_retry_exhausted` 判 `failed(stage, "<agent> no progress for N s")`）；未超限时 `continue` 直接重发 `stall_retry_prompt`——**在 `protocol_error` 分支和 `_run_gates` 之前返回，因此不运行任何门禁、不产生门禁失败记录、`protocol_errors` 不变**。
+  2. `_deliver_feedback`（pause / 门禁 owner 反馈路由）：若被反馈的创建者发生 `stalled`，重试计数记在**创建者 `target`** 头上（而不是发起 pause 的 agent），并给它发 `stall_retry_prompt` 直到它 `continue` 或重试耗尽。
+  3. `_final_stage`（Stage 7 Judger 循环）：同样识别 `stalled`、计 `judger` 重试并使用 `stall_retry_prompt`，耗尽后走 `_fail_stage7`。
+
+## C. 测试结果（实跑原样数字）
+
+### Python 全量（`python -m pytest -q -m "not docker"`）
+
+```
+402 passed, 14 deselected in 155.16s (0:02:35)
+```
+
+（无警告；新增 7 个非 docker Python 用例全部包含在内。）
+
+新增覆盖点：
+
+- `tests/orchestrator/test_pi_runner.py`（2 个）：`worker-config.json` 的 `stall_timeout_sec` 缺省 `300.0`、自定义、`0`、`-1` 写入与解析；模拟真实子进程 stdout 返回 `status="stalled"` JSON 时，`PiWorker` 解析出 `stalled`（`aborted=True`、`timed_out=False`、`error` 原样保留、`protocol_error=None`），进程继续存活并能接下一条 prompt 正常 `continue`。
+- `tests/orchestrator/test_orchestrator.py`（4 个）：Builder `stalled` 后重试成功时重试计数 +1、门禁只跑了 continue 后的 1 次（无门禁失败记录、`protocol_errors` 为空）、第 2 条 prompt 含规定续跑文案与原因；连续 `stalled` 超限时 `retries` 达到阈值即判 `failed(built)` 且 `check_env_ready` 一次未运行；反馈路由中创建者 `generator` stalled 时重试计在 generator 头上而非 builder；Judger `stalled` 同样走专用文案与重试计数。
+- `tests/orchestrator/test_dind.py`（1 个，混合形态）：`worker-config.dind.json` 含 `stall_timeout_sec`（默认 300、`0` 与自定义 `120`）；模拟 `factory-dind` 内 `exec -T` 透传回来的 `settled(status="stalled")` 被 `PiWorker` 正确解析；混合形态（`orch.hybrid=True`、确保 dev-env 就绪被调用）下 Builder `stalled` 重试链路同样生效。
+
+### runner 类型检查与测试（`cd runner && npm run typecheck && npm test`）
+
+`npm run typecheck`（`tsc -p . --noEmit`）无错误退出；`npm test`：
+
+```
+ℹ tests 102
+ℹ pass 102
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+```
+
+（原 96 个用例全部保持通过，新增 6 个无进展超时用例，位于 `runner/test/agent_worker.test.ts`：）
+
+1. `loadConfig` 缺省 300、`0` / 负数关闭值保留、小数解析；
+2. `thinking` 后长期静默 → `status="stalled"`、`aborted=true`、`error="no progress for 0.08 s"`，且 `thinking` 事件有正常出站；
+3. `session.prompt()` 在 `abort` 后**永远不 resolve** 的极端情况下，worker 仍在宽限内输出 `stalled` settled 而不挂死；
+4. 持续收到 `thinking` / `text_delta` / `usage` 事件时反复刷新计时、不误伤，停止事件后才触发 `stalled`；
+5. **长命令与并行工具**（两个并行工具，一个在阈值 2.7 倍时间后先返回，另一个再跑近 3 倍阈值才返回，总时长为阈值 5.5 倍）不误判 `stalled`、`session.aborts == 0`；
+6. `stall_timeout_sec` 为 `0` 与负数时无进展超时不触发。
+
+### ruff（`ruff check orchestrator tests/orchestrator`）
+
+```
+All checks passed!
+```
+
+## D. 连通性探测（只做了 1 次最小验证）
+
+- 工具：现有 `runner/scripts/smoke.ts`，启动 **judger** 会话（`--agent judger`），发送的 prompt 逐字为 `请只回复：完成`。
+- 模型配置：`provider=magpie, model=glm-5.4, thinking=low`（与批次 judger 配置一致），凭据走宿主已存储凭据（`credentials: stored`）；worker 配置中写入 `stall_timeout_sec=60`（若真卡死，新的无进展超时可在 60s + 宽限内自行中止，外层另有 180s 子进程超时兜底）。任务目录与配置放在 gitignored 的 `work/calib/probe/` 下，不触碰 4 题产物，完整输出保存在 `work/calib/probe/probe_result.txt`。
+- **结果：第 1 次尝试即在 6.90 秒总墙钟内返回 `settled`（退出码 0，无需第 2 次重试）**。模型正常流式返回了文本 `"完成"`（`text_delta` + `usage`，input=2699 / output=3，费用 $0.003238），随后 `agent_settled(aborted=false)` 与 `settled`。`settled.status` 为 `"error"` 的唯一原因是 prompt 要求「只回复：完成」而不带 `<result>` 块，worker 按协议解析报 `未找到 <result> 块`（`last_text` 正是 `"完成"`、`aborted=false`）——这是预期的结果块解析行为，**不是模型服务报错，也没有卡住**。stderr 显示 turn 1 从 `18:32:50.511Z` 开始到 `18:32:56.637Z` settled，仅 **6.13 秒**。
+
+stdout / stderr 原样摘录：
+
+```text
+{"type":"ready","agent":"judger","pid":45200,"model":"magpie/glm-5.4","tools":["read","grep","find","ls"]}
+{"type":"event","kind":"text_delta","delta":"完成"}
+{"type":"event","kind":"usage","usage":{"input":2699,"output":3,"cacheRead":0,"cacheWrite":0,"total":2702,"cost":0.00323828602},"turn_usage":{"input":2699,"output":3,"cacheRead":0,"cacheWrite":0,"total":2702,"cost":0.00323828602},"usage_total":{"input":2699,"output":3,"cacheRead":0,"cacheWrite":0,"total":2702,"cost":0.00323828602}}
+{"type":"event","kind":"agent_settled","aborted":false}
+{"type":"settled","status":"error","res_xml":"...\\judger-res.xml","last_text":"完成", ... "aborted":false, ...}
+worker exited with code 0
+
+[2026-12-30T18:32:50.458Z] [judger] info model magpie/glm-5.4 (thinking low), credentials: stored
+[2026-12-30T18:32:50.511Z] [judger] info turn 1 start (7 chars)
+[2026-12-30T18:32:56.637Z] [judger] info turn 1 settled: error [protocol error: 未找到 <result> 块]
+[2026-12-30T18:32:56.638Z] [judger] info shutdown requested
+```
+
+## E. 交付与未做事项
+
+- 全部代码、测试、文档改动提交在当前分支 `klein/cf-calibration` 上；**未合并到 `main`、未 push**。
+- 按约束没有启动任何流水线会话，没有 `--resume` 续跑校准批次；唯一的真实模型调用就是上述一次 6.90s 的 judger 探测。

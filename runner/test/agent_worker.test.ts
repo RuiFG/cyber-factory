@@ -3,11 +3,13 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { runWorker, workerPaths, writeJudgerArtifacts, type WorkerDeps } from "../agent_worker.ts";
-import { ConfigError, type WorkerSession } from "../session_types.ts";
+import { DEFAULT_STALL_TIMEOUT_SEC, loadConfig, runWorker, workerPaths, writeJudgerArtifacts, type WorkerDeps } from "../agent_worker.ts";
+import { EMPTY_USAGE } from "../protocol.ts";
+import { ConfigError, type WorkerEvent, type WorkerSession } from "../session_types.ts";
 import { assistantText, FakeSession, toolExchange } from "./fake_session.ts";
 
 const tick = (): Promise<void> => new Promise((r) => setTimeout(r, 5));
+const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms));
 
 function makeTaskDir(): string {
   return fs.mkdtempSync(path.join(os.tmpdir(), "cf-worker-"));
@@ -259,4 +261,179 @@ test("workerPaths：目录布局符合 §5.2", () => {
   const p = workerPaths("/work/cf-89-quill--base--s20260101", "generator");
   assert.equal(p.transcript, path.resolve("/work/cf-89-quill--base--s20260101/.factory/agents/generator/transcript.jsonl"));
   assert.equal(p.resXml, path.resolve("/work/cf-89-quill--base--s20260101/.factory/agents/generator/generator-res.xml"));
+});
+
+// ---------------------------------------------------------------- 无进展超时（runner.stall_timeout_sec）
+
+function makePromptsDir(agent: string): string {
+  const d = fs.mkdtempSync(path.join(os.tmpdir(), "cf-prompts-"));
+  fs.writeFileSync(path.join(d, `${agent}.md`), `# ${agent}\n`, "utf8");
+  return d;
+}
+
+test("loadConfig：stall_timeout_sec 缺省 300 s，0 / 负数原样保留（表示关闭），支持小数", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "cf-stall-cfg-"));
+  const file = path.join(dir, "worker-config.json");
+  const base = { provider: "fake", model: "fake-model", prompts_dir: "agents" };
+
+  fs.writeFileSync(file, JSON.stringify(base), "utf8");
+  assert.equal(loadConfig(file).stall_timeout_sec, DEFAULT_STALL_TIMEOUT_SEC);
+  assert.equal(DEFAULT_STALL_TIMEOUT_SEC, 300);
+
+  for (const value of [0, -5, 12.5]) {
+    fs.writeFileSync(file, JSON.stringify({ ...base, stall_timeout_sec: value }), "utf8");
+    assert.equal(loadConfig(file).stall_timeout_sec, value);
+  }
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test("worker：模型请求长时间无事件（thinking 后静默）→ settled(status=stalled, aborted=true, error=no progress for N s)", async () => {
+  const taskDir = makeTaskDir();
+  const promptsDir = makePromptsDir("builder");
+  let session: FakeSession;
+  session = new FakeSession(async () => {
+    session.emit({ type: "thinking", delta: "先思考一下" });
+    await session.blockUntilAbort(); // 模拟模型请求卡死：不再产生任何事件，直到 abort
+    return [];
+  });
+  const h = harness(chunksOf(['{"type":"prompt","text":"go"}\n']), session);
+  const started = Date.now();
+  const code = await runWorker(
+    { agent: "builder", taskDir, config: { ...baseConfig, prompts_dir: promptsDir, stall_timeout_sec: 0.08 } },
+    { ...h.deps, stallAbortGraceMs: 300 },
+  );
+  assert.equal(code, 0);
+  const st = settled(h);
+  assert.equal(st.length, 1);
+  assert.equal(st[0].status, "stalled");
+  assert.equal(st[0].aborted, true);
+  assert.equal(st[0].error, "no progress for 0.08 s");
+  assert.equal(st[0].protocol_error, undefined);
+  assert.ok(session.aborts >= 1);
+  assert.ok(Date.now() - started < 2000, `stalled 应及时结束，实际耗时 ${Date.now() - started} ms`);
+  const kinds = lines(h).filter((m) => m.type === "event").map((m) => m.kind);
+  assert.ok(kinds.includes("thinking"));
+  const xml = fs.readFileSync(workerPaths(taskDir, "builder").resXml, "utf8");
+  assert.ok(xml.includes("<status>error</status>") && xml.includes("no progress for 0.08 s"));
+  fs.rmSync(taskDir, { recursive: true, force: true });
+  fs.rmSync(promptsDir, { recursive: true, force: true });
+});
+
+test("worker：session.prompt 在 abort 后仍不返回时，stalled 也在宽限内输出 settled 而不无限挂住", async () => {
+  const taskDir = makeTaskDir();
+  const promptsDir = makePromptsDir("generator");
+  let abortCalls = 0;
+  const listeners = new Set<(ev: WorkerEvent) => void>();
+  const stuckSession: WorkerSession = {
+    prompt: () => new Promise<void>(() => {}), // 永远不 resolve（模拟 SDK / 上游 HTTP 彻底卡死）
+    abort: async () => {
+      abortCalls += 1; // 只记录调用，不结束上面的 promise
+    },
+    subscribe: (l) => {
+      listeners.add(l);
+      return () => listeners.delete(l);
+    },
+    cumulativeUsage: () => EMPTY_USAGE,
+    activeTools: () => [],
+    dispose: async () => {},
+  };
+  const h = harness(chunksOf(['{"type":"prompt","text":"go"}\n']), stuckSession);
+  const started = Date.now();
+  const code = await runWorker(
+    { agent: "generator", taskDir, config: { ...baseConfig, prompts_dir: promptsDir, stall_timeout_sec: 0.06 } },
+    { ...h.deps, stallAbortGraceMs: 50 },
+  );
+  assert.equal(code, 0);
+  const st = settled(h);
+  assert.equal(st.length, 1);
+  assert.equal(st[0].status, "stalled");
+  assert.equal(st[0].error, "no progress for 0.06 s");
+  assert.ok(abortCalls >= 1);
+  assert.ok(Date.now() - started < 1500, `prompt 挂死时 worker 也不应被拖住，耗时 ${Date.now() - started} ms`);
+  fs.rmSync(taskDir, { recursive: true, force: true });
+  fs.rmSync(promptsDir, { recursive: true, force: true });
+});
+
+test("worker：持续收到 thinking / text_delta / usage 事件会刷新无进展计时，不会被误伤；停止事件后才判 stalled", async () => {
+  const taskDir = makeTaskDir();
+  const promptsDir = makePromptsDir("analyzer");
+  let abortsDuringStream = -1;
+  const session = new FakeSession(async () => {
+    for (let i = 0; i < 6; i++) {
+      await sleep(40); // 阈值 100 ms，心跳间隔 40 ms：没有刷新机制时第 100 ms 就会误报
+      session.emit({ type: "thinking", delta: `step ${i}` });
+      session.emit({ type: "text_delta", delta: "x" });
+      session.emit(assistantText("", { input: 1, output: 1, total: 2, cost: 0.0001 }));
+    }
+    abortsDuringStream = session.aborts;
+    await session.blockUntilAbort();
+    return [];
+  });
+  const h = harness(chunksOf(['{"type":"prompt","text":"stream"}\n']), session);
+  await runWorker(
+    { agent: "analyzer", taskDir, config: { ...baseConfig, prompts_dir: promptsDir, stall_timeout_sec: 0.1 } },
+    { ...h.deps, stallAbortGraceMs: 300 },
+  );
+  assert.equal(abortsDuringStream, 0, "有持续模型事件时不应触发 abort");
+  const st = settled(h);
+  assert.equal(st.length, 1);
+  assert.equal(st[0].status, "stalled");
+  assert.equal(st[0].error, "no progress for 0.1 s");
+  const thinkingEvents = lines(h).filter((m) => m.type === "event" && m.kind === "thinking");
+  assert.equal(thinkingEvents.length, 6);
+  fs.rmSync(taskDir, { recursive: true, force: true });
+  fs.rmSync(promptsDir, { recursive: true, force: true });
+});
+
+test("worker：工具执行期间（含并行工具部分返回后剩余工具仍在跑）长时间运行不误判 stalled", async () => {
+  const taskDir = makeTaskDir();
+  const promptsDir = makePromptsDir("builder");
+  let maxSilentGapMs = 0;
+  const session = new FakeSession(async () => {
+    const started = Date.now();
+    session.emit({ type: "tool_call", toolCallId: "t1", toolName: "bash", args: { command: "sleep 1" } });
+    session.emit({ type: "tool_call", toolCallId: "t2", toolName: "bash", args: { command: "sleep 2" } });
+    // 两个并行工具：第一个在 160 ms 后返回，第二个直到 330 ms 才返回——中间没有任何模型事件，远超 60 ms 阈值
+    await sleep(160);
+    session.emit({ type: "tool_result", toolCallId: "t1", toolName: "bash", text: "ok1", isError: false });
+    await sleep(170);
+    maxSilentGapMs = Date.now() - started;
+    session.emit({ type: "tool_result", toolCallId: "t2", toolName: "bash", text: "ok2", isError: false });
+    return [assistantText("<result><status>continue</status><message><![CDATA[build ok]]></message></result>", { output: 5 })];
+  });
+  const h = harness(chunksOf(['{"type":"prompt","text":"long tools"}\n']), session);
+  const code = await runWorker(
+    { agent: "builder", taskDir, config: { ...baseConfig, prompts_dir: promptsDir, stall_timeout_sec: 0.06 } },
+    { ...h.deps, stallAbortGraceMs: 200 },
+  );
+  assert.equal(code, 0);
+  assert.ok(maxSilentGapMs >= 300);
+  assert.equal(session.aborts, 0, "长命令执行期间不应被无进展超时 abort");
+  const st = settled(h);
+  assert.equal(st.length, 1);
+  assert.equal(st[0].status, "continue");
+  assert.equal(st[0].aborted, false);
+  fs.rmSync(taskDir, { recursive: true, force: true });
+  fs.rmSync(promptsDir, { recursive: true, force: true });
+});
+
+test("worker：stall_timeout_sec <= 0 时关闭无进展超时（0 与负数都不触发 stalled）", async () => {
+  for (const stallSec of [0, -10]) {
+    const taskDir = makeTaskDir();
+    const promptsDir = makePromptsDir("builder");
+    const session = new FakeSession(async () => {
+      await sleep(140); // 比对照测试的无进展阈值更久，但配置为关闭
+      return [assistantText("<result><status>continue</status><message><![CDATA[done]]></message></result>")];
+    });
+    const h = harness(chunksOf(['{"type":"prompt","text":"go"}\n']), session);
+    const code = await runWorker(
+      { agent: "builder", taskDir, config: { ...baseConfig, prompts_dir: promptsDir, stall_timeout_sec: stallSec } },
+      { ...h.deps, stallAbortGraceMs: 50 },
+    );
+    assert.equal(code, 0);
+    assert.equal(session.aborts, 0);
+    assert.equal(settled(h)[0].status, "continue");
+    fs.rmSync(taskDir, { recursive: true, force: true });
+    fs.rmSync(promptsDir, { recursive: true, force: true });
+  }
 });

@@ -15,11 +15,12 @@
  * 由 worker 随 settled 报告，编排器单独计数（不消耗门禁重试次数）。
  */
 
-import type { SettledStatus } from "./protocol.ts";
+/** 结果 XML 的 <status> 只允许这三种；stalled 只出现在 JSON 协议的 settled.status 上。 */
+export type ResultStatus = "continue" | "pause" | "error";
 
 export interface ParsedResult {
   /** 规范化后的状态；缺失 / 非法时为 "error"。 */
-  status: SettledStatus;
+  status: ResultStatus;
   /** message 内容（CDATA 已解开）；缺失时为提示文本 + 原文。 */
   message: string;
   targetFile?: string;
@@ -38,10 +39,10 @@ export interface ParsedResult {
   protocolError?: string;
 }
 
-export const SETTLED_STATUSES: readonly SettledStatus[] = ["continue", "pause", "error"];
+export const SETTLED_STATUSES: readonly ResultStatus[] = ["continue", "pause", "error"];
 
 /** 状态词同义词 → 规范状态（小写、去首尾空白与标点后匹配）。 */
-const STATUS_SYNONYMS: ReadonlyArray<readonly [SettledStatus, readonly string[]]> = [
+const STATUS_SYNONYMS: ReadonlyArray<readonly [ResultStatus, readonly string[]]> = [
   ["pause", ["暂停", "暂停等待", "等待", "等待修复", "挂起", "paused", "pause.", "waiting"]],
   ["continue", ["继续", "已完成", "完成", "完成本阶段", "继续执行", "continued", "continues", "done", "ok"]],
   ["error", ["错误", "失败", "出错", "报错", "无法继续", "无法完成", "err", "failed", "failure", "fatal"]],
@@ -51,10 +52,10 @@ const STATUS_SYNONYMS: ReadonlyArray<readonly [SettledStatus, readonly string[]]
  * 把 <status> 原文规范化为 continue | pause | error。
  * 字面值直接通过；中文同义词与常见英文变体映射；无法识别返回 undefined。
  */
-export function normalizeStatus(raw: string | undefined): SettledStatus | undefined {
+export function normalizeStatus(raw: string | undefined): ResultStatus | undefined {
   const t = (raw ?? "").trim().toLowerCase().replace(/^[\s`'"*_]+|[\s`'"*_.。]+$/g, "");
   if (!t) return undefined;
-  if ((SETTLED_STATUSES as readonly string[]).includes(t)) return t as SettledStatus;
+  if ((SETTLED_STATUSES as readonly string[]).includes(t)) return t as ResultStatus;
   for (const [canonical, words] of STATUS_SYNONYMS) {
     if (words.includes(t)) return canonical;
   }

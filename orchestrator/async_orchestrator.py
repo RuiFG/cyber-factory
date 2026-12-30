@@ -74,6 +74,7 @@ from .prompts import (
     retry_prompt,
     rung_prompt,
     stage_prompt,
+    stall_retry_prompt,
 )
 from .script_executor import ScriptExecutor
 
@@ -795,6 +796,15 @@ class AsyncOrchestrator:
                 prompt_text = retry_prompt(agent, reason)
                 continue
 
+            # --- runner 无进展超时（stalled）：基础设施性中断，计入该 agent 重试但不运行门禁、不算门禁失败
+            if settled.status == "stalled":
+                reason = settled.error or f"no progress for {self.config.stall_timeout_sec:g} s"
+                ctx.log.warning("%s 无进展超时（stalled），从中断处重试：%s", agent.value, reason)
+                if self._count_retry(ctx, agent):
+                    return on_retry_exhausted(f"{agent.value} {reason}")
+                prompt_text = stall_retry_prompt(agent, reason)
+                continue
+
             result = self._parse_result(ctx, agent, settled)
 
             # --- 危险命令被 guard 终止：本轮作废，记为一次失败
@@ -990,13 +1000,25 @@ class AsyncOrchestrator:
         """向创建者会话发送反馈，直到其 ``continue``；创建者再次 pause 时递归路由（受深度限制）。"""
         settled = await self._prompt(ctx, target, message)
         self._after_settled(ctx, target, settled)
-        while not (settled.timed_out or settled.status in ("timeout", "crashed")) and settled.protocol_error:
-            # 创建者的回复没有合规的 <result> 块：只要求它重发结果块，不计入"未能修复"
-            if self._count_protocol_error(ctx, target):
-                ctx.state.terminate(failed_termination(stage.to_state.value, f"{target.value} protocol error: {settled.protocol_error}"))
-                ctx.save()
-                return False, f"{target.value} protocol error: {settled.protocol_error}"
-            settled = await self._prompt(ctx, target, protocol_retry_prompt(target, settled.protocol_error))
+        while True:
+            next_prompt: str | None = None
+            if settled.status == "stalled":
+                # 创建者无响应：计创建者自身的重试，并用专门的续跑提示重发，不把责任算到发起 pause 的阶段 agent 头上
+                reason = settled.error or f"no progress for {self.config.stall_timeout_sec:g} s"
+                ctx.log.warning("%s 在反馈轮无进展超时（stalled）：%s", target.value, reason)
+                if self._count_retry(ctx, target):
+                    return False, f"{target.value} {reason}"
+                next_prompt = stall_retry_prompt(target, reason)
+            elif not (settled.timed_out or settled.status in ("timeout", "crashed")) and settled.protocol_error:
+                # 创建者的回复没有合规的 <result> 块：只要求它重发结果块，不计入"未能修复"
+                if self._count_protocol_error(ctx, target):
+                    ctx.state.terminate(failed_termination(stage.to_state.value, f"{target.value} protocol error: {settled.protocol_error}"))
+                    ctx.save()
+                    return False, f"{target.value} protocol error: {settled.protocol_error}"
+                next_prompt = protocol_retry_prompt(target, settled.protocol_error)
+            if next_prompt is None:
+                break
+            settled = await self._prompt(ctx, target, next_prompt)
             self._after_settled(ctx, target, settled)
         if settled.timed_out or settled.status in ("timeout", "crashed"):
             return False, f"{target.value} {settled.status}"
@@ -1094,6 +1116,13 @@ class AsyncOrchestrator:
                     if self._count_retry(ctx, agent):
                         return self._fail_stage7(ctx, stage, f"judger {reason}")
                     prompt_text = retry_prompt(agent, reason)
+                    continue
+                if settled.status == "stalled":
+                    reason = settled.error or f"no progress for {self.config.stall_timeout_sec:g} s"
+                    ctx.log.warning("judger 无进展超时（stalled），重试：%s", reason)
+                    if self._count_retry(ctx, agent):
+                        return self._fail_stage7(ctx, stage, f"judger {reason}")
+                    prompt_text = stall_retry_prompt(agent, reason)
                     continue
                 if settled.protocol_error:
                     if self._count_protocol_error(ctx, agent):

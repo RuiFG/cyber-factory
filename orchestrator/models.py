@@ -261,8 +261,8 @@ def _first_int(d: dict[str, Any], *keys: str) -> int:
 @dataclass
 class Settled:
     """worker 一轮结束的结果（``{"type":"settled",...}``）。
-    ``status``: ``continue`` | ``pause`` | ``error`` | ``timeout`` | ``crashed``。
-    ``timed_out`` 为真时表示已执行 abort → kill 流程。
+    ``status``: ``continue`` | ``pause`` | ``error`` | ``stalled`` | ``timeout`` | ``crashed``。
+    ``timed_out`` 为真时表示已执行 abort → kill 流程；``stalled`` 由 runner 的无进展超时触发（``aborted=True``）。
     """
     status: str
     agent: str = ""

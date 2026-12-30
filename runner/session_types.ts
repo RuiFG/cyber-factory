@@ -32,6 +32,8 @@ export interface WorkerConfig {
   allowed_outside_paths?: string[];
   /** 可选：bash 工具未指定 timeout 时的缺省超时（秒）。pi 的 bash 工具本身没有缺省超时，落入 REPL / 等待 stdin 的命令会占满整个会话超时。 */
   bash_default_timeout_sec?: number;
+  /** 可选：无进展超时（秒），缺省 300；<= 0 关闭。一轮 prompt 中超过该时长没有任何模型/工具进展事件时中止本轮并输出 status="stalled"。 */
+  stall_timeout_sec?: number;
 }
 
 /** transcript.jsonl 的一行。 */
@@ -55,6 +57,7 @@ export interface TranscriptEntry {
 
 export type WorkerEvent =
   | { type: "text_delta"; delta: string }
+  | { type: "thinking"; delta: string }
   | { type: "tool_call"; toolCallId: string; toolName: string; args: Record<string, unknown> }
   | { type: "tool_result"; toolCallId: string; toolName: string; text: string; isError: boolean }
   | { type: "message"; entry: TranscriptEntry }
