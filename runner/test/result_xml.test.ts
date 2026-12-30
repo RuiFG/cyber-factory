@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { cdata, extractResult, renderResultXml } from "../result_xml.ts";
+import { cdata, extractResult, normalizeStatus, renderResultXml } from "../result_xml.ts";
 
 test("extractResult：正常 continue", () => {
   const text = '我已写好文件。\n<result>\n  <status>continue</status>\n  <message><![CDATA[Done. Created a & b.]]></message>\n</result>\n';
@@ -79,4 +79,53 @@ test("extractResult：judger 的 <plan>", () => {
 test("cdata：拆分 ]]> 防止提前结束", () => {
   assert.equal(cdata("a]]>b"), "<![CDATA[a]]]]><![CDATA[>b]]>");
   assert.equal(cdata("plain"), "<![CDATA[plain]]>");
+});
+
+/* ------------------------------------------------------------------ 状态词规范化 */
+
+test("normalizeStatus：中文同义词与英文变体映射为 continue|pause|error", () => {
+  assert.equal(normalizeStatus("暂停"), "pause");
+  assert.equal(normalizeStatus(" 暂停等待 "), "pause");
+  assert.equal(normalizeStatus("继续"), "continue");
+  assert.equal(normalizeStatus("已完成"), "continue");
+  assert.equal(normalizeStatus("错误"), "error");
+  assert.equal(normalizeStatus("失败。"), "error");
+  assert.equal(normalizeStatus("PAUSED"), "pause");
+  assert.equal(normalizeStatus("`继续`"), "continue");
+  assert.equal(normalizeStatus("status: 暂停"), "pause");
+  assert.equal(normalizeStatus("状态：错误"), "error");
+  assert.equal(normalizeStatus("continue"), "continue");
+  assert.equal(normalizeStatus("Pause"), "pause");
+  assert.equal(normalizeStatus(""), undefined);
+  assert.equal(normalizeStatus("maybe"), undefined);
+});
+
+test("extractResult：<status>暂停</status> 规范化为 pause，不算协议错误（真实试跑中 Builder 写了中文状态词）", () => {
+  const text = '<result>\n<status>暂停</status>\n<message><![CDATA[环境已就绪，等待 Generator 修正]]></message>\n<target_file>environment/evidence/vault/server.py</target_file>\n<reason><![CDATA[截断判断有误]]></reason>\n</result>';
+  const r = extractResult(text);
+  assert.equal(r.status, "pause");
+  assert.equal(r.statusNormalized, true);
+  assert.equal(r.statusRaw, "暂停");
+  assert.equal(r.protocolError, undefined);
+  assert.equal(r.targetFile, "environment/evidence/vault/server.py");
+  assert.equal(renderResultXml(r).split("\n")[1], "  <status>pause</status>");
+});
+
+test("extractResult：真正的协议格式错误记录在 protocolError（供编排器单独计数）", () => {
+  const missing = extractResult("done, no result block");
+  assert.equal(missing.status, "error");
+  assert.equal(missing.protocolError, "未找到 <result> 块");
+  const bad = extractResult("<result><status>maybe</status><message>x</message></result>");
+  assert.equal(bad.status, "error");
+  assert.match(bad.protocolError ?? "", /status 缺失或非法/);
+  const noTarget = extractResult("<result><status>pause</status><message>m</message></result>");
+  assert.equal(noTarget.status, "error");
+  assert.equal(noTarget.protocolError, "pause 必须附带 <target_file>");
+  const noMsg = extractResult("<result><status>continue</status></result>");
+  assert.equal(noMsg.protocolError, "result 缺少 <message>");
+  const unclosed = extractResult("<result><status>continue</status><message>m");
+  assert.match(unclosed.protocolError ?? "", /未闭合/);
+  const literal = extractResult("<result><status>continue</status><message>m</message></result>");
+  assert.equal(literal.protocolError, undefined);
+  assert.equal(literal.statusNormalized, false);
 });

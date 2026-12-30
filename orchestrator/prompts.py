@@ -146,6 +146,15 @@ def retry_prompt(agent: AgentType, reason: str) -> str:
     return f"上一轮未完成（{reason}）。请检查工作目录中的已有产物，修复问题后继续；完成后在回复最后以 <result> 块收尾（不要自己写 {agent.value}-res.xml）。"
 
 
+def protocol_retry_prompt(agent: AgentType, problem: str) -> str:
+    """结果块格式错误（不是 agent 自己报告的 error）：说明缺什么，并重申输出契约。"""
+    return (
+        f"你上一轮的回复结尾没有给出合规的 <result> 块（{problem}）。这不是任务本身的错误，不要重做已完成的工作："
+        "检查工作目录中已有的产物，然后在回复的最后直接写出下面的块（写在正文里，不要用工具写文件）：\n"
+        + _result_block(agent)
+    )
+
+
 def error_retry_prompt(agent: AgentType, message: str) -> str:
     return (
         f"你上一轮以 status=error 结束：{message}\n"

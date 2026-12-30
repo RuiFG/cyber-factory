@@ -68,7 +68,13 @@ from .models import (
 )
 from .packager import compute_canary
 from .pi_runner import Worker, WorkerFactory
-from .prompts import error_retry_prompt, retry_prompt, rung_prompt, stage_prompt
+from .prompts import (
+    error_retry_prompt,
+    protocol_retry_prompt,
+    retry_prompt,
+    rung_prompt,
+    stage_prompt,
+)
 from .script_executor import ScriptExecutor
 
 logger = logging.getLogger(__name__)
@@ -888,6 +894,17 @@ class AsyncOrchestrator:
         ctx.log.warning("%s 第 %d/%d 次重试", agent.value, retries, self.config.max_retries)
         return False
 
+    def _count_protocol_error(self, ctx: TaskContext, agent: AgentType) -> bool:
+        """记一次结果块的协议格式错误；返回是否已超过 ``orchestrator.max_protocol_errors``（与门禁重试分开计数）。"""
+        n = ctx.state.inc_protocol_error(agent.value)
+        ctx.save()
+        limit = self.config.max_protocol_errors
+        if n > limit:
+            ctx.log.error("%s 协议格式错误 %d 次（上限 %d）→ failed", agent.value, n, limit)
+            return True
+        ctx.log.warning("%s 结果块格式错误（第 %d/%d 次，不计入门禁重试）", agent.value, n, limit)
+        return False
+
     async def _gate_feedback(self, ctx: TaskContext, stage: StageDef, agent: AgentType, failed: list[GateOutcome]) -> str:
         """门禁失败：按 ``owner_hint`` + ``ownership.json`` 决定去向。
 
@@ -927,6 +944,14 @@ class AsyncOrchestrator:
         """向创建者会话发送反馈，直到其 ``continue``；创建者再次 pause 时递归路由（受深度限制）。"""
         settled = await self._prompt(ctx, target, message)
         self._after_settled(ctx, target, settled)
+        while not (settled.timed_out or settled.status in ("timeout", "crashed")) and settled.protocol_error:
+            # 创建者的回复没有合规的 <result> 块：只要求它重发结果块，不计入"未能修复"
+            if self._count_protocol_error(ctx, target):
+                ctx.state.terminate(failed_termination(stage.to_state.value, f"{target.value} protocol error: {settled.protocol_error}"))
+                ctx.save()
+                return False, f"{target.value} protocol error: {settled.protocol_error}"
+            settled = await self._prompt(ctx, target, protocol_retry_prompt(target, settled.protocol_error))
+            self._after_settled(ctx, target, settled)
         if settled.timed_out or settled.status in ("timeout", "crashed"):
             return False, f"{target.value} {settled.status}"
         result = self._parse_result(ctx, target, settled)
@@ -1023,6 +1048,11 @@ class AsyncOrchestrator:
                     if self._count_retry(ctx, agent):
                         return self._fail_stage7(ctx, stage, f"judger {reason}")
                     prompt_text = retry_prompt(agent, reason)
+                    continue
+                if settled.protocol_error:
+                    if self._count_protocol_error(ctx, agent):
+                        return self._fail_stage7(ctx, stage, f"judger protocol error: {settled.protocol_error}")
+                    prompt_text = protocol_retry_prompt(agent, settled.protocol_error)
                     continue
                 result = self._parse_result(ctx, agent, settled)
                 if result.status == RESULT_STATUS_ERROR:

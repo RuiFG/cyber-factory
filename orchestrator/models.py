@@ -278,6 +278,8 @@ class Settled:
     aborted: bool = False  # 本轮因 abort 结束
     guard_terminated: bool = False  # 本轮收到 guard_terminate（危险命令）
     session_usage: dict[str, Any] | None = None  # runner 的会话累计用量（只记录，不重复累计）
+    protocol_error: str | None = None  # 结果块的协议格式错误说明（status 同时为 error）；与 agent 自己返回的 error 区分
+    status_source: str = "literal"  # literal（原文即 continue|pause|error）| synonym（由"暂停 / 继续 / 错误"映射）
 
     @property
     def ok(self) -> bool:
@@ -466,6 +468,8 @@ class TaskStateData:
     cve_id: str = ""
     rung: str = "base"
     retries: dict[str, int] = field(default_factory=dict)
+    #: 结果块（<result>）的协议格式错误次数，按 agent 计数；与门禁重试分开（不消耗 max_retries），超过 max_protocol_errors 按 failed 处理
+    protocol_errors: dict[str, int] = field(default_factory=dict)
     feedback_depth: int = 0
     history: list[HistoryEntry] = field(default_factory=list)
     # --- M4 ---
@@ -517,6 +521,12 @@ class TaskStateData:
     def retries_for(self, agent: str) -> int:
         return int(self.retries.get(agent, 0))
 
+    def inc_protocol_error(self, agent: str) -> int:
+        """记一次协议格式错误（结果块缺失 / 未闭合 / 状态无法识别等）；返回累计次数。"""
+        self.protocol_errors[agent] = self.protocol_errors.get(agent, 0) + 1
+        self.updated_at = utc_now_iso()
+        return self.protocol_errors[agent]
+
     def add_usage(self, agent: str, usage: dict[str, Any] | None) -> None:
         self.usage.setdefault(agent, Usage()).add(usage)
 
@@ -559,6 +569,7 @@ class TaskStateData:
             "state": self.state.value,
             "rung": self.rung,
             "retries": dict(self.retries),
+            "protocol_errors": dict(self.protocol_errors),
             "feedback_depth": self.feedback_depth,
             "history": [h.to_dict() for h in self.history],
             "stage_fingerprint": dict(self.stage_fingerprint),
@@ -590,6 +601,7 @@ class TaskStateData:
             cve_id=str(d.get("cve_id", "")),
             rung=str(d.get("rung", "base")),
             retries={str(k): int(v) for k, v in (d.get("retries") or {}).items()},
+            protocol_errors={str(k): int(v) for k, v in (d.get("protocol_errors") or {}).items()},
             feedback_depth=int(d.get("feedback_depth", 0)),
             history=[_history_from_dict(h) for h in d.get("history") or []],
             stage_fingerprint={str(k): str(v) for k, v in (d.get("stage_fingerprint") or {}).items()},
