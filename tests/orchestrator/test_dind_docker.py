@@ -129,6 +129,7 @@ async def test_worker_protocol_through_exec_t_with_kill_inside_container(cve_tas
     script.write_text(
         "import json, os, sys\n"
         "hang = False; last = ''\n"
+        "print(json.dumps({'type': 'ready', 'agent': 'builder', 'pid': os.getpid()}), flush=True)\n"
         "for line in sys.stdin:\n"
         "    if not line.strip(): continue\n"
         "    m = json.loads(line); t = m.get('type')\n"
@@ -149,7 +150,7 @@ async def test_worker_protocol_through_exec_t_with_kill_inside_container(cve_tas
     try:
         await w.start()
         assert w.alive and w.exec_location == DIND_LOCATION
-        s = await w.prompt("do the thing")  # 假 worker 在首轮 prompt 时输出 ready 与 settled
+        s = await w.prompt("do the thing")  # 假 worker 启动时已发 ready，首轮 prompt 返回 settled
         assert s.status == "continue" and s.res_xml == cve_task / ".factory" / "agents" / "builder" / "builder-res.xml"
         assert w.ready and w.ready_info["pid"]
         s = await w.prompt("abortable hang", timeout=1.0)

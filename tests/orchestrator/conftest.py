@@ -51,6 +51,7 @@ def config(tmp_path: Path) -> Config:
     cfg = load_config(None, repo_root=tmp_path)
     cfg.data["docker"]["mode"] = "host"
     cfg.data["orchestrator"]["abort_grace_sec"] = 0.3
+    cfg.data["orchestrator"]["crash_backoff_sec"] = 0.0  # 单元测试默认不等退避；退避本身由专门用例设正值断言
     return cfg
 
 

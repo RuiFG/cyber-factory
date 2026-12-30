@@ -446,6 +446,7 @@ async def test_worker_protocol_passthrough_timeout_kill_and_secret_handling(tmp_
             self._task = asyncio.create_task(self._loop())
 
         async def _loop(self):
+            await self.out_q.put(json.dumps({"type": "ready", "agent": "builder", "pid": 4242, "model": "fake"}).encode() + b"\n")
             while True:
                 raw = await self.in_q.get()
                 msg = json.loads(raw)
@@ -629,6 +630,7 @@ async def test_hybrid_worker_config_and_stalled_settled_passthrough_and_retry(tm
             self._task = asyncio.create_task(self._loop())
 
         async def _loop(self):
+            await self.out_q.put(json.dumps({"type": "ready", "agent": "builder", "pid": 4243, "model": "fake"}).encode() + b"\n")
             while True:
                 raw = await self.in_q.get()
                 msg = json.loads(raw)
@@ -741,3 +743,163 @@ def test_runner_script_prefers_container_copy_inside_dev_env(tmp_path: Path, mon
     (tmp_path / "opt-runner" / "agent_worker.ts").write_text("", encoding="utf-8")
     assert cfg.runner_script() == tmp_path / "opt-runner" / "agent_worker.ts"
     assert os.environ.get("CF_DEV_ENV") == "1"
+
+
+@pytest.mark.asyncio
+async def test_hybrid_pi_worker_container_killed_stdout_eof_rebuilds_with_ready(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """混合形态：factory-dind 内 worker 被杀导致 exec stdout EOF；下一次 prompt 前 shutdown 旧 exec、重新 ensure_runner/start、收到 ready 再发 prompt。"""
+    cfg = hybrid_config(tmp_path)
+    cfg.data["runner"]["ready_timeout_sec"] = 5
+    runner = FakeDockerRunner(ps_states=[healthy()])
+    dev = DevEnv(cfg, runner=runner)
+    ensure_calls: list[int] = []
+
+    async def fake_ensure_runner():
+        ensure_calls.append(1)
+
+    monkeypatch.setattr(dev, "ensure_runner", fake_ensure_runner)
+
+    class EofPipe:
+        def __init__(self):
+            self.q: asyncio.Queue[bytes | None] = asyncio.Queue()
+
+        def __aiter__(self):
+            return self
+
+        async def __anext__(self):
+            item = await self.q.get()
+            if item is None:
+                raise StopAsyncIteration
+            return item
+
+        def feed(self, obj: dict):
+            self.q.put_nowait((json.dumps(obj) + "\n").encode("utf-8"))
+
+        def eof(self):
+            self.q.put_nowait(None)
+
+    order: list[str] = []
+
+    class ContainerExecProc:
+        def __init__(self, index: int):
+            self.index = index
+            self.returncode = None
+            self.in_q: asyncio.Queue[bytes] = asyncio.Queue()
+            self.out_q = EofPipe()
+            self.err_q = EofPipe()
+            self.stdin = _Writer(self.in_q)
+            self.stdout = self.out_q
+            self.stderr = self.err_q
+            self.prompts_seen: list[str] = []
+            self._task = asyncio.create_task(self._loop())
+            order.append(f"spawn:{index}")
+
+        async def _loop(self):
+            self.out_q.feed({"type": "ready", "agent": "builder", "pid": 800 + self.index, "model": "fake"})
+            order.append(f"ready_sent:{self.index}")
+            while True:
+                raw = await self.in_q.get()
+                msg = json.loads(raw)
+                if msg["type"] == "prompt":
+                    text = msg["text"]
+                    self.prompts_seen.append(text)
+                    order.append(f"prompt:{self.index}:{text}")
+                    if self.index == 0 and text == "CRASH":
+                        # 模拟容器内 node 进程被外部 SIGKILL：stdout EOF，进程退出，不输出 settled
+                        await asyncio.sleep(0.01)
+                        self.returncode = -9
+                        self.out_q.eof()
+                        self.err_q.eof()
+                        return
+                    self.out_q.feed({"type": "settled", "status": "continue", "last_text": "ok", "aborted": False, "turn": 1})
+                elif msg["type"] == "shutdown":
+                    self.returncode = 0
+                    self.out_q.eof()
+                    self.err_q.eof()
+                    order.append(f"shutdown_msg:{self.index}")
+                    return
+
+        def kill(self):
+            self.returncode = -9
+            self.out_q.eof()
+            self.err_q.eof()
+
+        async def wait(self):
+            while self.returncode is None:
+                await asyncio.sleep(0.01)
+            return self.returncode
+
+    procs: list[ContainerExecProc] = []
+
+    async def fake_exec(*cmd, **kw):
+        p = ContainerExecProc(len(procs))
+        procs.append(p)
+        return p
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_exec)
+    w = PiWorker(cfg, AgentType.BUILDER, cfg.work_dir / "CVE-2025-3248", dev_env=dev)
+    orig_shutdown = w.shutdown
+
+    async def spy_shutdown():
+        order.append("shutdown_begin")
+        await orig_shutdown()
+        order.append("shutdown_done")
+
+    w.shutdown = spy_shutdown  # type: ignore[method-assign]
+    s1 = await w.prompt("CRASH")
+    assert s1.status == "crashed" and s1.error == "worker stdout closed"
+
+    s2 = await w.prompt("从断点继续")
+    assert s2.status == "continue"
+    assert len(procs) == 2 and ensure_calls == [1, 1]  # 重启时重新走了容器内 ensure_runner
+    assert procs[1].prompts_seen == ["从断点继续"]  # 新 exec 内 worker 收到的第一条 prompt 就是传入的续跑消息
+    # 顺序验证：shutdown 旧实例在 spawn 新实例之前完成，ready_sent 在第二条 prompt 发送之前
+    assert order.index("shutdown_begin") < order.index("spawn:1")
+    assert order.index("shutdown_done") < order.index("spawn:1")
+    assert order.index("ready_sent:1") < order.index("prompt:1:从断点继续")
+    await w.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_hybrid_orchestrator_crashed_infra_path_with_backoff(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """混合形态编排器：Builder 先 crashed 后 continue 时走与 host 相同的 shutdown+backoff+start+续跑提示路径。"""
+    from orchestrator.async_orchestrator import AsyncOrchestrator
+    from orchestrator.demo import demo_worker_factory
+    from orchestrator.gates import FakeGateRunner
+    from tests.orchestrator.conftest import SAMPLE_MD
+
+    cfg = hybrid_config(tmp_path)
+    cfg.data["orchestrator"]["crash_backoff_sec"] = 0.25
+    dev = DevEnv(cfg, runner=FakeDockerRunner(ps_states=[healthy()]))
+
+    async def fake_ensure_ready():
+        return None
+
+    monkeypatch.setattr(dev, "ensure_ready", fake_ensure_ready)
+    cfg.input_dir.mkdir(parents=True, exist_ok=True)
+    src = cfg.input_dir / "CVE-2025-3248.md"
+    src.write_text(SAMPLE_MD, encoding="utf-8")
+
+    factory = demo_worker_factory()
+    factory.dev_env = dev  # type: ignore[attr-defined]
+    calls = {"n": 0}
+
+    def builder_script(w, text):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return {"status": "crashed", "error": "发送 prompt 失败: Connection lost"}
+        return "continue"
+
+    factory.scripts["builder"] = builder_script
+    gates = FakeGateRunner()
+    orch = AsyncOrchestrator(cfg, gate_runner=gates, worker_factory=factory, clean_docker=False)
+    (result,) = await orch.run([src])
+    assert result.ok and result.state.retries_for("builder") == 1
+    assert gates.calls_for("check_env_ready") == 1
+    builders = [w for w in factory.created if w.agent is AgentType.BUILDER]
+    assert len(builders) == 1
+    b = builders[0]
+    ts = [t for (kind, t, _s) in b.lifecycle if kind == "prompt"]
+    assert len(ts) == 2 and ts[1] - ts[0] >= 0.24
+    assert "上一轮因 worker 进程中断，工作目录中已完成的产物仍然有效，请从中断处继续" in b.prompts[1]
+    assert [e[0] for e in b.lifecycle][:5] == ["start", "prompt", "shutdown", "start", "prompt"]  # 末尾为题目结束时的正常会话收尾

@@ -70,6 +70,7 @@
 | 危险命令 | — | worker 报告 `guard_terminate`（`factory_guard` 规则 4）时本轮作废，记为一次失败并提示 agent 重新继续 |
 | 重试 | `orchestrator.max_retries` | 失败（门禁未过 / agent 自己返回的 error / 超时 / `stalled`）计一次；超过上限 → `failed(stage, reason)` |
 | 无进展超时 | `runner.stall_timeout_sec`（缺省 300 秒，`<= 0` 关闭） | runner 在每轮 `prompt` 中超过该时长未收到模型进展事件（`text_delta` / `thinking` / `tool_call` / `tool_result` / `usage`）即中止本轮并输出 `settled.status="stalled"`（`aborted=true`，`error="no progress for N s"`；工具执行期间不触发）。编排器识别为可重试基础设施错误：计入该 agent 的 `retries`，**不运行门禁、不计入门禁失败、`protocol_errors` 不变**；反馈消息使用 `stall_retry_prompt`（“上一轮因模型无响应而中断，工作目录中的已完成产物仍然有效，请从中断处继续”）。`agents.timeouts.<agent>` 会话总时长兜底不变。宿主与混合形态（`worker-config.dind.json`）均生效 |
+| 基础设施错误恢复（`crashed` / 连接断开） | `orchestrator.crash_backoff_sec`（缺省 3 秒，`<= 0` 关闭） | 覆盖 `settled.status == "crashed"` 或 `settled.error` 含 `Connection lost` / `worker stdout closed` 的情况，并与 `stalled` **共用同一套 `_infra_recovery` 路径**：计入该 agent 的 `retries`（超限判 `failed`，不运行门禁、不记门禁失败、不动 `protocol_errors`），`crashed` 先 `shutdown()` 旧 worker，随后统一退避 `crash_backoff_sec`（`stalled` 也退避，保证相邻两次基础设施错误不同秒连发），再 `start()` 新进程，发送 `crash_retry_prompt`（“上一轮因 worker 进程中断，工作目录中已完成的产物仍然有效，请从中断处继续”）。`_agent_stage`、`_deliver_feedback`（计创建者自身重试）与 Judger 循环一致。`PiWorker` 层另在 `prompt()` 入口检测死进程 / stdout EOF / 断管道并先完整 `shutdown()`（清理 reader/stderr 任务与 pending future）再 `start()`，`start()` 收到 `ready`（`runner.ready_timeout_sec` 上限）后才发送 prompt，stdin 发送遇 `ConnectionResetError` / `BrokenPipeError` 立即返回 `crashed`。混合形态同样生效 |
 | 协议格式错误 | `orchestrator.max_protocol_errors`（缺省 2） | 回复结尾没有合规的 `<result>` 块（缺失 / 未闭合 / 状态无法识别 / pause 缺 `target_file` / 缺 `message`）时**不计入** `max_retries`，只发送 `protocol_retry_prompt` 要求重发结果块（不重做工作）；每个 agent 超过上限 → `failed(stage, "<agent> protocol error: …")`。状态词写成"暂停 / 继续 / 错误"等同义词由 runner 映射，不算格式错误。计数写在 `state.json` 的 `protocol_errors` |
 | 反馈深度 | `orchestrator.max_feedback_depth` | `pause` 路由次数；超过 → `failed(stage, feedback depth exceeded)` |
 
@@ -222,6 +223,7 @@ python -m orchestrator.run --cve CVE-2025-3248 --down-dev-env              # 混
 |---|---|---|
 | `orchestrator.batch_id` | `CAL-YYYY-MM` | 批次号，决定 `dist/<batch>/` |
 | `orchestrator.max_protocol_errors` | `2` | 每个 agent 可容忍的结果块（`<result>`）协议格式错误次数，不计入 `max_retries`；超过按 `failed(stage, "<agent> protocol error: …")` 处理 |
+| `orchestrator.crash_backoff_sec` | `3` | `stalled` / `crashed` 基础设施错误重试前的统一退避秒数（`<= 0` 关闭），语义见 §3 基础设施错误恢复 |
 | `orchestrator.gate_timeout_sec` | `1800` | 单个门禁子进程超时 |
 | `orchestrator.abort_grace_sec` | `10` | 超时 `abort` 后等待 `settled` 的秒数，之后 `kill` |
 | `runner.command` | `node {node_flags} {script} --agent {agent} --task-dir {task_dir} --config {config}` | worker 启动命令模板。`{node_flags}` 在 Node < 22.18 时展开为两个参数 `--import tsx`，否则被去掉（不会留下空参数）；用户自定义模板若没有 `{node_flags}`，编排器仍会为旧版 Node 在脚本路径前补上 `--import tsx` |
@@ -230,6 +232,7 @@ python -m orchestrator.run --cve CVE-2025-3248 --down-dev-env              # 混
 | `runner.web_search_url` | — | 透传给 worker 的 `web_search_url`（analyzer 的检索提供方模板） |
 | `runner.bash_default_timeout_sec` | `900`（runner 侧缺省） | agent 的 bash 工具未指定 `timeout` 时注入的缺省超时（秒）。pi 的 bash 工具本身没有缺省超时，一条落入交互 REPL 或等待 stdin 的命令会占满整个 `agents.timeouts.<agent>` 并消耗一次重试；配置为正数时写入 `worker-config.json` 的 `bash_default_timeout_sec`，`<= 0` 表示不注入。模型显式给出的 `timeout` 不受影响 |
 | `runner.stall_timeout_sec` | `300` | runner 无进展超时（秒），写入 `worker-config.json` / `worker-config.dind.json` 的 `stall_timeout_sec`；`<= 0` 关闭。语义与 `stalled` 重试规则见 §3 |
+| `runner.ready_timeout_sec` | `60` | `PiWorker.start()` 等待新 worker 子进程发出 `ready` 的上限秒数；收到 `ready` 前不发 prompt，超时或提前退出则 `shutdown()` 清理并抛错 |
 | `models.api_key` | 环境变量 `CYBER_FACTORY_API_KEY` | 以环境变量 `CYBER_FACTORY_API_KEY` 传给 worker 子进程（DinD 容器内没有 `auth.json` 时使用）；绝不写入 `task_dir` 下的任何文件 |
 | `docker.dind.*` | 见下 | 混合形态的 dev-env 封装层（§6.4），只在 `docker.mode` 为 `hybrid-dind` / `dind` 时使用 |
 | `docker.cleanup_images` | `true` | 题目进入终止态（done / failed / unsuitable / skipped）后是否按 compose 项目标签删除本题镜像（§6.5）；`false` 时只做 `compose down` |

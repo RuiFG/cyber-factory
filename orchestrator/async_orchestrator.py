@@ -69,6 +69,7 @@ from .models import (
 from .packager import compute_canary
 from .pi_runner import Worker, WorkerFactory
 from .prompts import (
+    crash_retry_prompt,
     error_retry_prompt,
     protocol_retry_prompt,
     retry_prompt,
@@ -788,21 +789,21 @@ class AsyncOrchestrator:
             settled = await self._prompt(ctx, agent, prompt_text)
             self._after_settled(ctx, agent, settled)
 
-            # --- 超时 / 崩溃：记为一次失败
-            if settled.timed_out or settled.status in ("timeout", "crashed"):
+            # --- 基础设施错误（stalled / crashed / Connection lost / stdout closed）：共用退避 + 重试计数 + 续跑恢复路径
+            if settled.status == "stalled" or self._crash_reason(settled) is not None:
+                reason = settled.error or settled.status
+                next_text = await self._infra_recovery(ctx, agent, settled)
+                if next_text is None:
+                    return on_retry_exhausted(f"{agent.value} {reason}")
+                prompt_text = next_text
+                continue
+
+            # --- 会话总时长超时：记为一次失败
+            if settled.timed_out or settled.status == "timeout":
                 reason = settled.error or settled.status
                 if self._count_retry(ctx, agent):
                     return on_retry_exhausted(f"{agent.value} {reason}")
                 prompt_text = retry_prompt(agent, reason)
-                continue
-
-            # --- runner 无进展超时（stalled）：基础设施性中断，计入该 agent 重试但不运行门禁、不算门禁失败
-            if settled.status == "stalled":
-                reason = settled.error or f"no progress for {self.config.stall_timeout_sec:g} s"
-                ctx.log.warning("%s 无进展超时（stalled），从中断处重试：%s", agent.value, reason)
-                if self._count_retry(ctx, agent):
-                    return on_retry_exhausted(f"{agent.value} {reason}")
-                prompt_text = stall_retry_prompt(agent, reason)
                 continue
 
             result = self._parse_result(ctx, agent, settled)
@@ -941,6 +942,50 @@ class AsyncOrchestrator:
         ctx.save()
         ctx.log.info("%s 通过 → %s", stage.label, stage.to_state.value)
 
+    @staticmethod
+    def _crash_reason(settled: Settled) -> str | None:
+        """worker 进程 / 管道中断的判定：status=crashed，或错误信息含 Connection lost / worker stdout closed。"""
+        if settled.status == "crashed":
+            return settled.error or "crashed"
+        err = settled.error or ""
+        if "Connection lost" in err or "worker stdout closed" in err:
+            return err
+        return None
+
+    async def _infra_recovery(self, ctx: TaskContext, agent: AgentType, settled: Settled) -> str | None:
+        """stalled 与 crashed 共用的基础设施恢复路径。
+
+        - 计入该 agent 的 ``retries``（超过 ``max_retries`` 返回 ``None``，不运行门禁、不记 protocol_error）；
+        - crashed（或错误含 Connection lost / stdout closed）先完整 ``shutdown()`` 旧 worker；
+        - 随后统一退避 ``orchestrator.crash_backoff_sec``（保证连续两次基础设施错误之间不可能同秒连发）；
+        - crashed 在退避后 ``start()`` 新进程（``PiWorker.start`` 会等到 ready）；下一轮 ``_prompt`` 发送续跑提示。
+        """
+        is_crash = self._crash_reason(settled) is not None
+        reason = settled.error or ("stalled" if settled.status == "stalled" and not is_crash else "crashed")
+        if self._count_retry(ctx, agent):
+            return None
+        if is_crash:
+            worker = ctx.sessions.get(agent)
+            if worker is not None:
+                try:
+                    await worker.shutdown()
+                except Exception as exc:  # noqa: BLE001 - 清理旧 worker 失败不阻断重启
+                    ctx.log.warning("关闭中断的 worker 失败（继续重启）：%s", exc)
+        backoff = self.config.crash_backoff_sec
+        if backoff > 0:
+            ctx.log.info("%s 基础设施错误重试退避 %.2fs：%s", agent.value, backoff, reason)
+            await asyncio.sleep(backoff)
+        if is_crash:
+            worker = ctx.sessions.get(agent)
+            if worker is not None and not worker.alive:
+                try:
+                    await worker.start()
+                except Exception as exc:  # noqa: BLE001 - 下一次 _prompt / _get_worker 还会再尝试启动并进入退避重试
+                    ctx.log.warning("退避后重启 worker 失败（将在发送 prompt 前重试）：%s", exc)
+        if settled.status == "stalled" and not is_crash:
+            return stall_retry_prompt(agent, reason)
+        return crash_retry_prompt(agent, reason)
+
     def _count_retry(self, ctx: TaskContext, agent: AgentType) -> bool:
         """计一次重试；返回是否已超过 ``max_retries``。"""
         retries = ctx.state.inc_retry(agent.value)
@@ -1002,14 +1047,12 @@ class AsyncOrchestrator:
         self._after_settled(ctx, target, settled)
         while True:
             next_prompt: str | None = None
-            if settled.status == "stalled":
-                # 创建者无响应：计创建者自身的重试，并用专门的续跑提示重发，不把责任算到发起 pause 的阶段 agent 头上
-                reason = settled.error or f"no progress for {self.config.stall_timeout_sec:g} s"
-                ctx.log.warning("%s 在反馈轮无进展超时（stalled）：%s", target.value, reason)
-                if self._count_retry(ctx, target):
-                    return False, f"{target.value} {reason}"
-                next_prompt = stall_retry_prompt(target, reason)
-            elif not (settled.timed_out or settled.status in ("timeout", "crashed")) and settled.protocol_error:
+            if settled.status == "stalled" or self._crash_reason(settled) is not None:
+                # 创建者发生基础设施错误：计创建者自身的重试，共用退避与恢复路径，不把责任算到发起方头上
+                next_prompt = await self._infra_recovery(ctx, target, settled)
+                if next_prompt is None:
+                    return False, f"{target.value} {settled.error or settled.status}"
+            elif not (settled.timed_out or settled.status == "timeout") and settled.protocol_error:
                 # 创建者的回复没有合规的 <result> 块：只要求它重发结果块，不计入"未能修复"
                 if self._count_protocol_error(ctx, target):
                     ctx.state.terminate(failed_termination(stage.to_state.value, f"{target.value} protocol error: {settled.protocol_error}"))
@@ -1020,7 +1063,7 @@ class AsyncOrchestrator:
                 break
             settled = await self._prompt(ctx, target, next_prompt)
             self._after_settled(ctx, target, settled)
-        if settled.timed_out or settled.status in ("timeout", "crashed"):
+        if settled.timed_out or settled.status == "timeout":
             return False, f"{target.value} {settled.status}"
         result = self._parse_result(ctx, target, settled)
         if result.status == RESULT_STATUS_ERROR:
@@ -1111,18 +1154,18 @@ class AsyncOrchestrator:
             while True:
                 settled = await self._prompt(ctx, agent, prompt_text)
                 self._after_settled(ctx, agent, settled)
-                if settled.timed_out or settled.status in ("timeout", "crashed"):
+                if settled.status == "stalled" or self._crash_reason(settled) is not None:
+                    reason = settled.error or settled.status
+                    next_prompt = await self._infra_recovery(ctx, agent, settled)
+                    if next_prompt is None:
+                        return self._fail_stage7(ctx, stage, f"judger {reason}")
+                    prompt_text = next_prompt
+                    continue
+                if settled.timed_out or settled.status == "timeout":
                     reason = settled.error or settled.status
                     if self._count_retry(ctx, agent):
                         return self._fail_stage7(ctx, stage, f"judger {reason}")
                     prompt_text = retry_prompt(agent, reason)
-                    continue
-                if settled.status == "stalled":
-                    reason = settled.error or f"no progress for {self.config.stall_timeout_sec:g} s"
-                    ctx.log.warning("judger 无进展超时（stalled），重试：%s", reason)
-                    if self._count_retry(ctx, agent):
-                        return self._fail_stage7(ctx, stage, f"judger {reason}")
-                    prompt_text = stall_retry_prompt(agent, reason)
                     continue
                 if settled.protocol_error:
                     if self._count_protocol_error(ctx, agent):

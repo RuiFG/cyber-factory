@@ -113,6 +113,7 @@ EXTENSION_DEFAULTS: dict[str, Any] = {
         "batch_id": None,  # None → 自动 CAL-YYYY-MM
         "gate_timeout_sec": 1800,  # 单个门禁子进程的超时
         "abort_grace_sec": 10,  # 超时 abort 后等待 settled 的秒数，之后 kill
+        "crash_backoff_sec": 3,  # stalled / crashed 基础设施错误重试前的退避（秒），<= 0 关闭
     },
     "runner": {
         # 启动命令前缀；占位符由 pi_runner 填充：
@@ -121,6 +122,7 @@ EXTENSION_DEFAULTS: dict[str, Any] = {
         "script": "runner/agent_worker.ts",  # 相对仓库根
         "python": None,  # 门禁子进程使用的 Python 解释器；None → sys.executable
         "stall_timeout_sec": 300,  # runner 无进展超时（秒）：无模型事件超过该时长即中止本轮并报告 status=stalled；<= 0 关闭
+        "ready_timeout_sec": 60,  # worker start() 等待子进程发出 ready 的上限（秒），超时即清理并视为启动失败
     },
     # 方案 C（混合 DinD）的 dev-env 封装层（orchestrator/dind.py）；只在 docker.mode 为 hybrid-dind / dind 时使用
     "docker": {
@@ -281,6 +283,11 @@ class Config:
     def stall_timeout_sec(self) -> float:
         """runner 无进展超时秒数（``runner.stall_timeout_sec``，缺省 300；<= 0 关闭）。"""
         return float(self.get("runner.stall_timeout_sec", 300))
+
+    @property
+    def crash_backoff_sec(self) -> float:
+        """基础设施错误（stalled / crashed）重试前的退避秒数（``orchestrator.crash_backoff_sec``，缺省 3；<= 0 关闭）。"""
+        return float(self.get("orchestrator.crash_backoff_sec", 3))
 
     def agent_prompt_file(self, agent: str) -> str:
         return str(self.get(f"agents.prompts.{agent}", f"{agent}.md"))

@@ -175,6 +175,9 @@ class PiWorker:
         self._reader_task: asyncio.Task | None = None
         self._stderr_task: asyncio.Task | None = None
         self._closed = False
+        self._broken = False
+        self._stdout_closed = False
+        self._ready_event: asyncio.Event | None = None
         self._usage = Usage()
         self._events = 0
         self._last_stderr: list[str] = []
@@ -364,10 +367,27 @@ class PiWorker:
         return self.config.agent_timeout(self.agent.value)
 
     # ------------------------------------------------------------------ 生命周期
+    def _pipe_broken(self) -> bool:
+        """进程已退出、stdout 已 EOF、ready 未收到或 stdin 正在关闭（比 self.alive 可靠）。"""
+        if self.proc is None or self.proc.returncode is not None or self._broken or self._stdout_closed or self._closed or not self.ready:
+            return True
+        stdin = self.proc.stdin
+        if stdin is None:
+            return True
+        is_closing = getattr(stdin, "is_closing", None)
+        return bool(is_closing()) if callable(is_closing) else False
+
     async def start(self) -> None:
-        if self.alive:
+        if self.alive and self.ready and not self._closed and not self._broken and not self._stdout_closed:
             return
+        # 旧进程若还在或遗留了 reader/stderr 任务，先完整 shutdown 再覆盖 self.proc，防止旧任务回调污染新进程
+        if self.proc is not None:
+            await self.shutdown()
         self._closed = False
+        self._broken = False
+        self._stdout_closed = False
+        self.ready = False
+        self._last_stderr.clear()
         self.write_worker_config()
         env = self.worker_env()
         self._exec_id = DevEnv.new_exec_id()
@@ -381,6 +401,9 @@ class PiWorker:
             self.host_command = list(self.command)
             cwd = str(self.cwd)
         logger.info("[%s] 启动 worker（%s）: %s", self.log_tag, self.exec_location, " ".join(self.host_command))
+        loop = asyncio.get_running_loop()
+        self._ready_event = asyncio.Event()
+        self._pending = None
         self.proc = await asyncio.create_subprocess_exec(
             *self.host_command,
             cwd=cwd,
@@ -390,29 +413,39 @@ class PiWorker:
             env=env,
             limit=64 * 1024 * 1024,
         )
-        loop = asyncio.get_running_loop()
-        self._pending = None
-        self._reader_task = loop.create_task(self._read_stdout(), name=f"{self.agent.value}-stdout")
-        self._stderr_task = loop.create_task(self._read_stderr(), name=f"{self.agent.value}-stderr")
-        # 若进程立刻退出（命令错误等），给出明确错误（最多等待 0.5 秒，不影响正常启动）
+        proc = self.proc
+        self._reader_task = loop.create_task(self._read_stdout(proc), name=f"{self.agent.value}-stdout")
+        self._stderr_task = loop.create_task(self._read_stderr(proc), name=f"{self.agent.value}-stderr")
+        # 先给子进程 0.5s 暴露"启动后立即退出"的明显错误，再等 ready
         try:
-            await asyncio.wait_for(asyncio.shield(self.proc.wait()), timeout=0.5)
+            await asyncio.wait_for(asyncio.shield(proc.wait()), timeout=0.5)
         except TimeoutError:
             pass
-        if self.proc.returncode is not None:
-            await self._drain_tasks()
+        if proc.returncode is not None or self._stdout_closed:
+            await self.shutdown()
             tail = "\n".join(self._last_stderr[-5:])
-            raise RuntimeError(f"worker 进程启动后立即退出（code={self.proc.returncode}）: {' '.join(self.host_command)}\n{tail}")
+            raise RuntimeError(f"worker 进程启动后立即退出（code={proc.returncode}）: {' '.join(self.host_command)}\n{tail}")
+        # 确认收到 ready 之后才允许发送 prompt（真实 agent_worker.ts 在监听 stdin 前发出 ready）
+        ready_timeout = float(self.config.get("runner.ready_timeout_sec", 60) or 60)
+        try:
+            await asyncio.wait_for(asyncio.shield(self._ready_event.wait()), timeout=ready_timeout)
+        except TimeoutError:
+            await self.shutdown()
+            raise RuntimeError(f"worker 启动后 {ready_timeout:g}s 内未收到 ready: {' '.join(self.host_command)}") from None
+        if not self.ready or proc.returncode is not None or self._stdout_closed:
+            await self.shutdown()
+            tail = "\n".join(self._last_stderr[-5:])
+            raise RuntimeError(f"worker 收到 ready 前已退出或关闭 stdout（code={proc.returncode}）: {tail}")
 
     def _base_env(self) -> dict[str, str]:
         import os
 
         return dict(os.environ)
 
-    async def _read_stdout(self) -> None:
-        assert self.proc and self.proc.stdout
+    async def _read_stdout(self, proc: asyncio.subprocess.Process) -> None:
+        assert proc.stdout
         try:
-            async for raw in self.proc.stdout:
+            async for raw in proc.stdout:
                 line = raw.decode("utf-8", errors="replace").strip()
                 if not line:
                     continue
@@ -421,21 +454,28 @@ class PiWorker:
                 except json.JSONDecodeError:
                     logger.debug("[%s] 非 JSON 行: %s", self.agent.value, line[:200])
                     continue
-                self._dispatch(msg)
+                if self.proc is proc:  # 只处理当前代进程的协议消息，忽略已重建旧进程的迟到数据
+                    self._dispatch(msg)
         except Exception as exc:  # pragma: no cover - 进程被杀时的读异常
             logger.debug("[%s] stdout 读取结束: %s", self.agent.value, exc)
         finally:
-            self._finish_pending(Settled(status="crashed", agent=self.agent.value, error="worker stdout closed"))
+            if self.proc is proc:
+                self._stdout_closed = True
+                self._broken = True
+                if self._ready_event is not None:
+                    self._ready_event.set()  # 唤醒可能在等 ready 的 start()，让它立刻失败而不是白等超时
+                self._finish_pending(Settled(status="crashed", agent=self.agent.value, error="worker stdout closed"))
 
-    async def _read_stderr(self) -> None:
-        assert self.proc and self.proc.stderr
+    async def _read_stderr(self, proc: asyncio.subprocess.Process) -> None:
+        assert proc.stderr
         try:
-            async for raw in self.proc.stderr:
+            async for raw in proc.stderr:
                 line = raw.decode("utf-8", errors="replace").rstrip()
                 if not line:
                     continue
-                self._last_stderr.append(line)
-                del self._last_stderr[:-50]
+                if self.proc is proc:
+                    self._last_stderr.append(line)
+                    del self._last_stderr[:-50]
                 logger.warning("[%s] worker stderr: %s", self.log_tag, line[:500])
         except Exception as exc:  # pragma: no cover
             logger.debug("[%s] stderr 读取结束: %s", self.agent.value, exc)
@@ -460,6 +500,10 @@ class PiWorker:
             return
         if kind == "ready":
             self.ready = True
+            self._broken = False
+            self._stdout_closed = False
+            if self._ready_event is not None:
+                self._ready_event.set()
             self.ready_info = {k: msg.get(k) for k in ("pid", "model", "tools")}
             logger.info("[%s] worker ready: %s", self.log_tag, msg.get("model", ""))
             return
@@ -505,33 +549,53 @@ class PiWorker:
 
     # ------------------------------------------------------------------ 交互
     async def prompt(self, text: str, timeout: float | None = None) -> Settled:
-        """发送一轮 prompt 并等待 ``settled``；超时执行 abort → 等待 → kill。"""
-        if not self.alive:
+        """发送一轮 prompt 并等待 ``settled``；超时执行 abort → 等待 → kill。
+
+        入口处不依赖可能滞后的 ``self.alive``：发现进程退出、stdout EOF、未 ready 或 stdin 关闭时，
+        先完整 ``shutdown()`` 旧实例（清理任务与 pending future），再 ``start()`` 新进程并等到 ready 才发送。
+        """
+        if self.proc is None:
             await self.start()
+        elif self._pipe_broken():
+            logger.warning(
+                "[%s] 检测到 worker 已退出或管道断开（returncode=%s, stdout_closed=%s, broken=%s），shutdown 后重建",
+                self.log_tag, self.proc.returncode, self._stdout_closed, self._broken,
+            )
+            await self.start()  # start() 在替换 self.proc 前会先完整 shutdown 旧实例并清理任务 / pending
         assert self.proc
         loop = asyncio.get_running_loop()
-        self._pending = loop.create_future()
+        pending: asyncio.Future = loop.create_future()
+        self._pending = pending
         self.guard_terminated = False  # 每轮重置
         started = time.monotonic()
         try:
-            await self._send({"type": "prompt", "text": text})
-        except (ConnectionError, BrokenPipeError) as exc:
-            self._pending = None
-            return Settled(status="crashed", agent=self.agent.value, error=f"发送 prompt 失败: {exc}")
-        limit = timeout if timeout is not None else self.default_timeout
-        try:
-            settled = await asyncio.wait_for(asyncio.shield(self._pending), timeout=limit)
-        except TimeoutError:
-            elapsed = time.monotonic() - started
-            logger.warning("[%s] 会话超时（%.0fs），发送 abort", self.log_tag, elapsed)
-            settled = await self._abort_and_wait()
-            settled.status = "timeout"
-            settled.timed_out = True
+            try:
+                await self._send({"type": "prompt", "text": text})
+            except OSError as exc:  # 包含 ConnectionResetError / BrokenPipeError / ConnectionError
+                self._broken = True
+                if self.proc is not None and self.proc.stdin is not None:
+                    try:
+                        self.proc.stdin.close()
+                    except Exception:  # pragma: no cover - 关闭已断管道时的防御性兜底
+                        pass
+                return Settled(status="crashed", agent=self.agent.value, error=f"发送 prompt 失败: {exc}")
+            limit = timeout if timeout is not None else self.default_timeout
+            try:
+                settled = await asyncio.wait_for(asyncio.shield(pending), timeout=limit)
+            except TimeoutError:
+                elapsed = time.monotonic() - started
+                logger.warning("[%s] 会话超时（%.0fs），发送 abort", self.log_tag, elapsed)
+                settled = await self._abort_and_wait()
+                settled.status = "timeout"
+                settled.timed_out = True
+                settled.duration_sec = time.monotonic() - started
+                settled.error = settled.error or f"timeout after {limit}s"
+                return settled
             settled.duration_sec = time.monotonic() - started
-            settled.error = settled.error or f"timeout after {limit}s"
             return settled
-        settled.duration_sec = time.monotonic() - started
-        return settled
+        finally:
+            if self._pending is pending:
+                self._pending = None
 
     async def _abort_and_wait(self) -> Settled:
         """abort → 等待 grace 秒 → kill。返回最后的 settled（可能为 timeout 占位）。"""
@@ -575,27 +639,45 @@ class PiWorker:
         self._finish_pending(Settled(status="timeout", agent=self.agent.value, timed_out=True, error="killed"))
 
     async def shutdown(self) -> None:
-        """结束会话：发送 shutdown，等待 5 秒，否则 kill。"""
+        """结束会话并完整清理：发送 shutdown，等待 5 秒，否则 kill；无论进程是否已退出都清理任务与 pending future。"""
         self._closed = True
-        if not self.alive:
-            return
         try:
-            await self._send({"type": "shutdown"})
-        except (ConnectionError, BrokenPipeError):
-            pass
-        try:
-            await asyncio.wait_for(self.proc.wait(), timeout=5)  # type: ignore[union-attr]
-        except TimeoutError:
-            await self.kill()
-        await self._drain_tasks()
+            if self.proc is not None and self.proc.returncode is None:
+                try:
+                    await self._send({"type": "shutdown"})
+                except OSError:
+                    pass
+                try:
+                    await asyncio.wait_for(asyncio.shield(self.proc.wait()), timeout=5)
+                except TimeoutError:
+                    await self.kill()
+            if self.proc is not None and self.proc.stdin is not None:
+                try:
+                    self.proc.stdin.close()
+                except Exception:  # pragma: no cover
+                    pass
+        finally:
+            # 先唤醒可能遗留的 pending future，再收尾 reader / stderr 任务（孙进程握着管道未 EOF 时主动取消并等待取消完成）
+            self._finish_pending(Settled(status="crashed", agent=self.agent.value, error="worker shutdown"))
+            self._pending = None
+            await self._drain_tasks()
+            # 进程被外部强杀（stdout EOF 但 transport 未走正常 close）时显式关闭子进程 transport，避免底层管道泄漏告警
+            transport = getattr(self.proc, "_transport", None) if self.proc is not None else None
+            if transport is not None:
+                try:
+                    transport.close()
+                except Exception:  # pragma: no cover
+                    pass
+            self.ready = False
 
     async def _drain_tasks(self) -> None:
-        for task in (self._reader_task, self._stderr_task):
-            if task and not task.done():
-                try:
-                    await asyncio.wait_for(asyncio.shield(task), timeout=2)
-                except (TimeoutError, Exception):  # pragma: no cover
-                    task.cancel()
+        tasks = [t for t in (self._reader_task, self._stderr_task) if t is not None]
+        if tasks:
+            _done, pending = await asyncio.wait(tasks, timeout=2)
+            for t in pending:
+                t.cancel()
+            if pending:
+                await asyncio.gather(*pending, return_exceptions=True)
         self._reader_task = self._stderr_task = None
 
     async def close(self) -> None:
@@ -670,6 +752,7 @@ class FakeWorker:
         self.aborted = 0
         self.killed = False
         self.closed = False
+        self.lifecycle: list[tuple[str, float, str]] = []  # (start / shutdown / prompt, monotonic_ts, 文本或空串)，测试断言恢复顺序用
         self.session_dir = self.task_dir / ".factory" / "agents" / agent.value
         # 并发统计（用于测试每类 agent 的并发上限）；active 变化时回调 on_active
         self.active = 0
@@ -693,12 +776,15 @@ class FakeWorker:
 
     async def start(self) -> None:
         self.started = True
+        self.closed = False
+        self.lifecycle.append(("start", time.monotonic(), ""))
         self.session_dir.mkdir(parents=True, exist_ok=True)
 
     async def prompt(self, text: str, timeout: float | None = None) -> Settled:
-        if not self.started:
+        if not self.alive:
             await self.start()
         self.prompts.append(text)
+        self.lifecycle.append(("prompt", time.monotonic(), text))
         started = time.monotonic()
         self.active += 1
         if self.on_active:
@@ -790,6 +876,7 @@ class FakeWorker:
 
     async def shutdown(self) -> None:
         self.closed = True
+        self.lifecycle.append(("shutdown", time.monotonic(), ""))
 
     async def kill(self) -> None:
         self.killed = True
