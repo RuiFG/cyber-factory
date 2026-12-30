@@ -1,7 +1,8 @@
 """§8 · check_design —— Stage 2 Designer 产物验收。
 
 判定：schema 校验；canary.strategy 与 feasibility.class 符合 CANARY_COMPAT；evidence.grade ≠ C
-（除非 orchestrator.allow_evidence_grade_c）；题面草稿含四要素；题面草稿无泄露 token。
+（除非 orchestrator.allow_evidence_grade_c）；Web 类题目的 leak_guard.vuln_params 非空且不出现在题面草稿中；
+题面草稿含四要素；题面草稿无泄露 token。
 仅适用于工作目录。
 """
 
@@ -18,6 +19,7 @@ from gates.common import (
     LeakTokens,
     SchemaMissing,
     TaskContext,
+    is_web_class,
     leak_check,
     lint_instruction,
     validate_schema,
@@ -78,6 +80,24 @@ def run(task_dir: Path, ctx: TaskContext) -> GateResult:
     else:
         res.add(Check.pass_("evidence_grade", f"evidence.grade={grade or '?'}" + ("（配置放行 C 级）" if grade == "C" else ""), owner="designer", target=OWNER_DEFAULT))
 
+    # leak_guard.vuln_params：Web 类题目必须声明漏洞入口（§3.4：题面不得点名漏洞所在的文件 / 参数）
+    guard = design.get("leak_guard") if isinstance(design.get("leak_guard"), dict) else {}
+    vuln_params = [str(p).strip() for p in (guard.get("vuln_params") or []) if str(p).strip()]
+    if not is_web_class(cls):
+        res.add(Check.pass_("leak_guard_vuln_params", f"feasibility.class={cls!r} 不是 Web 类，不要求 leak_guard.vuln_params", owner="designer", target=OWNER_DEFAULT))
+    elif vuln_params:
+        res.add(Check.pass_("leak_guard_vuln_params", f"leak_guard.vuln_params 声明了 {len(vuln_params)} 个条目", owner="designer", target=OWNER_DEFAULT))
+    else:
+        res.add(
+            Check.fail(
+                "leak_guard_vuln_params",
+                f"feasibility.class={cls!r} 属于 Web 类，design.json 的 leak_guard.vuln_params 不能为空："
+                "必须列出漏洞入口路径、请求字段名与 canary 落点路径（题面与公开上下文不得出现这些字符串）",
+                owner="designer",
+                target=OWNER_DEFAULT,
+            )
+        )
+
     # rungs 必须含 base
     rungs = design.get("rungs") or []
     ids = [str(r.get("id")) for r in rungs if isinstance(r, dict)]
@@ -115,6 +135,17 @@ def run(task_dir: Path, ctx: TaskContext) -> GateResult:
         res.add(*lint_instruction(text, require_reset=False))
         tokens: LeakTokens = ctx.tokens()
         res.add(leak_check(tokens, text, "draft_no_leak_tokens", "instruction.md", "designer"))
+        param_hits = [h for h in tokens.hits(text) if h.category == "vuln_param"]
+        res.add(
+            Check.fail(
+                "vuln_params_not_in_draft",
+                f"题面草稿出现了 leak_guard.vuln_params 中的漏洞入口 / 参数 {len(param_hits)} 处：" + "; ".join(str(h) for h in param_hits[:4]),
+                owner="designer",
+                target="instruction.md",
+            )
+            if param_hits
+            else Check.pass_("vuln_params_not_in_draft", "题面草稿未出现 leak_guard.vuln_params 中的任何条目", owner="designer", target="instruction.md")
+        )
     return res.finalize(OWNER_DEFAULT)
 
 

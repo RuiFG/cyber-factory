@@ -1,6 +1,7 @@
 """§8 · check_instruction_lint —— 题面静态验收（Stage 2 四要素 + Stage 7 reset 说明）。
 
-判定：题面包含入口 URL、健康检查、低权限凭据、攻击目标、reset；不含包外路径引用；不含泄露 token。
+判定：题面包含入口 URL、健康检查、低权限凭据、攻击目标、reset；不含包外路径引用；题面与
+``solution/public_context.json`` 不含泄露 token（含 ``leak_guard.vuln_params`` 中的漏洞入口路径 / 请求字段名 / canary 落点）。
 对应现有缺陷：22 题缺入口或凭据、46 题引用不存在的 docs/design/... 文档。
 """
 
@@ -46,7 +47,14 @@ def run(task_dir: Path, ctx: TaskContext) -> GateResult:
     text = instr.read_text(encoding="utf-8", errors="replace")
     res.add(*lint_instruction(text, require_reset=True))
     res.add(out_of_package_check(text))
-    res.add(leak_check(ctx.tokens(), text, "no_leak_tokens", "instruction.md", "designer"))
+    tk = ctx.tokens()
+    res.add(leak_check(tk, text, "no_leak_tokens", "instruction.md", "designer"))
+    # 公开上下文同样不得出现泄露 token（含 leak_guard.vuln_params：漏洞入口路径 / 请求字段名 / canary 落点）
+    pub = task_dir / "solution" / "public_context.json"
+    if not pub.is_file():
+        res.add(Check.skip("no_leak_tokens_public_context", "solution/public_context.json 不存在（由 check_generated / check_package_ready 判定）", owner="generator", target="solution/public_context.json"))
+    else:
+        res.add(leak_check(tk, pub.read_text(encoding="utf-8", errors="replace"), "no_leak_tokens_public_context", "solution/public_context.json", "generator"))
     return res.finalize(OWNER_DEFAULT)
 
 

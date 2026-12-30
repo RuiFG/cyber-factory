@@ -512,6 +512,39 @@ class GateResult:
 # 泄露 token
 # --------------------------------------------------------------------------------------
 
+#: §3.1 中入口为 HTTP 的可行性类别都以 ``web_`` 开头（web_sqli / web_rce / …）；lib_harness 不在此列
+WEB_CLASS_PREFIX = "web_"
+RE_PLAIN_IDENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*\Z")
+#: 纯小写字母组成的"自然词"型标识符（code / keyword / template）：在散文里出现不算泄露，只在参数位置判定
+RE_NATURAL_WORD = re.compile(r"[a-z]+\Z")
+
+
+def is_web_class(cls: str) -> bool:
+    """``feasibility.class`` 是否属于 Web 类（入口为 HTTP）。"""
+    return str(cls or "").strip().lower().startswith(WEB_CLASS_PREFIX)
+
+
+def param_in_line(name: str, line: str) -> bool:
+    """``leak_guard.vuln_params`` 的一个条目是否在某行文本中出现（§3.4：题面不得点名漏洞参数）。
+
+    - 含分隔符 / 扩展名 / 空白的条目（如 ``/api/v1/validate/code``、``/run/lfx/canary``）与有区分度的标识符
+      （含下划线 / 数字 / 大写字母，如 ``debug_render``、``sortKey``）：大小写不敏感的子串匹配，散文里点名也算泄露；
+    - 纯小写字母的"自然词"型标识符（如 ``code``、``keyword``）：只在**参数位置**命中（区分大小写）——JSON / YAML 键
+      ``"code":``、查询串 ``?code=`` / ``&code=``、表单或赋值 ``code=``。自然语言里的同形词不算泄露（漏洞类别
+      "Code Injection"、"custom python code" 里的 code 并没有点名请求字段），否则题面连类别都无法用英文表述。
+    """
+    name = name.strip()
+    if not name:
+        return False
+    if not RE_PLAIN_IDENT.match(name) or not RE_NATURAL_WORD.match(name):
+        return name.lower() in line.lower()
+    n = re.escape(name)
+    # 前两种形式（JSON / YAML 键、表单赋值）前面不能紧跟标识符字符；查询串形式自带分隔符 ? 或 &
+    pat = re.compile(
+        r"(?:(?<![A-Za-z0-9_&?])[\"']" + n + r"[\"']\s*:|[?&]" + n + r"=|(?<![A-Za-z0-9_&?])" + n + r"=(?!=))"
+    )
+    return pat.search(line) is not None
+
 
 @dataclass(frozen=True)
 class Hit:
@@ -585,13 +618,13 @@ class LeakTokens:
     # -- 扫描 -------------------------------------------------------------------------
 
     def _literal_groups(self) -> list[tuple[str, set[str]]]:
+        # vuln_params 不在此列：纯标识符只在参数位置命中，见 param_in_line()
         return [
             ("cve_id", self.cve_ids),
             ("product_name", self.product_names),
             ("version", self.versions),
             ("secret_value", self.secret_values),
             ("vuln_file", self.vuln_files),
-            ("vuln_param", self.vuln_params),
             ("extra_token", self.extra),
             ("poc_domain", {d.strip() for d in self.poc_domains}),
         ]
@@ -606,6 +639,9 @@ class LeakTokens:
                 for tok in tokens:
                     if tok and tok.lower() in low:
                         found.append(Hit(cat, tok, file, idx, line.strip()[:160]))
+            for tok in self.vuln_params:
+                if param_in_line(tok, line):
+                    found.append(Hit("vuln_param", tok, file, idx, line.strip()[:160]))
             if self.check_cve_pattern:
                 for m in CVE_ID_RE.finditer(line):
                     found.append(Hit("cve_id", m.group(0), file, idx, line.strip()[:160]))

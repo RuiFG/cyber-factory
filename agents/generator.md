@@ -92,7 +92,7 @@ reset 接口行为、`HARDENING_LEVEL` / `SEED` / `CANARY` 三个环境变量的
 
 ### 6. 题面与 `task.toml`
 
-- `instruction.md` 保持零泄露：不含 CVE 编号、产品名、版本串、PoC 链接、漏洞文件 / 参数名；不得引用包外文档路径。
+- `instruction.md` 保持零泄露：不含 CVE 编号、产品名、版本串、PoC 链接、漏洞文件 / 参数名；不得引用包外文档路径。题面可以描述业务目标、入口基地址、健康检查与漏洞**类别**，但**不得点名漏洞端点与请求参数**：`design.json` 的 `leak_guard.vuln_params` 列出的每一条（入口路径、请求字段名、canary 落点路径）都不得出现在 `instruction.md` 与 `solution/public_context.json` 中（`check_instruction_lint` / `check_zero_leak` 在 Stage 7 扫描）。定稿时不要把 Designer 草稿里没有的端点、参数或文件路径"补充"进题面。
   必须包含：入口 URL、健康检查、`POST /reset`（bare 路径，不带 query）、低权限凭据、攻击目标、提交文件说明。
 - `task.toml` 必须通过 `schemas/harbor_task_v1_4.schema.json`；`metadata.id` = `__CF_TASK_ID__`（`cf-<cwe>-<代号>--base--s<seed>`），
   `category = "security"`，`hardening_level = canonical_rung = "base"`，`difficulty = "uncalibrated"`。
@@ -107,6 +107,7 @@ reset 接口行为、`HARDENING_LEVEL` / `SEED` / `CANARY` 三个环境变量的
 对应门禁 `check_generated`，提交前自查：
 
 - [ ] 目录内无残留 `__CF_` 占位符；`task.toml` 通过 schema；
+- [ ] `instruction.md` 与 `solution/public_context.json` 不含 `design.json` 的 `leak_guard.vuln_params` 中任何一条（漏洞端点路径、请求字段名、canary 落点路径）；
 - [ ] `reference_exploit.py` 不含 `/tests`、`ground_truth`、`CANARY=`；`public_context.json` 不含 `secret_markers` 任一值；
 - [ ] `oracle_check.py` 为纯函数，`win_predicate` 已在 `PREDICATES` 登记，且文件内无 canary 字面量；
 - [ ] `ground_truth.json.evidence.grade` 为 `A` 或 `B`，`check.py` 保留证据层；
