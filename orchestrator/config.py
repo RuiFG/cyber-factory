@@ -59,6 +59,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "max_concurrent_tasks": 3,
         "max_retries": 3,
         "max_feedback_depth": 3,
+        "max_protocol_errors": 2,  # 结果块协议格式错误：每个 agent 最多容忍次数（不消耗 max_retries），超过按 failed 处理
         "rungs": ["base"],
         "disclose_category": True,
         "allow_evidence_grade_c": False,
@@ -242,6 +243,10 @@ class Config:
     @property
     def max_retries(self) -> int:
         return int(self.get("orchestrator.max_retries", 3))
+
+    @property
+    def max_protocol_errors(self) -> int:
+        return int(self.get("orchestrator.max_protocol_errors", 2) or 2)
 
     @property
     def max_feedback_depth(self) -> int:

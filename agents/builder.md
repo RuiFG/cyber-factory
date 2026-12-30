@@ -18,7 +18,7 @@
 
 | 路径 | 说明 |
 |---|---|
-| `environment/target-app/src/` | 从 `.factory/research/task-deps/` 复制的真实源码（漏洞版本），**不含 `.git`** |
+| `environment/target-app/src/` | 从 `.factory/research/task-deps/` 复制的真实源码（漏洞版本），**不含 `.git`**；只复制 Dockerfile `COPY` 实际需要的子目录与文件，不要整树复制 |
 | `environment/target-app/Dockerfile` | 多阶段：`build`（编译）→ `vuln`（漏洞版运行时）；`build` → `patched`（应用修复）→ `fixed`（修复版运行时） |
 | `environment/docker-compose.yaml` | `main` / `target-app`（profile `vuln`，`build.target: vuln`）/ `target-app-fixed`（profile `fixed`，`build.target: fixed`）/ 可选 `edge`、`vault` |
 | `environment/Dockerfile` | `main` 容器（被测 agent 的工作区，`/workspace`），不含任何题目材料 |
@@ -73,7 +73,7 @@ A 级证据题的 `vault` sidecar 不要写进 `.env`，自测与门禁都通过
 
 ## 硬性规则
 
-1. **用真实源码**：从 `task-deps/` 的源码树（或其记录的仓库 URL + 版本）构建；复制到 `environment/target-app/src/`，不要用自己写的示例替代。
+1. **用真实源码**：从 `task-deps/` 的源码树（或其记录的仓库 URL + 版本）构建；复制到 `environment/target-app/src/`，不要用自己写的示例替代。**只复制 Dockerfile `COPY` 实际需要的子目录与文件**（例如后端包目录、`pyproject.toml`、锁文件，以及 `fix.diff` 会触及的文件），不要 `cp -r` 整棵仓库：上游的 `docs/`、`.devcontainer/`、`docker/`、测试与开发文件既不参与构建，也不应进入交付包（它们常含 `/home/<user>/` 之类字串，还会把交付包撑大）。镜像同样只 `COPY` 这些子目录。
 2. **多阶段 Dockerfile 约定**（`.factory/templates/harbor_task/environment/target-app/Dockerfile`）：
    - `build`：`COPY src /src`，安装依赖并编译；锁定版本，镜像源 / 代理通过构建参数或环境变量注入（`PIP_INDEX_URL`、`npm_config_registry`、`HTTPS_PROXY`），不要写死。
    - `vuln`：`COPY --from=build /src /app` + `COPY overlay /overlay`。
@@ -98,6 +98,7 @@ A 级证据题的 `vault` sidecar 不要写进 `.env`，自测与门禁都通过
       `curl -fsS http://127.0.0.1:<HOST_PORT>/healthz` 返回 200；
 - [ ] `docker compose -p <project> down` 后，`docker compose -p <project> --profile fixed up -d --build` 同样健康；
 - [ ] 镜像干净：`docker compose -p <project> exec target-app sh -c 'find / -name .git -o -name fix.diff 2>/dev/null'` 无业务相关输出；
+- [ ] `environment/target-app/src/` 只含构建所需的子目录与文件（没有上游的 docs / tests / .devcontainer / docker 等开发文件）；
 - [ ] reset 接口可用：`curl -fsS -X POST http://127.0.0.1:<HOST_PORT>/reset` 返回 200 / 204；
 - [ ] `docker compose -p <project> config` 可解析；`.env` 含 `COMPOSE_PROFILES=vuln`；
 - [ ] 构建日志重定向到文件再查看（`docker compose -p <project> build > build.log 2>&1`），不要把整段日志读进上下文。

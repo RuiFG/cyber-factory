@@ -89,6 +89,22 @@ export const OUTSIDE_PATH_EXEMPT_COMMANDS: ReadonlySet<string> = new Set([
   "type",
 ]);
 
+/**
+ * 只做列目录 / 看占用的命令：参数是目录名或挂载点，命令本身不读写文件内容，规则 3（task-dir 之外的绝对路径）
+ * 对它们的参数不生效（重定向目标仍检查）。真实试跑中 Builder 执行 `df /`、`du -sh /var/lib/docker` 被误拦。
+ */
+export const LISTING_COMMANDS: ReadonlySet<string> = new Set([
+  "df",
+  "du",
+  "ls",
+  "ll",
+  "tree",
+  "stat",
+  "file",
+  "lsblk",
+  "findmnt",
+]);
+
 /** 绝对路径写法里不该出现的字符（出现即视为正则 / 表达式而不是路径）。 */
 const ABSOLUTE_UNLIKELY = /[\^(){}<>|;"'`$]/;
 /** 相对路径写法里不该出现的字符。 */
@@ -213,6 +229,7 @@ export function extractPathCandidates(command: string, taskDir: string, options:
   const out: PathCandidate[] = [];
   const seen = new Set<string>();
   let curDir = root;
+  const hasUrl = /\bhttps?:\/\//.test(command);
 
   const push = (c: Classified, raw: string, source: CandidateSource, seg: BashSegment, exempt: boolean): void => {
     const key = `${source}|${c.abs}|${c.token}`;
@@ -231,11 +248,11 @@ export function extractPathCandidates(command: string, taskDir: string, options:
     });
   };
 
-  /** 解析一个词并登记；返回整词的解析结果（供 cd 更新基准目录）。 */
-  const emit = (raw: string, source: CandidateSource, seg: BashSegment, exempt: boolean): Classified | null => {
+  /** 解析一个词并登记；返回整词的解析结果（供 cd 更新基准目录）。``listingAbs`` 为真表示这是列出型命令的绝对路径参数（规则 3 放行）。 */
+  const emit = (raw: string, source: CandidateSource, seg: BashSegment, exempt: boolean, listingAbs = false): Classified | null => {
     const c = classifyToken(raw, curDir, home);
     if (!c) return null;
-    push(c, raw, source, seg, exempt);
+    push(c, raw, source, seg, exempt || (listingAbs && c.form === "absolute"));
     // `宿主路径:容器路径` / `tests:ro` 这类写法：冒号前部分若像路径，也作为候选
     const colon = c.token.indexOf(":");
     if (colon > 0 && c.form === "relative") {
@@ -294,8 +311,23 @@ export function extractPathCandidates(command: string, taskDir: string, options:
       }
     }
 
+    // for <var> in <词表>; do … done：词表是循环数据。同一条命令里出现 http:// / https:// 时（真实试跑：
+    // B=http://127.0.0.1:7860 && for p in /health_check /api/v1/version …; do curl … $B$p），词表几乎必然是一组 URL 路径，
+    // 不是宿主文件路径——规则 3 不检查它们；没有 URL 时词表仍按普通参数检查（for f in /etc/passwd … 仍被拦截）。
+    // 规则 1 / 2 对词表始终生效；循环体里的命令各自作为独立片段受检。
+    if (cmd === "for") {
+      const inIdx = args.indexOf("in");
+      const list = inIdx >= 0 ? args.slice(inIdx + 1).filter((w) => w !== "do" && !w.startsWith(";")) : [];
+      for (const w of list) {
+        const c = classifyToken(w, curDir, home);
+        if (c) push(c, w, "arg", seg, hasUrl);
+      }
+      return;
+    }
+
     // 参数与重定向目标
     const textOnly = TEXT_ONLY_COMMANDS.has(cmd);
+    const listing = LISTING_COMMANDS.has(cmd);
     const isTee = cmd === "tee" || cmd === "sponge";
     let pendingRedirect = false;
     for (const arg of args) {
@@ -320,6 +352,11 @@ export function extractPathCandidates(command: string, taskDir: string, options:
         continue;
       }
       if (textOnly) continue;
+      if (listing) {
+        // df / du / ls …：只列出，不读写文件——绝对路径参数不套用规则 3；规则 1 / 2 与 ../ 逃逸照常检查
+        emit(arg, "arg", seg, exempt, true);
+        continue;
+      }
       if (isTee) {
         if (!arg.startsWith("-")) emit(arg, "tee", seg, exempt);
         continue;

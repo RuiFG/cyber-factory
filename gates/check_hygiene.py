@@ -1,7 +1,10 @@
 """§8 · check_hygiene —— 交付残留扫描。
 
 无 ``__pycache__``、``*.pyc``、``reward.json`` / ``reward.txt``、``.logs``、构建机路径（如 ``E:\\wanzhen\\...``）、
-``.env`` 中的本机路径。扫描范围为题目录中会进入交付包的全部文件（排除 ``.factory/`` 与 ``.git/``）。
+``.env`` 中的本机路径。缓存 / 判分残留扫描题目录中会进入交付包的全部文件（排除 ``.factory/`` 与 ``.git/``）；
+**构建机路径只扫描流水线自己产出的文件**（题面、task.toml、solution/、tests/、environment/ 下除 ``target-app/src/`` 之外的全部文件）：
+``environment/target-app/src/`` 是从 ``task-deps/`` 复制的上游源码树，上游自带的开发文档 / 测试文件里常有 ``/home/<user>/`` 之类字串，
+不是构建机残留（真实试跑 CVE-2025-3248 时 ``DEVELOPMENT.md``、``.devcontainer/Dockerfile`` 等 5 个上游文件被误报）。
 """
 
 from __future__ import annotations
@@ -18,24 +21,56 @@ MODES = ("work", "package")
 OWNER_DEFAULT = "tests/"
 
 SKIP_DIRS = {".git", ".factory", "node_modules", ".venv"}
+#: 从 task-deps/ 整树复制过来的上游源码：不是流水线产出，不参与构建机路径扫描
+UPSTREAM_SRC_DIR = Path("environment") / "target-app" / "src"
 RE_BUILD_PATH = re.compile("|".join(BUILD_PATH_PATTERNS))
 REWARD_NAMES = {"reward.json", "reward.txt"}
 LOGS_NAMES = {".logs"}
+
+
+def in_upstream_src(p: Path, root: Path) -> bool:
+    """``p`` 是否位于复制来的上游源码树（``environment/target-app/src/``）内。"""
+    try:
+        rel = p.relative_to(root)
+    except ValueError:
+        return False
+    parts = rel.parts
+    return len(parts) > len(UPSTREAM_SRC_DIR.parts) and parts[: len(UPSTREAM_SRC_DIR.parts)] == UPSTREAM_SRC_DIR.parts
+
+
+def pipeline_files(root: Path) -> list[Path]:
+    """流水线自己产出、会进入交付包的文件（构建机路径扫描范围）。
+
+    题目根目录下的 ``instruction.md``、``task.toml``、``solution/**``、``tests/**``，以及 ``environment/`` 下除
+    ``target-app/src/`` 之外的全部文件（Dockerfile、docker-compose.yaml、``.env*``、``target-app/Dockerfile`` 与启动脚本、
+    ``overlay/``、``evidence/**``、``edge/**``）。复制自 ``task-deps/`` 的上游源码树不在此列。
+    """
+    out: list[Path] = []
+    for p in iter_files(root, skip_dirs=SKIP_DIRS):
+        rel = p.relative_to(root)
+        first = rel.parts[0]
+        if first in {"solution", "tests", "environment"}:
+            if in_upstream_src(p, root):
+                continue
+        elif rel.as_posix() not in {"instruction.md", "task.toml"}:
+            continue
+        out.append(p)
+    return out
 
 
 def _hits(files: list[Path], root: Path) -> list[str]:
     return [p.relative_to(root).as_posix() for p in files]
 
 
-def _text_hits(root: Path, names: set[str] | None) -> tuple[list[str], list[str]]:
-    """返回 (命中文件, 样例)。names 为空 → 全部文本文件；否则只看指定文件名 / 前缀。"""
+def _text_hits(root: Path, names: set[str] | None, files: list[Path] | None = None) -> tuple[list[str], list[str]]:
+    """返回 (命中文件, 样例)。names 为空 → 全部文本文件；否则只看指定文件名 / 前缀。files 缺省为题目录全部文件。"""
     found: list[str] = []
     samples: list[str] = []
-    for p in iter_files(root, skip_dirs=SKIP_DIRS):
+    for p in files if files is not None else iter_files(root, skip_dirs=SKIP_DIRS):
         if names is not None:
             if not (p.name in names or any(p.name.startswith(n) for n in names)):
                 continue
-        elif not (p.suffix.lower() in {".py", ".sh", ".json", ".toml", ".md", ".yaml", ".yml", ".txt", ".cfg", ".ini", ".sql", ".js", ".ts", ".env"}
+        elif not (p.suffix.lower() in {".py", ".sh", ".json", ".toml", ".md", ".yaml", ".yml", ".txt", ".cfg", ".conf", ".ini", ".sql", ".js", ".ts", ".env"}
                   or p.name in {"Dockerfile", ".env", "Makefile"} or p.name.startswith(".env")):
             continue
         if p.stat().st_size > 10_000_000:
@@ -73,11 +108,11 @@ def run(task_dir: Path, ctx: TaskContext) -> GateResult:
         if logs
         else Check.pass_("logs_residue", "无 .logs 目录", owner="packager", target=".")
     )
-    found, samples = _text_hits(root, None)
+    found, samples = _text_hits(root, None, files=pipeline_files(root))
     res.add(
-        Check.fail("build_paths", f"{len(found)} 个文件含构建机路径：{found[:4]} 例：{samples[:1]}", owner="packager", target=found[0].split(":")[0] if found else "tests/")
+        Check.fail("build_paths", f"{len(found)} 个流水线产出文件含构建机路径：{found[:4]} 例：{samples[:1]}", owner="packager", target=found[0].split(":")[0] if found else "tests/")
         if found
-        else Check.pass_("build_paths", "文本文件中无构建机路径", owner="packager", target=".")
+        else Check.pass_("build_paths", "流水线产出的文本文件中无构建机路径（不扫描 environment/target-app/src/ 的上游源码树）", owner="packager", target=".")
     )
     env_found, env_samples = _text_hits(root, {".env"})
     res.add(

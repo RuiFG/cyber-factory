@@ -100,13 +100,13 @@ _STAGE_BODIES: dict[AgentType, str] = {
         "产物：environment/target-app/Dockerfile、environment/docker-compose.yaml（服务 main：working_dir /workspace，"
         "依赖 target-app 健康；target-app 端口只绑 127.0.0.1；网络 vast-net；profile vuln 默认 / fixed）、"
         "environment/Dockerfile（main）、.env。\n"
-        "所有 docker compose 命令必须带 -p <prefix><task_id>。镜像内不得含 .git、fix.diff、tests/、solution/。\n"
+        "所有 docker compose 命令必须带 -p <project>（<project> 见本轮提示开头的 compose 项目名，必须逐字相同，guard 会严格比对）。镜像内不得含 .git、fix.diff、tests/、solution/。\n"
         "若 docker_requirements.md 有误，status=pause 并把 target_file 指向它。"
     ),
     AgentType.VALIDATOR: (
         "任务（Stage 5 · 诊断）：门禁未通过。请根据 .factory/gates/ 下最新结果与日志定位是环境、exploit "
         "还是判分器的问题。你可以修改 environment/ 与 docker-compose.yaml；需要改 solution/、tests/ 时请 "
-        "status=pause 并把 target_file 指向对应文件。所有 docker compose 命令必须带 -p <prefix><task_id>。"
+        "status=pause 并把 target_file 指向对应文件。所有 docker compose 命令必须带 -p <project>（<project> 见本轮提示开头的 compose 项目名，必须逐字相同，guard 会严格比对）。"
     ),
     AgentType.HARDENER: (
         "任务（Stage 6 · 变体）：按 .factory/design/design.json 的 rungs 产出所选档位："
@@ -144,6 +144,15 @@ def rung_prompt(stage: StageDef, task_dir: Path, rung: str, design: dict[str, An
 
 def retry_prompt(agent: AgentType, reason: str) -> str:
     return f"上一轮未完成（{reason}）。请检查工作目录中的已有产物，修复问题后继续；完成后在回复最后以 <result> 块收尾（不要自己写 {agent.value}-res.xml）。"
+
+
+def protocol_retry_prompt(agent: AgentType, problem: str) -> str:
+    """结果块格式错误（不是 agent 自己报告的 error）：说明缺什么，并重申输出契约。"""
+    return (
+        f"你上一轮的回复结尾没有给出合规的 <result> 块（{problem}）。这不是任务本身的错误，不要重做已完成的工作："
+        "检查工作目录中已有的产物，然后在回复的最后直接写出下面的块（写在正文里，不要用工具写文件）：\n"
+        + _result_block(agent)
+    )
 
 
 def error_retry_prompt(agent: AgentType, message: str) -> str:

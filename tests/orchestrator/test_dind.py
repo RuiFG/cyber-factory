@@ -562,7 +562,7 @@ async def test_executor_cleanup_runs_inside_container_in_hybrid(tmp_path: Path):
     assert down[:4] == ["docker", "compose", "-p", "cyber-factory-dev-env"]
     i = down.index("factory-dind")
     inner = down[i + 1:]
-    assert inner[:4] == ["docker", "compose", "-p", "cf-cf-1--base--s1"] and inner[4:6] == ["-f", "/factory/work/cf-1--base--s1/environment/docker-compose.yaml"]
+    assert inner[:4] == ["docker", "compose", "-p", "cf-1--base--s1"] and inner[4:6] == ["-f", "/factory/work/cf-1--base--s1/environment/docker-compose.yaml"]
     assert inner[6:8] == ["--profile", "*"] and inner[8:12] == ["down", "--remove-orphans", "-v", "--timeout"]
     assert down[down.index("-w") + 1] == "/factory/work/cf-1--base--s1"
     assert await ex.docker_available() and runner.by_label("dind-docker-info")

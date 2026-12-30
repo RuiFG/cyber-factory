@@ -18,8 +18,11 @@ import { AGENT_NAMES, type AgentName } from "../agents.ts";
 import { checkToolCall } from "../factory_guard.ts";
 
 const TASK_ID = "cf-89-quill--base--s20260101";
-/** 与 config.yaml 的 docker.compose_project_prefix 一致：项目名 = 前缀 + task_id。 */
-const PROJECT = `cf-${TASK_ID}`;
+/**
+ * 与编排器一致：项目名 = gates.common.docker_project_name("cf-", task_id)；task_id 本身以 cf- 开头时不再加前缀
+ * （否则会出现 cf-cf-… 的双前缀）。
+ */
+const PROJECT = TASK_ID;
 /** 任务目录放在 runner/ 之外（与生产一致）；guard 的路径规则是纯词法的，不要求目录真实存在。 */
 const TASK = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..", "work", TASK_ID);
 const AGENTS_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..", "agents");
@@ -169,7 +172,8 @@ test("提示词中示范的全部命令逐条过 guard：除明确列出的禁�
         continue;
       }
       checked += 1;
-      const decision = checkToolCall(agent, TASK, "bash", { command }, { taskId: TASK_ID });
+      // 与生产一致：编排器把 compose_project 写进 worker-config.json，guard 对 docker compose 要求 -p 与它完全相等
+      const decision = checkToolCall(agent, TASK, "bash", { command }, { taskId: TASK_ID, composeProject: PROJECT });
       if (decision.block) blocked.push({ agent, command, reason: decision.reason ?? "" });
       else seen.add(`${agent}::${command}`);
     }

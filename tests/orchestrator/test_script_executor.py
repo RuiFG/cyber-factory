@@ -45,7 +45,7 @@ def _task(tmp_path: Path, name: str = "cf-1--base--s1") -> Path:
 def test_project_name_is_shared_with_gates_and_sanitized(tmp_path: Path):
     cfg = host_config(tmp_path)
     ex = ScriptExecutor(cfg, runner=FakeRunner())
-    assert ex.project_name("cf-1--base--s1") == "cf-cf-1--base--s1" == docker_project_name("cf-", "cf-1--base--s1")
+    assert ex.project_name("cf-1--base--s1") == "cf-1--base--s1" == docker_project_name("cf-", "cf-1--base--s1")
     # Stage 2 之前 task_id 为 CVE 编号（含大写）：compose 项目名必须只含 [a-z0-9_-]，与门禁的 TaskContext.project 一致
     assert ex.project_name("CVE-2025-3248") == "cf-cve-2025-3248"
     assert cfg.compose_project("CVE-2025-3248") == ex.project_name("CVE-2025-3248")
@@ -74,8 +74,8 @@ async def test_compose_down_uses_all_profiles_and_volumes(tmp_path: Path):
     result = await ex.compose_down(task, "cf-1--base--s1")
     assert result["success"]
     (cmd,) = runner.commands
-    assert cmd == teardown_command("cf-cf-1--base--s1", task / "environment" / "docker-compose.yaml")
-    assert cmd[:5] == ["docker", "compose", "-p", "cf-cf-1--base--s1", "-f"]
+    assert cmd == teardown_command("cf-1--base--s1", task / "environment" / "docker-compose.yaml")
+    assert cmd[:5] == ["docker", "compose", "-p", "cf-1--base--s1", "-f"]
     assert cmd[5].endswith("docker-compose.yaml")
     assert cmd[6:8] == ["--profile", "*"]  # 全部 profile：fixed 变体的容器才会被移除
     assert cmd[8:] == ["down", "--remove-orphans", "-v", "--timeout", "5"]
@@ -90,7 +90,7 @@ async def test_cleanup_task_reports_failure_and_tolerates_missing_compose(tmp_pa
     task = _task(tmp_path)
     failing = ScriptExecutor(cfg, runner=FakeRunner(fail_on=("docker compose",)))
     result = await failing.cleanup_task(task, "cf-1--base--s1")
-    assert result["success"] is False and result["command"][2:4] == ["-p", "cf-cf-1--base--s1"]
+    assert result["success"] is False and result["command"][2:4] == ["-p", "cf-1--base--s1"]
     ok = await ScriptExecutor(cfg, runner=FakeRunner()).cleanup_task(tmp_path / "no-compose", "x")
     assert ok["success"] and ok["details"].get("message") == "no compose file"
 

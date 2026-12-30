@@ -55,7 +55,7 @@
   通过（exit 0）或宿主明确不满足（exit 1，只记录）都继续 Builder；仍无法判定则再次 `skipped(host_prereq)`。续跑后不再 skipped 的题会从
   `skipped.json` 中移除。不带 `--resume` 的运行由 Intake 重置状态，按全新题目处理；`--gates-only` 不会改变 skipped 状态。
 
-`state.json`（`work/<CVE-ID>/.factory/state.json`）主要字段：`task_id`、`state`、`rung`、`retries`、`feedback_depth`、`history`、`stage_fingerprint`、`gate_results`（每条含 `skipped` / `detail`）、`models`（每个会话的 provider/model）、`usage`（每 agent token 与耗时）、`rungs`、`termination`、`skip`（跳过原因、宿主事实、前置条件）。
+`state.json`（`work/<CVE-ID>/.factory/state.json`）主要字段：`task_id`、`state`、`rung`、`retries`、`protocol_errors`（各 agent 的结果块格式错误次数，与 `retries` 分开）、`feedback_depth`、`history`、`stage_fingerprint`、`gate_results`（每条含 `skipped` / `detail`）、`models`（每个会话的 provider/model）、`usage`（每 agent token、费用与累计墙钟耗时 `duration_sec`——每轮 prompt 的耗时累加，含等待 abort 的时间）、`rungs`、`termination`、`skip`（跳过原因、宿主事实、前置条件）。
 
 > 工作目录按 CVE 编号命名（`work/CVE-YYYY-NNNNN/`）：`task_id` 中的 `task_slug` 在 Stage 2 之后才由 Designer 产出，而会话 `cwd` 不能中途搬迁。`task_id` 记录在 `state.json`，并用作交付包目录名。
 
@@ -68,10 +68,11 @@
 | 运行门禁并发 | `agents.limits.builder + validator` | 需要容器的门禁子进程并发槽位（混合形态下这些子进程是宿主侧的 `docker compose exec` 客户端，门禁本身在 dev-env 容器内运行） |
 | 超时 | `agents.timeouts.<agent>` | `PiWorker.prompt` 到时发送 `abort`（runner 中止本轮并输出 `aborted=true` 的 `settled`），等待 `orchestrator.abort_grace_sec`（默认 10 秒）后仍无 `settled` 则 `kill`；记为一次失败 |
 | 危险命令 | — | worker 报告 `guard_terminate`（`factory_guard` 规则 4）时本轮作废，记为一次失败并提示 agent 重新继续 |
-| 重试 | `orchestrator.max_retries` | 失败（门禁未过 / error / 超时）计一次；超过上限 → `failed(stage, reason)` |
+| 重试 | `orchestrator.max_retries` | 失败（门禁未过 / agent 自己返回的 error / 超时）计一次；超过上限 → `failed(stage, reason)` |
+| 协议格式错误 | `orchestrator.max_protocol_errors`（缺省 2） | 回复结尾没有合规的 `<result>` 块（缺失 / 未闭合 / 状态无法识别 / pause 缺 `target_file` / 缺 `message`）时**不计入** `max_retries`，只发送 `protocol_retry_prompt` 要求重发结果块（不重做工作）；每个 agent 超过上限 → `failed(stage, "<agent> protocol error: …")`。状态词写成"暂停 / 继续 / 错误"等同义词由 runner 映射，不算格式错误。计数写在 `state.json` 的 `protocol_errors` |
 | 反馈深度 | `orchestrator.max_feedback_depth` | `pause` 路由次数；超过 → `failed(stage, feedback depth exceeded)` |
 
-发给 builder / validator / hardener 的**每一轮** prompt 都以 `compose 项目名：<project>` 开头，其中 `<project>` = `gates.common.docker_project_name(docker.compose_project_prefix, task_id)`（唯一实现：小写化、非法字符替换为 `-`、首字符为数字时补 `cf-`、≤ 120 字符；task_id 取 `state.json` 当前值：Stage 2 之前为 CVE 编号，如 `cf-cve-2025-3248`，之后为 `cf-cf-89-quill--base--s20260101`），并提示 `docker compose -p`、`docker run --name <task_id>-*` 的作用域要求——`worker-config.json` 位于 `.factory/agents/` 下，agent 读不到，只能在提示文本中给出。门禁（`TaskContext.project`）与编排器清理（`ScriptExecutor.compose_down`）使用同一个项目名；runner 的 factory_guard 只校验项目名包含 task_id（大小写不敏感），因此三者一致。
+发给 builder / validator / hardener 的**每一轮** prompt 都以 `compose 项目名：<project>` 开头，其中 `<project>` = `gates.common.docker_project_name(docker.compose_project_prefix, task_id)`（唯一实现：小写化、非法字符替换为 `-`、首字符为数字时补 `cf-`、≤ 120 字符；task_id 取 `state.json` 当前值：Stage 2 之前为 CVE 编号，如 `cf-cve-2025-3248`，之后为 `cf-89-quill--base--s20260101`——task_id 已以前缀开头时不再重复添加，不会出现 `cf-cf-…`），并提示 `docker compose -p`、`docker run --name <task_id>-*` 的作用域要求——`worker-config.json` 位于 `.factory/agents/` 下，agent 读不到，只能在提示文本中给出。同一个项目名也写进 `worker-config.json` 的 `compose_project`：runner 的 factory_guard 据此要求 builder / validator / hardener 的 `docker compose -p` / `--project-name` / `COMPOSE_PROJECT_NAME=` 与它**完全相等**（`-p "$P"` 按同一条命令里更早的 `P=…` 赋值解析），写成别的名字直接拦截。门禁（`TaskContext.project`）与编排器清理（`ScriptExecutor.compose_down`）使用同一个项目名，因此三者一致。
 
 ## 4. 反馈路由
 
@@ -79,7 +80,7 @@
    `<result><status>continue|pause|error</status><message><![CDATA[...]]></message><target_file>相对路径</target_file><reason><![CDATA[...]]></reason></result>`
    （也兼容上游 `<feedback><file><name/><reason/></file></feedback>`）。
 2. `pause` → `FileStateManager.find_owner(target_file)` 按 `ownership.json` 找创建者（查不到时按静态规则兜底：`instruction.md` → designer，`solution/`、`tests/` → generator，`environment/` → builder，`research/` → analyzer）。
-3. 向创建者**常驻会话**发送反馈；创建者 `continue` 后向暂停者发送"已修复，请继续"；创建者再次 `pause` 时递归路由，受 `max_feedback_depth` 限制。
+3. 向创建者**常驻会话**发送反馈；创建者 `continue` 后向暂停者发送"已修复，请继续"；创建者再次 `pause` 时递归路由，受 `max_feedback_depth` 限制。创建者的回复没有合规 `<result>` 块时，只要求它重发结果块（计入 `protocol_errors`，不计入"未能修复"）。
 4. 门禁失败时：结果 JSON 的 `owner_hint` + `ownership.json` 决定去向。属于其它 agent 的文件先路由给创建者（计入反馈深度），再把"已修复"与本 agent 负责的失败项一起反馈给本阶段 agent。
 
 ## 5. 与其他工作包的接口
@@ -87,7 +88,7 @@
 | 接口 | 约定 | 编排器侧 |
 |---|---|---|
 | 门禁入口 | `python -m gates.run --task <dir> --gates <g1,g2> --config <config.yaml>`；退出码 `0/1/2`；结果写 `<dir>/.factory/gates/<gate>.<ts>.json`（时间戳 `YYYYMMDDTHHMMSSZ`；整包检查写 `logs/<batch>/gates/`，package 模式单题写 `logs/<batch>/<task_id>/gates/`） | `SubprocessGateRunner`（带超时；把编排器使用的 `config.yaml` 原样传给子进程；子进程环境强制 UTF-8；结果目录按 `result_dirs_for` 的候选查找；同一秒内重写的同名文件按内容签名识别；子进程崩溃 / 模块缺失按无法判定处理） |
-| Worker | `node runner/agent_worker.ts --agent <a> --task-dir <d> --config <json>`（`runner/protocol.ts`、`docs/RUNNER.md`）：入站 `prompt` / `abort` / `shutdown`；出站 `ready` / `log` / `event`（`tool_call`、`tool_result`、`text_delta`、`agent_settled`、`usage`、`guard_block`、`guard_terminate`）/ `settled`（`status`、`res_xml`、`last_text`、`usage`、`turn_usage`、`turn`、`aborted`、`target_file`） | `PiWorker`；`--config` 内容为 `{provider, model, thinking, prompts_dir(绝对路径), proxy?, web_search_url?, task_id, api_key?}`；模型凭据不写入工作目录，经子进程环境变量 `CYBER_FACTORY_API_KEY`（取 `models.api_key` 或同名环境变量）传递；Node < 22.18 自动加 `--import tsx`；成本统计优先读 `turn_usage`；`guard_terminate` → 本轮作废并计一次失败 |
+| Worker | `node runner/agent_worker.ts --agent <a> --task-dir <d> --config <json>`（`runner/protocol.ts`、`docs/RUNNER.md`）：入站 `prompt` / `abort` / `shutdown`；出站 `ready` / `log` / `event`（`tool_call`、`tool_result`、`text_delta`、`agent_settled`、`usage`、`guard_block`、`guard_terminate`）/ `settled`（`status`、`res_xml`、`last_text`、`usage`、`turn_usage`、`turn`、`aborted`、`target_file`、`status_source`（`literal` / `synonym`）、`protocol_error`（结果块格式错误说明，仅格式错误时出现）） | `PiWorker`；`--config` 内容为 `{provider, model, thinking, prompts_dir(绝对路径), proxy?, web_search_url?, task_id, compose_project, allowed_outside_paths?, api_key?}`（`compose_project` 与提示词里的项目名同源，guard 严格比对用）；模型凭据不写入工作目录，经子进程环境变量 `CYBER_FACTORY_API_KEY`（取 `models.api_key` 或同名环境变量）传递；Node < 22.18 自动加 `--import tsx`；成本统计优先读 `turn_usage`；`guard_terminate` → 本轮作废并计一次失败 |
 | canary | `hmac_sha256(key=utf8(str(seed)), msg=utf8(task_slug))` | `packager.compute_canary`，写入真值 `cve_mapping.json` |
 | Rung 变体 | `rungs/<rung_id>/{environment/,reference_exploit.py}`；交付目录 `<task_slug>--<rung>--s<seed>` | `Packager._build_variant` |
 | Judger 记录 | `.factory/agents/judger/plan.json`、`review.md` | 由 runner 从 `<plan>` / `<message>` 落盘，编排器**不生成**；`plan.json` 的 `steps` 为空或带 `_error` 时视为需要重跑 Judger（计入重试）；`review.md` 作为质量评审记录，含 `bypass_risk` 时写入 `state.json.notes` |
@@ -191,6 +192,7 @@ python -m orchestrator.run --cve CVE-2025-3248 --down-dev-env              # 混
 | 键 | 缺省 | 说明 |
 |---|---|---|
 | `orchestrator.batch_id` | `CAL-YYYY-MM` | 批次号，决定 `dist/<batch>/` |
+| `orchestrator.max_protocol_errors` | `2` | 每个 agent 可容忍的结果块（`<result>`）协议格式错误次数，不计入 `max_retries`；超过按 `failed(stage, "<agent> protocol error: …")` 处理 |
 | `orchestrator.gate_timeout_sec` | `1800` | 单个门禁子进程超时 |
 | `orchestrator.abort_grace_sec` | `10` | 超时 `abort` 后等待 `settled` 的秒数，之后 `kill` |
 | `runner.command` | `node {node_flags} {script} --agent {agent} --task-dir {task_dir} --config {config}` | worker 启动命令模板。`{node_flags}` 在 Node < 22.18 时展开为两个参数 `--import tsx`，否则被去掉（不会留下空参数）；用户自定义模板若没有 `{node_flags}`，编排器仍会为旧版 Node 在脚本路径前补上 `--import tsx` |

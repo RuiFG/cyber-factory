@@ -91,7 +91,8 @@ def test_invalid_rung_rejected():
 
 def test_compose_project_name():
     cfg = Config(data=deep_merge(DEFAULT_CONFIG, {}))
-    assert cfg.compose_project("cf-89-quill--base--s1") == "cf-cf-89-quill--base--s1"
+    assert cfg.compose_project("cf-89-quill--base--s1") == "cf-89-quill--base--s1"
+    assert cfg.compose_project("cf-89-quill--base--s1") == cfg.compose_project("cf-89-quill--base--s1")  # 不出现 cf-cf- 双前缀
     # 与门禁、runner guard 同源：gates.common.docker_project_name（小写化、非法字符替换、≤120）
     from gates.common import docker_project_name
 

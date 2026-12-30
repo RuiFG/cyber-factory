@@ -206,7 +206,7 @@ async def test_hardener_builds_rung_variant(config, cve_md):
     assert result.ok and result.state.rungs == {"r3": "built"}
     assert (result.dist_dir.parent / f"cf-89-quill--r3--s{result.task_id.split('--s')[-1]}").exists()
     hardener_prompt = workers_of(orch.worker_factory, "hardener")[0].prompts[0]
-    assert hardener_prompt.startswith("compose 项目名：cf-cf-89-quill--base--s")
+    assert hardener_prompt.startswith("compose 项目名：cf-89-quill--base--s")
     assert "【Cyber-Factory · stage6:hardener · rung=r3】" in hardener_prompt
 
 
@@ -352,6 +352,8 @@ async def test_worker_config_and_runner_command_follow_runner_contract(config, c
     cfg = json.loads(w.write_worker_config().read_text(encoding="utf-8"))
     assert cfg["provider"] == "magpie" and cfg["model"] == "auto/glm-5.4" and cfg["thinking"] == "low"
     assert cfg["prompts_dir"] == str(config.agents_dir.resolve()) and cfg["task_id"] == "CVE-X" and cfg["proxy"] == "http://127.0.0.1:7890"
+    # compose_project 与提示词里的项目名、门禁 / 清理用的项目名同源（Stage 2 之前 task_id 为 CVE 编号）
+    assert cfg["compose_project"] == config.compose_project("CVE-X") == "cf-cve-x"
     # allowed_outside_paths：仓库 templates/ 的绝对路径（宿主模式下的只读补充）
     (config.repo_root / "templates").mkdir(exist_ok=True)
     assert cfg["allowed_outside_paths"] == []
@@ -375,10 +377,10 @@ async def test_docker_agents_get_compose_project_name_in_every_prompt(config, cv
     builder = workers_of(orch.worker_factory, "builder")[0]
     assert len(builder.prompts) == 2
     # Stage 4 时 task_id 已由 design.json 确定（cf-89-quill--base--s<seed>）
-    assert all(p.startswith(f"compose 项目名：cf-cf-89-quill--base--s{seed}\n") for p in builder.prompts)
+    assert all(p.startswith(f"compose 项目名：cf-89-quill--base--s{seed}\n") for p in builder.prompts)
     validator = workers_of(orch.worker_factory, "validator")[0]
-    assert validator.prompts[0].startswith(f"compose 项目名：cf-cf-89-quill--base--s{seed}\n")
-    assert f"-p cf-cf-89-quill--base--s{seed}" in validator.prompts[0]
+    assert validator.prompts[0].startswith(f"compose 项目名：cf-89-quill--base--s{seed}\n")
+    assert f"-p cf-89-quill--base--s{seed}" in validator.prompts[0]
     for name in ("analyzer", "designer", "generator", "judger"):
         for w in workers_of(orch.worker_factory, name):
             assert not any(p.startswith("compose 项目名") for p in w.prompts)
@@ -399,7 +401,7 @@ async def test_compose_project_header_uses_cve_id_before_design(config, cve_md):
     assert orch.compose_project_header(ctx).startswith("compose 项目名：cf-cve-2025-3248\n")
     assert orch.compose_project_header(ctx).count("-p cf-cve-2025-3248") == 1  # 与门禁的 TaskContext.project() 一致
     state.task_id = "cf-89-quill--base--s1"
-    assert orch.compose_project_header(ctx).startswith("compose 项目名：cf-cf-89-quill--base--s1\n")
+    assert orch.compose_project_header(ctx).startswith("compose 项目名：cf-89-quill--base--s1\n")
 
 
 # ---------------------------------------------------------------- SKIP（§13 宿主前置条件）
@@ -722,3 +724,147 @@ def compute_canary_seed_free(sanitized: dict, design: dict, result) -> bool:
     card = json.loads((result.task_dir / ".factory" / "cve_card.json").read_text(encoding="utf-8"))
     canary = compute_canary(card["seed"], design["task_slug"])
     return canary not in json.dumps(sanitized, ensure_ascii=False)
+
+
+async def test_worker_config_compose_project_matches_prompt_and_gates(config, cve_md):
+    """worker-config.json 的 compose_project 与每轮提示词开头的项目名、门禁 / 清理用的项目名三处同源，且没有 cf-cf- 双前缀。"""
+    from gates.common import docker_project_name
+    from orchestrator.models import AgentType
+    from orchestrator.pi_runner import PiWorkerFactory
+
+    gates = FakeGateRunner()
+    gates.fail_next("check_exploit_ready")  # 让 validator 启动
+    orch = make_orchestrator(config, gate_runner=gates)
+    result = await run_one(orch, cve_md)
+    assert result.ok, result.status
+    task_id = result.task_id
+    prefix = config.get("docker.compose_project_prefix", "cf-")
+    assert task_id.startswith("cf-") and not config.compose_project(task_id).startswith("cf-cf-")
+    real_factory = PiWorkerFactory(config)  # 只写 worker-config.json，不启动进程
+    for agent in (AgentType.BUILDER, AgentType.VALIDATOR):
+        cfg = json.loads(real_factory.create(agent, result.task_dir, result.state).write_worker_config().read_text(encoding="utf-8"))
+        assert cfg["task_id"] == task_id
+        assert cfg["compose_project"] == config.compose_project(task_id) == docker_project_name(prefix, task_id)
+    for name in ("builder", "validator"):
+        for w in workers_of(orch.worker_factory, name):
+            assert all(p.startswith(f"compose 项目名：{config.compose_project(task_id)}\n") for p in w.prompts)
+    from orchestrator.async_orchestrator import TaskContext
+    from orchestrator.feedback_processor import FeedbackProcessor
+    from orchestrator.file_state_manager import FileStateManager
+
+    ctx = TaskContext(result.task_dir, {}, result.state, config, FileStateManager(result.task_dir), FeedbackProcessor(result.task_dir))
+    header = orch.compose_project_header(ctx)
+    assert header.startswith(f"compose 项目名：{config.compose_project(task_id)}\n")
+    assert f"必须带 -p {config.compose_project(task_id)}" in header  # 提示词里的 -p 与 guard 严格比对的值相同
+
+
+# ---------------------------------------------------------------- 协议格式错误（结果块）与门禁重试分开计数
+
+
+def _protocol_error(agent: str, why: str = "status 缺失或非法：\"暂停\"?，应为 continue|pause|error") -> dict:
+    return {"status": "error", "protocol_error": why, "last_text": "<result><status>x</status></result>", "turn_usage": {"input": 1, "output": 1}}
+
+
+async def test_protocol_error_does_not_consume_gate_retries(config, cve_md):
+    """结果块格式错误只让 agent 重发 <result>，不计入 max_retries（真实试跑：Builder 的格式失误曾消耗 1/2 次重试）。"""
+    config.data["orchestrator"]["max_retries"] = 1
+    orch = make_orchestrator(config, scripts={"builder": [_protocol_error("builder"), "continue"]})
+    result = await run_one(orch, cve_md)
+    assert result.ok, result.status
+    assert result.state.state is TaskState.DONE
+    assert result.state.protocol_errors == {"builder": 1}
+    assert result.state.retries_for("builder") == 0  # 没有消耗门禁重试
+    builder = workers_of(orch.worker_factory, "builder")[0]
+    assert len(builder.prompts) == 2 and "合规的 <result> 块" in builder.prompts[1] and "<status>continue|pause|error</status>" in builder.prompts[1]
+    saved = load_state(result.task_dir)
+    assert saved["protocol_errors"] == {"builder": 1}
+
+
+async def test_protocol_errors_over_limit_fail_with_distinct_reason(config, cve_md):
+    orch = make_orchestrator(config, scripts={"builder": [_protocol_error("builder")] * 3})
+    result = await run_one(orch, cve_md)
+    assert not result.ok and result.state.state is TaskState.FAILED
+    assert result.state.termination.kind == "failed" and result.state.termination.stage == "built"
+    assert "protocol error" in result.state.termination.reason
+    assert result.state.protocol_errors == {"builder": 3}
+    assert result.state.retries_for("builder") == 0
+    builder = workers_of(orch.worker_factory, "builder")[0]
+    assert len(builder.prompts) == 3  # 第 1 轮 + 2 次重发结果块；第 3 次格式错误后终止
+
+
+async def test_protocol_error_limit_is_configurable(config, cve_md):
+    config.data["orchestrator"]["max_protocol_errors"] = 1
+    orch = make_orchestrator(config, scripts={"builder": [_protocol_error("builder")] * 2})
+    result = await run_one(orch, cve_md)
+    assert not result.ok and "protocol error" in result.state.termination.reason
+
+
+async def test_analyzer_protocol_error_is_not_unsuitable(config, cve_md):
+    """Analyzer 的结果块格式错误不是"研究失败"，不能把 CVE 判成 unsuitable；重发后照常继续。"""
+    orch = make_orchestrator(config, scripts={"analyzer": [_protocol_error("analyzer"), {"status": "continue"}]})
+    result = await run_one(orch, cve_md)
+    assert result.ok, result.status
+    assert result.state.state is TaskState.DONE and result.state.protocol_errors == {"analyzer": 1}
+    assert not any(h.to_state == "unsuitable" for h in result.state.history)
+
+
+async def test_judger_protocol_error_reasks_without_gate_retry(config, cve_md):
+    from orchestrator.demo import demo_worker_factory
+
+    default_judger = demo_worker_factory().scripts["judger"]  # 含合法 <plan> 的默认评审（callable，按轮次调用）
+    orch = make_orchestrator(config, scripts={"judger": [_protocol_error("judger"), default_judger]})
+    result = await run_one(orch, cve_md)
+    assert result.ok, result.status
+    assert result.state.protocol_errors == {"judger": 1} and result.state.retries_for("judger") == 0
+
+
+async def test_creator_protocol_error_during_pause_routing_is_reasked(config, cve_md):
+    """pause 路由中创建者（generator）回复没有合规结果块：只要求重发，不算"未能修复"。"""
+    orch = make_orchestrator(config, scripts={
+        "builder": [{"status": "pause", "target_file": ".factory/docker_requirements.md", "reason": "需要补充端口"}, "continue"],
+        "generator": [_protocol_error("generator"), "continue"],
+    })
+    result = await run_one(orch, cve_md)
+    assert result.ok, result.status
+    assert result.state.protocol_errors == {"generator": 1}
+    assert result.state.retries_for("builder") == 0
+    generator = workers_of(orch.worker_factory, "generator")[0]
+    assert any("合规的 <result> 块" in p for p in generator.prompts[1:])
+
+
+async def test_normalize_settled_reads_protocol_error_and_status_source():
+    from orchestrator.models import AgentType
+    from orchestrator.pi_runner import normalize_settled
+
+    s = normalize_settled(AgentType.BUILDER, {**_protocol_error("builder"), "status_source": "synonym"}, Path("t"), 0.0)
+    assert s.status == "error" and s.protocol_error and s.status_source == "synonym"
+    s2 = normalize_settled(AgentType.BUILDER, {"status": "continue"}, Path("t"), 0.0)
+    assert s2.protocol_error is None and s2.status_source == "literal"
+
+
+# ---------------------------------------------------------------- usage.<agent>.duration_sec
+
+
+async def test_add_usage_accumulates_duration_per_agent():
+    from orchestrator.models import TaskStateData, Usage
+
+    st = TaskStateData(task_id="cf-1--base--s1", cve_id="CVE-1", state=TaskState.GENERATED)
+    st.add_usage("builder", {"input": 10, "output": 5}, duration_sec=12.5)
+    st.add_usage("builder", None, duration_sec=0.5)  # 没有用量数据的轮次（如超时 / 崩溃）也计入耗时
+    st.add_usage("builder", {"input": 1, "output": 1}, duration_sec=7.0)
+    st.add_usage("judger", {"input": 1, "output": 1})
+    assert st.usage["builder"].duration_sec == pytest.approx(20.0) and st.usage["builder"].prompt_count == 2
+    assert st.usage["judger"].duration_sec == 0.0
+    assert Usage.from_dict(st.usage["builder"].to_dict()).duration_sec == pytest.approx(20.0)
+
+
+async def test_state_usage_records_wall_clock_per_agent(config, cve_md):
+    """每轮 prompt 的墙钟耗时（PiWorker.prompt 的 duration_sec）累计进 state.json 的 usage.<agent>.duration_sec。"""
+    orch = make_orchestrator(config, latencies={"builder": 0.2, "analyzer": 0.05})
+    result = await run_one(orch, cve_md)
+    assert result.ok, result.status
+    saved = load_state(result.task_dir)
+    assert saved["usage"]["builder"]["duration_sec"] >= 0.2
+    assert saved["usage"]["analyzer"]["duration_sec"] >= 0.05
+    assert saved["usage"]["designer"]["duration_sec"] >= 0.0
+    assert result.state.total_usage().duration_sec >= 0.25

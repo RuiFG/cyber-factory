@@ -328,6 +328,30 @@ test("规则5 Docker 作用域：无 Docker 权限的 agent 一律拦截 docker"
   allowed(bash("validator", `docker run --name ${TASK_ID}-x --rm alpine true`), "validator run");
 });
 
+test("规则5 composeProject 严格模式：-p 必须与编排器给出的项目名完全相等", () => {
+  const PROJECT = TASK_ID; // docker_project_name("cf-", TASK_ID)：task_id 已以 cf- 开头，不再加前缀
+  const strict = (command: string): GuardDecision =>
+    checkToolCall("builder", TASK, "bash", { command }, { taskId: TASK_ID, composeProject: PROJECT });
+  // 真实试跑：Builder 把项目名写成少了前缀的 cf-94-sable--base--s60694898（task_id 的一部分），宽松校验没有拦
+  blocked(strict(`docker compose -p 89-quill--base--s20260101 up -d --build`), "少了前缀的 task_id 片段");
+  blocked(strict(`docker compose -p cf-cf-89-quill--base--s20260101 up -d`), "双前缀");
+  blocked(strict(`docker compose -p other-project up -d`), "他人项目");
+  blocked(strict(`docker compose up -d --build`), "无 -p");
+  blocked(strict(`docker compose -p "$P" up -d`), "变量项目名");
+  blocked(strict(`COMPOSE_PROJECT_NAME=other docker compose ps`), "COMPOSE_PROJECT_NAME 不等");
+  allowed(strict(`docker compose -p ${PROJECT} up -d --build`), "完全相等");
+  allowed(strict(`docker compose -p '${PROJECT}' --profile fixed up -d`), "带引号的 -p");
+  allowed(strict(`docker compose --project-name ${PROJECT} ps`), "--project-name");
+  allowed(strict(`COMPOSE_PROJECT_NAME=${PROJECT} docker compose logs --tail 50 main`), "COMPOSE_PROJECT_NAME 相等");
+  allowed(strict(`cd environment && docker compose -p ${PROJECT} down -v`), "cd 后仍能识别");
+  // validator / hardener 同样严格；没有 composeProject 时保持原来的"包含 task_id"宽松校验
+  blocked(
+    checkToolCall("validator", TASK, "bash", { command: "docker compose -p cf-cf-89-quill--base--s20260101 ps" }, { taskId: TASK_ID, composeProject: PROJECT }),
+    "validator 双前缀",
+  );
+  allowed(bash("builder", `docker compose -p cf-${TASK_ID} exec main curl localhost:8080/healthz`), "无 composeProject：宽松校验仍放行");
+});
+
 test("规则5 taskId 可由 options.taskId 覆盖", () => {
   blocked(bash("builder", "docker compose -p cf-89-quill--base--s20260101 up", "other-id"), "覆盖后原 -p 不匹配");
   allowed(bash("builder", "docker compose -p other-id up", "other-id"), "覆盖后的 -p");
