@@ -74,6 +74,12 @@ reset 接口行为、`HARDENING_LEVEL` / `SEED` / `CANARY` 三个环境变量的
   RCE / 命令注入 / 反序列化 / SSRF 默认 `A`（独立 `vault` sidecar），其余至少 `B`（应用访问日志）。
 - `evidence.source` 写来源（`vault log` / `app access log`），`evidence.path` 写证据记录中必须出现的 `path`（为空表示任意路径）。
 - 日志格式（A/B 共用）：`{"ts": <epoch 秒>, "client": "<IP>", "path": "<路径>"}`，写到共享卷 `/evidence/log.jsonl`。
+- **`environment/evidence/` 目录对 A / B 级都必须存在**（`check_generated` 对新契约一律要求，缺失判失败）：
+  A 级从 `.factory/templates/evidence/vault/` 复制 sidecar；B 级没有 sidecar，也要建该目录并放一份 `README.md`，
+  写清证据卷的生产者（哪个服务把日志写到 `/evidence/log.jsonl`）、消费者（`main` 只读挂载）、记录格式与 reset 标记文件。
+- **canary 不是环境启动的前提**：`check_evidence_live` 会在把 `design.canary.inject` 声明的注入点禁用（env 置空 / 注入文件移除）的
+  临时副本里重新拉起环境，要求环境照常启动、只是 oracle 失败。种子 / 配置层在 `CANARY` 为空（或注入文件不存在）时必须
+  仍能完成启动（例如写入一条不含 canary 的普通记录），不能报错退出——否则该门禁只能记"无法判定"并把问题路由回来。
 
 ### 4. Canary 的计算与保密
 
