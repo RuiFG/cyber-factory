@@ -247,3 +247,12 @@ def test_runner_command_template_applies_node_flags(config: Config, monkeypatch:
     config.data["runner"]["command"] = []
     w3 = pi_runner.PiWorker(config, AgentType.BUILDER, config.work_dir / "CVE-X")
     assert w3.command[: 1 + len(flags)] == [node, *flags] and w3.command[1 + len(flags)] == script  # 回退路径用 which 解析的 node
+
+
+def test_worker_log_tag_identifies_task_in_batch_mode(config: Config, tmp_path: Path):
+    """批次模式下 worker 日志前缀带 task_id（Stage 2 之前即 CVE 编号）：只写 [builder] 时无法分辨是哪道题的会话。"""
+    task_dir = tmp_path / "CVE-2024-36399"
+    w = PiWorker(config, AgentType.BUILDER, task_dir, command=["node", "x"])
+    assert w.log_tag == "CVE-2024-36399/builder"
+    w2 = PiWorker(config, AgentType.VALIDATOR, tmp_path / "x", task_id="cf-639-lantern--base--s51918268", command=["node", "x"])
+    assert w2.log_tag == "cf-639-lantern--base--s51918268/validator"

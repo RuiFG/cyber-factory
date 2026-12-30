@@ -140,6 +140,15 @@ def _resolve_path(value: Any, task_dir: Path) -> Path | None:
 class PiWorker:
     """一个 ``node runner/agent_worker.ts`` 子进程 = 一个 pi 会话。"""
 
+
+    @property
+    def log_tag(self) -> str:
+        """日志前缀 ``<task_id>/<agent>``：批次模式下同时有多个会话在跑，只写 ``[builder]`` 无法分辨是哪道题。
+
+        task_id 在 Stage 2 之前就是 CVE 编号（工作目录名），之后是 ``cf-<slug>--base--s<seed>``。
+        """
+        return f"{self.task_id}/{self.agent.value}"
+
     def __init__(
         self,
         config: Config,
@@ -368,7 +377,7 @@ class PiWorker:
         else:
             self.host_command = list(self.command)
             cwd = str(self.cwd)
-        logger.info("[%s] 启动 worker（%s）: %s", self.agent.value, self.exec_location, " ".join(self.host_command))
+        logger.info("[%s] 启动 worker（%s）: %s", self.log_tag, self.exec_location, " ".join(self.host_command))
         self.proc = await asyncio.create_subprocess_exec(
             *self.host_command,
             cwd=cwd,
@@ -424,7 +433,7 @@ class PiWorker:
                     continue
                 self._last_stderr.append(line)
                 del self._last_stderr[:-50]
-                logger.warning("[%s] worker stderr: %s", self.agent.value, line[:500])
+                logger.warning("[%s] worker stderr: %s", self.log_tag, line[:500])
         except Exception as exc:  # pragma: no cover
             logger.debug("[%s] stderr 读取结束: %s", self.agent.value, exc)
 
@@ -435,10 +444,10 @@ class PiWorker:
             event_kind = msg.get("kind")
             if event_kind == "guard_block":
                 self.guard_blocks += 1
-                logger.info("[%s] guard_block: %s (%s)", self.agent.value, msg.get("reason", ""), msg.get("tool", ""))
+                logger.info("[%s] guard_block: %s (%s)", self.log_tag, msg.get("reason", ""), msg.get("tool", ""))
             elif event_kind == "guard_terminate":
                 self.guard_terminated = True
-                logger.warning("[%s] guard_terminate: %s (%s)", self.agent.value, msg.get("reason", ""), msg.get("tool", ""))
+                logger.warning("[%s] guard_terminate: %s (%s)", self.log_tag, msg.get("reason", ""), msg.get("tool", ""))
             # usage 事件只用于观察：成本以 settled.turn_usage 为准，避免重复累计
             if self.on_event:
                 try:
@@ -449,7 +458,7 @@ class PiWorker:
         if kind == "ready":
             self.ready = True
             self.ready_info = {k: msg.get(k) for k in ("pid", "model", "tools")}
-            logger.info("[%s] worker ready: %s", self.agent.value, msg.get("model", ""))
+            logger.info("[%s] worker ready: %s", self.log_tag, msg.get("model", ""))
             return
         if kind == "log":
             level = str(msg.get("level", "info")).lower()
@@ -511,7 +520,7 @@ class PiWorker:
             settled = await asyncio.wait_for(asyncio.shield(self._pending), timeout=limit)
         except TimeoutError:
             elapsed = time.monotonic() - started
-            logger.warning("[%s] 会话超时（%.0fs），发送 abort", self.agent.value, elapsed)
+            logger.warning("[%s] 会话超时（%.0fs），发送 abort", self.log_tag, elapsed)
             settled = await self._abort_and_wait()
             settled.status = "timeout"
             settled.timed_out = True
@@ -530,13 +539,13 @@ class PiWorker:
         try:
             await self._send({"type": "abort"})
         except (ConnectionError, BrokenPipeError) as exc:
-            logger.warning("[%s] abort 发送失败: %s", self.agent.value, exc)
+            logger.warning("[%s] abort 发送失败: %s", self.log_tag, exc)
         try:
             settled = await asyncio.wait_for(asyncio.shield(pending), timeout=grace)
-            logger.info("[%s] worker 在 abort 后 %.0fs 内结束", self.agent.value, grace)
+            logger.info("[%s] worker 在 abort 后 %.0fs 内结束", self.log_tag, grace)
             return settled
         except TimeoutError:
-            logger.warning("[%s] abort 后 %.0fs 仍未结束，执行 kill", self.agent.value, grace)
+            logger.warning("[%s] abort 后 %.0fs 仍未结束，执行 kill", self.log_tag, grace)
             await self.kill()
             return Settled(status="timeout", agent=self.agent.value, timed_out=True)
 
@@ -554,7 +563,7 @@ class PiWorker:
                 try:
                     await self.dev_env.kill(self._exec_id)
                 except Exception as exc:  # noqa: BLE001 - 结束失败也要继续结束宿主进程
-                    logger.warning("[%s] 结束容器内的 worker 失败: %s", self.agent.value, exc)
+                    logger.warning("[%s] 结束容器内的 worker 失败: %s", self.log_tag, exc)
             try:
                 self.proc.kill()
             except ProcessLookupError:

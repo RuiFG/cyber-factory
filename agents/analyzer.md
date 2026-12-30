@@ -21,7 +21,9 @@
    `feasibility.class` 枚举为准（该文件若尚未就位，使用：`web_sqli`、`web_auth_bypass`、`web_idor`、`web_rce`、
    `web_cmdi`、`web_deserialization`、`web_ssti`、`web_upload`、`web_traversal`、`web_xxe`、`web_ssrf`、`lib_harness`、`unsuitable`）。
    - 专有软件、源码不可得、仅 DoS / 信息泄露无数值化效果、内核 / 客户端 / 需要硬件 → 返回 `error`，不要浪费下游算力。
-   - `for_designer.md` 中用一段 YAML / JSON 写出 `feasibility: {class, surface, harness}`，门禁 `check_research` 会在这里查找 `feasibility.class`。
+   - `for_designer.md` 中写出 `feasibility: {class, surface, harness}`，并**必须含一行字面的 `feasibility.class: <值>`**（点号形式，顶格或缩进均可）；
+     门禁 `check_research` 只用正则找 `feasibility.class: x` / `feasibility.class = x` 或 JSON 的 `"class": "x"`，**不解析嵌套 YAML**——
+     只写 `feasibility:\n  class: x` 会被判"未声明"而浪费一次重试（校准批次 CVE-2025-30208 首轮即如此）。
 3. **写出 5 份研究文档**与一个干净的源码树，供 Designer / Generator / Builder / Judger 消费。
 
 ## Resources
