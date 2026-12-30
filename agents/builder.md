@@ -68,7 +68,8 @@
 | `docker compose -p <project> --profile vuln --profile vault up` | `target-app` + `vault` + `main`（A 级） |
 
 **禁止**同时激活 `vuln` 与 `fixed`（同一网络别名、同一宿主端口会冲突）。切换 profile 前先 `docker compose -p <project> down`。
-A 级证据题的 `.env` 写 `COMPOSE_PROFILES=vuln,vault`。
+`.env` 的 `COMPOSE_PROFILES` 对所有题（含 A 级证据题）都必须**恰好**是 `vuln`：门禁 `check_env_ready` 逐字比对这一行，写成 `vuln,vault` 会判失败。
+A 级证据题的 `vault` sidecar 不要写进 `.env`，自测与门禁都通过显式的 `--profile vault` 启用（门禁会按证据等级自动附加），见上表第 3、4 行。
 
 ## 硬性规则
 

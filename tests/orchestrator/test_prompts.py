@@ -38,3 +38,18 @@ def test_stage_and_retry_prompts_never_instruct_writing_into_agents_dir():
     for agent in AgentType:
         assert "按约定写出" not in retry_prompt(agent, "timeout")
         assert "不要自己写" in retry_prompt(agent, "timeout")
+
+
+def test_builder_prompt_env_profiles_matches_check_env_ready():
+    """agents/builder.md 与 check_env_ready 的 compose_env_file 子项一致：`.env` 的 COMPOSE_PROFILES 必须恰好是 vuln。
+
+    真实试跑（CVE-2025-3248，A 级证据）中旧提示词要求"A 级证据题的 .env 写 COMPOSE_PROFILES=vuln,vault"，
+    而门禁逐字比对要求 `vuln`，Builder 照做即失败；vault 由门禁按证据等级用显式 `--profile vault` 附加。
+    """
+    from orchestrator.config import REPO_ROOT
+
+    text = (REPO_ROOT / "agents" / "builder.md").read_text(encoding="utf-8")
+    assert "COMPOSE_PROFILES=vuln,vault" not in text
+    assert "必须**恰好**是 `vuln`" in text
+    src = (REPO_ROOT / "gates" / "check_env_ready.py").read_text(encoding="utf-8")
+    assert 'if m == "vuln":' in src  # 门禁标准未变
