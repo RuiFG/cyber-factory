@@ -882,23 +882,26 @@ COMPOSE_PROJECT_LABEL = "com.docker.compose.project"
 
 #: ``check_evidence_live`` 在禁用 canary 的临时副本上另起的 compose 项目后缀（与基名项目互不干扰）
 NOCANARY_PROJECT_SUFFIX = "-nocanary"
+#: 可选档位的规范顺序（``check_rung_delta`` 交付包模式的配对顺序也是 l6 / r2 / r3 / r4）
+OPTIONAL_RUNG_ORDER: tuple[str, ...] = ("r2", "r3", "r4")
 
 
 def task_project_names(prefix: str, task_id: str, rungs: Iterable[str] = ()) -> list[str]:
     """本题会用到的全部 compose 项目名：门禁 / Builder 使用的基名，以及门禁为变体环境另起的项目。
 
     变体后缀：``check_evidence_live`` 的 ``-nocanary``、``check_rung_delta`` 的 ``-<rung>``（只对可选档位 r2 / r3 / r4 另起项目，
-    ``base`` 与 ``l6→r4`` 按 RUNG_ALIASES 归一）。每个名字都经 :func:`docker_project_name` 规范化（唯一实现），与门禁实际
-    使用的 ``TaskContext.project(suffix)`` 一致；编排器清理镜像时按这些名字的 compose 项目标签逐个精确列出，
-    不做名字前缀匹配，不会误删其它项目的镜像。
+    ``base`` 与 ``l6→r4`` 按 RUNG_ALIASES 归一，输出按规范序 r2 / r3 / r4 排列，与配置里的书写顺序无关）。
+    每个名字都经 :func:`docker_project_name` 规范化（唯一实现），与门禁实际使用的 ``TaskContext.project(suffix)`` 一致；
+    编排器清理镜像时按这些名字的 compose 项目标签逐个精确列出，不做名字前缀匹配，不会误删其它项目的镜像。
     """
     names = [docker_project_name(prefix, task_id)]
-    optional = []
+    optional: set[str] = set()
     for rung in rungs:
         normalized = RUNG_ALIASES.get(str(rung).strip().lower(), str(rung).strip().lower())
-        if normalized and normalized != "base" and normalized not in optional:
-            optional.append(normalized)
-    for suffix in (NOCANARY_PROJECT_SUFFIX, *(f"-{r}" for r in optional)):
+        if normalized and normalized != "base":
+            optional.add(normalized)
+    ordered = sorted(optional, key=lambda r: (OPTIONAL_RUNG_ORDER.index(r) if r in OPTIONAL_RUNG_ORDER else len(OPTIONAL_RUNG_ORDER), r))
+    for suffix in (NOCANARY_PROJECT_SUFFIX, *(f"-{r}" for r in ordered)):
         name = docker_project_name(prefix, task_id + suffix)
         if name not in names:
             names.append(name)

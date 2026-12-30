@@ -49,8 +49,12 @@ class FakeDockerRunner(FakeRunner):
         if any(" ".join(cmd).startswith(prefix) for prefix in self.fail_on):
             return {"success": False, "returncode": 1, "stdout": "", "stderr": "boom", "command": cmd}
         if cmd[:2] == ["docker", "images"]:
-            project = cmd[3].split("=", 1)[1]
-            return {"success": True, "returncode": 0, "stdout": "\n".join(self.images.get(project, [])) + "\n", "stderr": "", "command": cmd}
+            # cmd[3] 形如 label=com.docker.compose.project=<项目名>：按标签键精确匹配，不做前缀 / 子串匹配
+            key, _, project = cmd[3].partition("=")
+            assert key == "label" and cmd[4] == "--format" and cmd[5:] == ["{{.ID}}"]
+            label, _, value = project.partition("=")
+            assert label == "com.docker.compose.project"
+            return {"success": True, "returncode": 0, "stdout": "\n".join(self.images.get(value, [])) + "\n", "stderr": "", "command": cmd}
         if cmd[:3] == ["docker", "rmi", "-f"]:
             self.rmi_ids = cmd[3:]
             for ids in self.images.values():
