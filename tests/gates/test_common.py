@@ -148,7 +148,11 @@ def test_docker_project_name_matches_contract() -> None:
     from gates.common import docker_project_name
 
     # 共享约定 7：prefix + task_id；小写化并把非法字符替换为 -（Stage 2 之前 task_id 为 CVE 编号）
-    assert docker_project_name("cf-", "cf-89-quill--base--s20260101") == "cf-cf-89-quill--base--s20260101"
+    assert docker_project_name("cf-", "cf-89-quill--base--s20260101") == "cf-89-quill--base--s20260101"
+    # task_id 已以前缀开头时不再重复添加（真实试跑中曾得到 cf-cf-94-sable--base--s60694898，Builder 却写成 cf-94-…，guard 未拦）
+    assert docker_project_name("CF-", "cf-89-quill--base--s20260101") == "cf-89-quill--base--s20260101"
+    assert docker_project_name("cft-", "cf-89-quill--base--s20260101") == "cft-cf-89-quill--base--s20260101"  # 不同前缀仍添加
+    assert docker_project_name("", "cf-89-quill--base--s20260101") == "cf-89-quill--base--s20260101"
     assert docker_project_name("cf-", "CVE-2025-3248") == "cf-cve-2025-3248"
     assert docker_project_name("", "1abc") == "cf-1abc"  # 首字符不能是数字
     assert docker_project_name("cf-", "a.b/c") == "cf-a-b-c"

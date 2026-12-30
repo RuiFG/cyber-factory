@@ -864,11 +864,13 @@ def docker_project_name(prefix: str, task_id: str) -> str:
     """compose 项目名 = ``docker.compose_project_prefix`` + task_id（共享约定 7）。
 
     这是全仓库**唯一**的实现：编排器（``Config.compose_project``、提示词里的项目名、清理命令）、门禁
-    （``TaskContext.project``）都经由这里计算。Docker Compose 要求项目名只含 ``[a-z0-9_-]``，因此统一小写并把
-    非法字符替换为 ``-``（Stage 2 之前 task_id 为 CVE 编号，含大写字母）；runner 的 factory_guard 只校验
-    项目名**包含** task_id（大小写不敏感），与此处一致。
+    （``TaskContext.project``）与 runner guard（``worker-config.json`` 的 ``compose_project``）都经由这里计算。
+    Docker Compose 要求项目名只含 ``[a-z0-9_-]``，因此统一小写并把非法字符替换为 ``-``（Stage 2 之前 task_id
+    为 CVE 编号，含大写字母）。task_id 本身已以该前缀开头时（Stage 2 之后 task_id 形如 ``cf-89-quill--base--s<seed>``，
+    与缺省前缀 ``cf-`` 同源）不再重复添加，避免出现 ``cf-cf-…`` 的双前缀。
     """
-    raw = f"{prefix}{task_id}".lower()
+    prefix = str(prefix or "")
+    raw = f"{'' if prefix and task_id.lower().startswith(prefix.lower()) else prefix}{task_id}".lower()
     cleaned = re.sub(r"[^a-z0-9_-]", "-", raw)
     if not cleaned or not cleaned[0].isalpha():
         cleaned = "cf-" + cleaned

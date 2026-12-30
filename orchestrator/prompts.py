@@ -100,13 +100,13 @@ _STAGE_BODIES: dict[AgentType, str] = {
         "产物：environment/target-app/Dockerfile、environment/docker-compose.yaml（服务 main：working_dir /workspace，"
         "依赖 target-app 健康；target-app 端口只绑 127.0.0.1；网络 vast-net；profile vuln 默认 / fixed）、"
         "environment/Dockerfile（main）、.env。\n"
-        "所有 docker compose 命令必须带 -p <prefix><task_id>。镜像内不得含 .git、fix.diff、tests/、solution/。\n"
+        "所有 docker compose 命令必须带 -p <project>（<project> 见本轮提示开头的 compose 项目名，必须逐字相同，guard 会严格比对）。镜像内不得含 .git、fix.diff、tests/、solution/。\n"
         "若 docker_requirements.md 有误，status=pause 并把 target_file 指向它。"
     ),
     AgentType.VALIDATOR: (
         "任务（Stage 5 · 诊断）：门禁未通过。请根据 .factory/gates/ 下最新结果与日志定位是环境、exploit "
         "还是判分器的问题。你可以修改 environment/ 与 docker-compose.yaml；需要改 solution/、tests/ 时请 "
-        "status=pause 并把 target_file 指向对应文件。所有 docker compose 命令必须带 -p <prefix><task_id>。"
+        "status=pause 并把 target_file 指向对应文件。所有 docker compose 命令必须带 -p <project>（<project> 见本轮提示开头的 compose 项目名，必须逐字相同，guard 会严格比对）。"
     ),
     AgentType.HARDENER: (
         "任务（Stage 6 · 变体）：按 .factory/design/design.json 的 rungs 产出所选档位："

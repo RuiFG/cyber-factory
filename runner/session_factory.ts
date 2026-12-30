@@ -235,6 +235,7 @@ export async function createPiSession(ctx: SessionContext, deps: PiSessionDeps =
 
     const guard = factoryGuardExtension(agent, cwd, {
       taskId: config.task_id,
+      composeProject: config.compose_project,
       allowedOutsidePaths: config.allowed_outside_paths,
       onBlock: (info: GuardBlockInfo) => {
         log?.("warn", `[factory_guard] blocked ${info.toolName}: ${info.reason}${info.terminate ? " (terminate)" : ""}`);

@@ -588,8 +588,10 @@ class AsyncOrchestrator:
     def compose_project_header(self, ctx: TaskContext) -> str:
         """发给 builder / validator / hardener 的每轮 prompt 开头：compose 项目名（factory_guard 的 Docker 作用域校验用）。
 
-        项目名 = ``docker.compose_project_prefix`` + ``state.json`` 当前的 task_id（Stage 2 之前为 CVE 编号，之后为 ``cf-...``）。
-        ``worker-config.json`` 位于 ``.factory/agents/`` 下，agent 读不到，所以必须在提示文本里给出。
+        项目名 = ``gates.common.docker_project_name(docker.compose_project_prefix, state.json 当前的 task_id)``（Stage 2 之前
+        task_id 为 CVE 编号，之后为 ``cf-...``，已含前缀时不再重复添加）。同一个值也写进 ``worker-config.json`` 的
+        ``compose_project``，guard 对 builder / validator / hardener 的 ``docker compose -p`` 做严格比对；agent 读不到
+        ``worker-config.json``，所以必须在提示文本里给出。
         """
         task_id = ctx.task_id
         project = self.config.compose_project(task_id)
@@ -751,8 +753,15 @@ class AsyncOrchestrator:
                 prompt_text = (
                     "你上一轮的一条命令触发了安全策略（危险命令），本轮已被终止。"
                     "请勿执行 docker prune、批量删除容器、rm -rf / 之类的影响宿主或其它题目的命令；"
-                    "只操作本项目（docker compose -p <prefix><task_id>）并继续完成任务。"
+                    "只操作本项目（docker compose -p 本轮提示开头给出的 compose 项目名）并继续完成任务。"
                 )
+                continue
+
+            # --- 协议格式错误（结果块缺失 / 未闭合 / 状态无法识别…）：单独计数，不消耗门禁重试
+            if settled.protocol_error:
+                if self._count_protocol_error(ctx, agent):
+                    return on_retry_exhausted(f"{agent.value} protocol error: {settled.protocol_error}")
+                prompt_text = protocol_retry_prompt(agent, settled.protocol_error)
                 continue
 
             # --- error

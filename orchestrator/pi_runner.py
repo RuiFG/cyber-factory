@@ -112,6 +112,8 @@ def normalize_settled(agent: AgentType, raw: SettledLike, task_dir: Path, starte
             turn=int(data.pop("turn", 0) or 0),
             aborted=bool(data.pop("aborted", False)),
             guard_terminated=bool(data.pop("guard_terminated", False)),
+            protocol_error=data.pop("protocol_error", None),
+            status_source=str(data.pop("status_source", "literal") or "literal"),
         )
     elif isinstance(raw, str):
         settled = Settled(status=raw, agent=agent.value)
@@ -283,12 +285,15 @@ class PiWorker:
         in_dind = self.dev_env is not None
         map_path = (lambda p: self.dev_env.to_container(p)) if in_dind else (lambda p: str(p))
         # 字段与 runner/agent_worker.ts loadConfig() 一致；prompts_dir 必须是绝对路径（容器内进程看到的是容器路径）
+        # compose_project 与提示词里的 `compose 项目名：` 同源（Config.compose_project），agent 读不到本文件，guard 用它做严格校验
         payload: dict[str, Any] = {
             "provider": self.model_cfg.get("provider", ""),
             "model": self.model_cfg.get("model", ""),
             "thinking": self.model_cfg.get("thinking", "medium"),
             "prompts_dir": map_path(self.config.agents_dir.resolve()),
             "task_id": self.task_id,
+            # 编排器算好的 compose 项目名（与门禁 / 清理同源）：guard 对 builder / validator / hardener 要求 -p 与它完全相等
+            "compose_project": self.config.compose_project(self.task_id),
         }
         proxy = str(self.config.get("docker.proxy", "") or "")
         if proxy and proxy != "...":
@@ -463,6 +468,8 @@ class PiWorker:
                     turn=int(msg.get("turn", 0) or 0),
                     aborted=bool(msg.get("aborted", False)),
                     guard_terminated=self.guard_terminated,
+                    protocol_error=msg.get("protocol_error"),
+                    status_source=str(msg.get("status_source") or "literal"),
                 )
             )
             return

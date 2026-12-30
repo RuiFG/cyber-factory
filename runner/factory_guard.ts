@@ -40,6 +40,13 @@ export interface GuardDecision {
 export interface GuardOptions {
   /** 覆盖默认的 task_id（默认取 task-dir 的目录名），用于 docker compose -p / docker run --name 的作用域校验。 */
   taskId?: string;
+  /**
+   * 编排器算好的 compose 项目名（`gates.common.docker_project_name(prefix, task_id)`，写在 worker-config.json 的
+   * `compose_project` 里）。给出时，builder / validator / hardener 的 `docker compose -p` / `COMPOSE_PROJECT_NAME`
+   * 必须与它**完全相等**——门禁与编排器清理用的就是这个项目名，写成别的名字会另起一套容器并争抢宿主端口；
+   * 未给出时（如 scripts/smoke.ts）退回“包含 task_id”的宽松校验。
+   */
+  composeProject?: string;
   /** 每次拦截时的回调（worker 用它写日志 / 事件）。 */
   onBlock?: (info: GuardBlockInfo) => void;
   /** bash 规则 3 额外放行的 task-dir 之外目录（绝对路径），例如编排器挂进来的模板目录。 */
@@ -199,16 +206,31 @@ function composeProjectName(seg: BashSegment): string | null {
   const rest = seg.words.slice(seg.commandIndex);
   for (const w of seg.words) {
     const m = /^COMPOSE_PROJECT_NAME=(.+)$/i.exec(w);
-    if (m) return m[1];
+    if (m) return stripQuotes(m[1]);
   }
-  return optionValue(rest, ["-p", "--project-name"]);
+  const p = optionValue(rest, ["-p", "--project-name"]);
+  return p === null ? null : stripQuotes(p);
 }
 
-function dockerScopeReason(seg: BashSegment, taskId: string): string | null {
+/** 去掉 shell 引号：`-p "cf-x"` 的项目名是 cf-x。 */
+function stripQuotes(v: string): string {
+  const m = /^(["'])(.*)\1$/.exec(v.trim());
+  return m ? m[2] : v.trim();
+}
+
+function dockerScopeReason(seg: BashSegment, taskId: string, composeProject?: string): string | null {
   const rest = seg.words.slice(seg.commandIndex);
   const isCompose = seg.command === "docker-compose" || (seg.command === "docker" && rest[1] === "compose");
   if (isCompose) {
     const project = composeProjectName(seg);
+    if (composeProject) {
+      // 严格模式：与编排器 / 门禁 / 清理所用的项目名完全相等（真实试跑中 Builder 写成少了前缀的 cf-94-…，宽松校验没有拦）
+      if (project === composeProject) return null;
+      return (
+        `docker compose 的项目名必须与编排器给出的完全一致：\`-p ${composeProject}\`（或 COMPOSE_PROJECT_NAME=${composeProject}），` +
+        `当前${project ? `项目名为 "${project}"` : "未指定 -p"}。门禁与清理只作用于该项目，换成别的名字会另起一套容器并争抢宿主端口。`
+      );
+    }
     if (project && project.toLowerCase().includes(taskId.toLowerCase())) return null;
     return (
       `docker compose 必须带项目名：\`-p ${taskId}\`（或 COMPOSE_PROJECT_NAME=${taskId}），` +
@@ -374,7 +396,7 @@ export function checkToolCall(
       if (!AGENTS_WITH_DOCKER.includes(agent)) {
         return { block: true, reason: `${agent} 没有 Docker 权限（仅 ${AGENTS_WITH_DOCKER.join(" / ")} 可用 docker）。` };
       }
-      const scope = dockerScopeReason(seg, taskId);
+      const scope = dockerScopeReason(seg, taskId, options.composeProject);
       if (scope) return { block: true, reason: `Docker 作用域违规：${scope}` };
     }
 

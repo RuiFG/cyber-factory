@@ -66,6 +66,10 @@ export interface SettledMessage {
   aborted: boolean;
   /** pause 时的目标文件（便于编排器不解析 XML 也能路由）。 */
   target_file?: string;
+  /** 结果块的协议格式错误说明（缺失 / 未闭合 / 状态无法识别 / pause 缺 target_file / 缺 message）；status 同时为 error。 */
+  protocol_error?: string;
+  /** status 为 literal（原文即 continue|pause|error）或 synonym（由"暂停 / 继续 / 错误"等同义词映射而来）。 */
+  status_source?: "literal" | "synonym";
 }
 
 export type EventKind = "tool_call" | "tool_result" | "text_delta" | "agent_settled" | "usage" | "guard_block" | "guard_terminate";

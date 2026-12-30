@@ -7,7 +7,8 @@
  * stdin  JSON-lines：{"type":"prompt","text":"..."}（可多次，同一会话）| {"type":"abort"} | {"type":"shutdown"}
  * stdout JSON-lines：{"type":"ready",...}
  *                    {"type":"event","kind":"tool_call"|"tool_result"|"text_delta"|"agent_settled"|"usage"|"guard_block"|"guard_terminate",...}
- *                    {"type":"settled","status":"continue|pause|error","res_xml":"<path>","last_text":"...","usage":{...},...}
+ *                    {"type":"settled","status":"continue|pause|error","res_xml":"<path>","last_text":"...","usage":{...},
+ *                     "status_source":"literal|synonym","protocol_error":"<结果块格式错误说明，仅 status=error 且为格式错误时>",...}
  *                    {"type":"log","level":...,"message":...}（日志走 stderr，stdout 只有协议）
  * stderr：人类可读日志。
  *
@@ -98,6 +99,7 @@ export function loadConfig(file: string): WorkerConfig {
   if (typeof obj.proxy === "string" && obj.proxy.trim()) config.proxy = obj.proxy.trim();
   if (typeof obj.web_search_url === "string" && obj.web_search_url.trim()) config.web_search_url = obj.web_search_url.trim();
   if (typeof obj.task_id === "string" && obj.task_id.trim()) config.task_id = obj.task_id.trim();
+  if (typeof obj.compose_project === "string" && obj.compose_project.trim()) config.compose_project = obj.compose_project.trim();
   if (typeof obj.api_key === "string" && obj.api_key) config.api_key = obj.api_key;
   if (Array.isArray(obj.allowed_outside_paths)) {
     config.allowed_outside_paths = obj.allowed_outside_paths.filter((v): v is string => typeof v === "string" && v.trim().length > 0);
@@ -125,7 +127,7 @@ export function parseCliArgs(argv: readonly string[]): { agent?: string; taskDir
 }
 
 export const USAGE = `用法：node runner/agent_worker.ts --agent <analyzer|designer|generator|builder|validator|hardener|judger> --task-dir <dir> --config <config.json>
-config 字段：provider, model, thinking?, prompts_dir, proxy?, web_search_url?, task_id?, api_key?, allowed_outside_paths?
+config 字段：provider, model, thinking?, prompts_dir, proxy?, web_search_url?, task_id?, compose_project?, api_key?, allowed_outside_paths?
 凭据：config.api_key 优先；缺省时读取环境变量 CYBER_FACTORY_API_KEY
 退出码：0 正常 / 2 协议错误 / 3 配置错误`;
 
@@ -247,7 +249,12 @@ export async function runWorker(options: WorkerOptions, deps: WorkerDeps): Promi
     const lastText = failure ?? state.lastText;
     fs.writeFileSync(paths.resXml, renderResultXml(parsed), "utf8");
     if (options.agent === "judger") writeJudgerArtifacts(paths.agentDir, parsed.message, parsed.plan);
-    log("info", `turn ${turn} settled: ${parsed.status}${parsed.targetFile ? ` → ${parsed.targetFile}` : ""}`);
+    const statusNote = parsed.statusNormalized ? ` (status ${JSON.stringify(parsed.statusRaw ?? "")} → ${parsed.status})` : "";
+    log(
+      "info",
+      `turn ${turn} settled: ${parsed.status}${statusNote}${parsed.targetFile ? ` → ${parsed.targetFile}` : ""}` +
+        (parsed.protocolError ? ` [protocol error: ${parsed.protocolError}]` : ""),
+    );
     out({
       type: "settled",
       status: parsed.status,
@@ -257,7 +264,9 @@ export async function runWorker(options: WorkerOptions, deps: WorkerDeps): Promi
       turn_usage: state.turnUsage,
       turn,
       aborted: state.aborted,
+      status_source: parsed.statusNormalized ? "synonym" : "literal",
       ...(parsed.targetFile ? { target_file: parsed.targetFile } : {}),
+      ...(parsed.protocolError ? { protocol_error: parsed.protocolError } : {}),
     });
   };
 

@@ -21,6 +21,11 @@ export interface WorkerConfig {
   web_search_url?: string;
   /** 可选：覆盖 task_id（默认取 task-dir 目录名），用于 docker 作用域校验。 */
   task_id?: string;
+  /**
+   * 可选：编排器算好的 compose 项目名（`gates.common.docker_project_name(prefix, task_id)`，编排器写入 worker-config.json）。
+   * 给出时 builder / validator / hardener 的 `docker compose -p` / `COMPOSE_PROJECT_NAME` 必须与它完全相等。
+   */
+  compose_project?: string;
   /** 可选：直接注入 provider 的 API key。缺省时回退读取环境变量 CYBER_FACTORY_API_KEY（推荐，凭据不落盘）。 */
   api_key?: string;
   /** 可选：factory_guard 规则 3（bash 中位于 task-dir 之外的绝对路径）额外放行的目录（绝对路径）。 */
