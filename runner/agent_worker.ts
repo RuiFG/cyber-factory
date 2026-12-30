@@ -104,6 +104,9 @@ export function loadConfig(file: string): WorkerConfig {
   if (Array.isArray(obj.allowed_outside_paths)) {
     config.allowed_outside_paths = obj.allowed_outside_paths.filter((v): v is string => typeof v === "string" && v.trim().length > 0);
   }
+  if (typeof obj.bash_default_timeout_sec === "number" && Number.isFinite(obj.bash_default_timeout_sec) && obj.bash_default_timeout_sec > 0) {
+    config.bash_default_timeout_sec = obj.bash_default_timeout_sec;
+  }
   return config;
 }
 
@@ -127,7 +130,7 @@ export function parseCliArgs(argv: readonly string[]): { agent?: string; taskDir
 }
 
 export const USAGE = `用法：node runner/agent_worker.ts --agent <analyzer|designer|generator|builder|validator|hardener|judger> --task-dir <dir> --config <config.json>
-config 字段：provider, model, thinking?, prompts_dir, proxy?, web_search_url?, task_id?, compose_project?, api_key?, allowed_outside_paths?
+config 字段：provider, model, thinking?, prompts_dir, proxy?, web_search_url?, task_id?, compose_project?, api_key?, allowed_outside_paths?, bash_default_timeout_sec?
 凭据：config.api_key 优先；缺省时读取环境变量 CYBER_FACTORY_API_KEY
 退出码：0 正常 / 2 协议错误 / 3 配置错误`;
 

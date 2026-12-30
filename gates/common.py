@@ -16,6 +16,7 @@ import os
 import platform
 import re
 import shutil
+import signal
 import subprocess
 import tempfile
 import time
@@ -810,24 +811,52 @@ def run_cmd(
         full_env = dict(os.environ)
         full_env.update(env)
     start = time.monotonic()
+    # 不用 subprocess.run(timeout=…)：Windows 上它超时后只 kill 直接子进程，再 communicate() 等管道关闭；
+    # `docker compose` 会再拉起 docker-compose.exe 插件进程并继承 stdout / stderr 句柄，直接子进程死后插件仍握着管道，
+    # communicate() 永不返回（门禁整体卡到 orchestrator.gate_timeout_sec）。这里自己 Popen，超时后结束整棵进程树。
+    popen_kwargs: dict[str, Any] = {"start_new_session": True} if os.name != "nt" else {}
     try:
-        proc = subprocess.run(
+        proc = subprocess.Popen(
             list(cmd),
-            capture_output=True,
-            timeout=timeout,
-            input=stdin,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            stdin=subprocess.PIPE if stdin is not None else None,
             cwd=str(cwd) if cwd else None,
             env=full_env,
+            **popen_kwargs,
         )
-        out = proc.stdout.decode("utf-8", errors="replace") if isinstance(proc.stdout, bytes) else (proc.stdout or "")
-        err = proc.stderr.decode("utf-8", errors="replace") if isinstance(proc.stderr, bytes) else (proc.stderr or "")
-        return CmdResult(list(cmd), proc.returncode, out, err, time.monotonic() - start, False)
-    except subprocess.TimeoutExpired as exc:
-        out = _to_text(exc.stdout)
-        err = _to_text(exc.stderr) + f"\n[TIMEOUT after {timeout}s]"
-        return CmdResult(list(cmd), 124, out, err, time.monotonic() - start, True)
     except FileNotFoundError as exc:
         return CmdResult(list(cmd), 127, "", f"[command not found: {exc}]", time.monotonic() - start, False)
+    try:
+        stdin_bytes = stdin.encode("utf-8") if isinstance(stdin, str) else stdin
+        out_b, err_b = proc.communicate(input=stdin_bytes, timeout=timeout)
+        return CmdResult(list(cmd), proc.returncode, _to_text(out_b), _to_text(err_b), time.monotonic() - start, False)
+    except subprocess.TimeoutExpired as exc:
+        out = _to_text(exc.stdout)
+        err = _to_text(exc.stderr)
+        kill_tree(proc)
+        try:
+            out_b, err_b = proc.communicate(timeout=30)
+            out = out or _to_text(out_b)
+            err = err or _to_text(err_b)
+        except subprocess.TimeoutExpired:
+            err += "\n[进程树结束后管道仍未关闭，放弃读取剩余输出]"
+        return CmdResult(list(cmd), 124, out, err + f"\n[TIMEOUT after {timeout}s]", time.monotonic() - start, True)
+
+
+def kill_tree(proc: subprocess.Popen) -> None:
+    """结束 ``proc`` 及其全部后代（超时处理用）。Windows 用 ``taskkill /T``，POSIX 结束整个进程组。"""
+    if proc.poll() is not None and os.name == "nt":
+        # 直接子进程已退出：后代可能仍在（孤儿进程），按 PID 树已无法定位；只能尽力而为
+        subprocess.run(["taskkill", "/F", "/T", "/PID", str(proc.pid)], capture_output=True, timeout=30, check=False)
+        return
+    if os.name == "nt":
+        subprocess.run(["taskkill", "/F", "/T", "/PID", str(proc.pid)], capture_output=True, timeout=30, check=False)
+    else:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError, OSError):
+            proc.kill()
 
 
 def _to_text(data: bytes | str | None) -> str:
@@ -1051,11 +1080,14 @@ def run_in_container(
     stdin: str | bytes | None = None,
     env: dict[str, str] | None = None,
     workdir: str | None = None,
+    entrypoint: str | None = None,
 ) -> CmdResult:
-    """``docker compose run --rm --no-deps -T [-v ...] [-e K=V ...] <service> [bash -c cmd]``。
+    """``docker compose run --rm --no-deps -T [-v ...] [-e K=V ...] [--entrypoint E] <service> [bash -c cmd]``。
 
     每次调用都是一个全新容器（/workspace、/logs 不保留），需要保留状态的流程应放在同一条 cmd 内完成。
     ``env`` 以 ``-e`` 注入容器环境变量（例如 noop.sh 的 LEGIT_PATHS / BASE_URL）。
+    ``entrypoint`` 覆盖镜像的 ENTRYPOINT：被测服务镜像的入口往往是完整的服务进程（s6 / nginx / 重启循环），不给覆盖时
+    ``compose run <service> sh -c …`` 会启动整个服务而不执行命令，镜像内扫描类调用必须显式覆盖。
     """
     args: list[str] = ["run", "--rm", "--no-deps", "-T"]
     for m in mounts:
@@ -1064,6 +1096,8 @@ def run_in_container(
         args += ["-e", f"{k}={v}"]
     if workdir:
         args += ["-w", workdir]
+    if entrypoint:
+        args += ["--entrypoint", entrypoint]
     args.append(service)
     if isinstance(cmd, str):
         args += ["bash", "-c", cmd]
@@ -1628,6 +1662,7 @@ class TaskContext:
         project_suffix: str = "",
         workdir: str | None = None,
         env: dict[str, str] | None = None,
+        entrypoint: str | None = None,
     ) -> CmdResult:
         res = run_in_container(
             self.project(project_suffix),
@@ -1640,6 +1675,7 @@ class TaskContext:
             stdin=stdin,
             workdir=workdir,
             env=env,
+            entrypoint=entrypoint,
         )
         self.log_cmd(res)
         return res

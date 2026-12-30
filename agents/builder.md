@@ -87,9 +87,11 @@ A 级证据题的 `vault` sidecar 不要写进 `.env`，自测与门禁都通过
 6. **可重启**：应用进程放在 entrypoint 的重启循环里（脚本放 `environment/target-app/` 并 `COPY`，作为 `CMD`），
    这样被测 agent 杀掉进程后容器不会退出。循环逻辑写进脚本文件，不要直接在命令行运行 `while true`。
 7. **canary 只在数据/配置层**：不要修改应用源码来注入 canary；`CANARY` 通过 compose `environment` 从 `.env` 引用（`${CANARY}`）。
+   种子 / 启动脚本不得把 `CANARY` 当作启动的硬性前提：门禁 `check_evidence_live` 会在把 canary 注入禁用（`CANARY` 为空）的临时副本里重新拉起环境，
+   要求环境照常启动、只是判分失败；种子脚本在 `CANARY` 为空时应照常完成（写入不含 canary 的记录），不能报错退出。
 8. **证据卷**：声明命名卷 `evidence`；`vault` 读写挂载，`target-app`（B 级）按需读写，`main` 只读挂载到 `/evidence`。
 9. 不要修改 `solution/`、`tests/`、`instruction.md`、`task.toml` 的 `[metadata]` / `[rl_contract]` 段、`.factory/**`——它们不属于你。需要改动时 `pause`。
-10. **临时脚本不留在工作目录**：自检 / 探测用的脚本与日志（如 `.selfcheck.sh`、`build.log`）写到 `/tmp`，或在 `continue` 前删除。会话不持久化——`--resume` 后下一轮的会话没有你的记忆，留在工作目录里的脚本会带着旧的 compose 项目名、旧的路径被它误用（真实试跑续跑时 Builder 首轮因此被 guard 拦了 3 次）；工作目录根的临时文件还会被 `check_hygiene` 扫到。编排器会在首条消息里列出根目录的这类遗留文件，使用前先读一遍确认内容，不要直接执行。
+10. **临时脚本不留在工作目录**：自检 / 探测用的脚本与日志（如 `.selfcheck.sh`、`build.log`）写到 `/tmp`（`write` 工具只能写工作目录内的路径，`/tmp` 下的文件请用 bash 的 heredoc 写入），或在 `continue` 前删除。会话不持久化——`--resume` 后下一轮的会话没有你的记忆，留在工作目录里的脚本会带着旧的 compose 项目名、旧的路径被它误用（真实试跑续跑时 Builder 首轮因此被 guard 拦了 3 次）；工作目录根的临时文件还会被 `check_hygiene` 扫到。编排器会在首条消息里列出根目录的这类遗留文件，使用前先读一遍确认内容，不要直接执行。
 
 ## Verification
 

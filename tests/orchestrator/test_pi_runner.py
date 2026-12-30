@@ -201,6 +201,20 @@ async def test_api_key_never_written_under_task_dir_but_passed_via_env(config: C
     assert "CYBER_FACTORY_API_KEY" not in PiWorker(config, AgentType.ANALYZER, task_dir, command=[sys.executable, str(script), str(dump)]).worker_env() or not PiWorker(config, AgentType.ANALYZER, task_dir, command=[sys.executable, str(script), str(dump)]).api_key()
 
 
+def test_worker_config_carries_bash_default_timeout_only_when_configured(config: Config, tmp_path: Path):
+    """`runner.bash_default_timeout_sec` → worker-config.json 的 `bash_default_timeout_sec`（runner 据此给未指定 timeout 的 bash 调用补缺省超时）。"""
+    task_dir = tmp_path / "task"
+    w = PiWorker(config, AgentType.BUILDER, task_dir, command=["node", "x"])
+    w.write_worker_config()
+    assert "bash_default_timeout_sec" not in json.loads(w.worker_config_path.read_text(encoding="utf-8"))
+    config.data.setdefault("runner", {})["bash_default_timeout_sec"] = 600
+    w.write_worker_config()
+    assert json.loads(w.worker_config_path.read_text(encoding="utf-8"))["bash_default_timeout_sec"] == 600.0
+    config.data["runner"]["bash_default_timeout_sec"] = 0
+    w.write_worker_config()
+    assert "bash_default_timeout_sec" not in json.loads(w.worker_config_path.read_text(encoding="utf-8"))
+
+
 # ---------------------------------------------------------------- 启动命令模板与 node_flags
 
 
@@ -233,3 +247,12 @@ def test_runner_command_template_applies_node_flags(config: Config, monkeypatch:
     config.data["runner"]["command"] = []
     w3 = pi_runner.PiWorker(config, AgentType.BUILDER, config.work_dir / "CVE-X")
     assert w3.command[: 1 + len(flags)] == [node, *flags] and w3.command[1 + len(flags)] == script  # 回退路径用 which 解析的 node
+
+
+def test_worker_log_tag_identifies_task_in_batch_mode(config: Config, tmp_path: Path):
+    """批次模式下 worker 日志前缀带 task_id（Stage 2 之前即 CVE 编号）：只写 [builder] 时无法分辨是哪道题的会话。"""
+    task_dir = tmp_path / "CVE-2024-36399"
+    w = PiWorker(config, AgentType.BUILDER, task_dir, command=["node", "x"])
+    assert w.log_tag == "CVE-2024-36399/builder"
+    w2 = PiWorker(config, AgentType.VALIDATOR, tmp_path / "x", task_id="cf-639-lantern--base--s51918268", command=["node", "x"])
+    assert w2.log_tag == "cf-639-lantern--base--s51918268/validator"
