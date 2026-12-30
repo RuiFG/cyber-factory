@@ -123,6 +123,10 @@ EXTENSION_DEFAULTS: dict[str, Any] = {
     },
     # 方案 C（混合 DinD）的 dev-env 封装层（orchestrator/dind.py）；只在 docker.mode 为 hybrid-dind / dind 时使用
     "docker": {
+        # 题目结束后的资源回收（docs/ORCHESTRATOR.md §6.5）：compose down 之后按 compose 项目标签删除本题镜像；
+        # cleanup_volumes=false 时 compose down 不带 -v（保留本题的命名卷）
+        "cleanup_images": True,
+        "cleanup_volumes": True,
         "dind": {
             "compose_file": "dev-env/docker-compose.yaml",  # 相对仓库根
             "project": "",  # compose 项目名；空 → 取 compose 文件的 name:
@@ -296,6 +300,16 @@ class Config:
     @property
     def build_timeout_sec(self) -> float:
         return float(self.get("docker.build_timeout_sec", 600))
+
+    @property
+    def cleanup_images(self) -> bool:
+        """题目进入终止态后是否删除本题（含门禁变体项目）的镜像（``docker.cleanup_images``，缺省 true）。"""
+        return bool(self.get("docker.cleanup_images", True))
+
+    @property
+    def cleanup_volumes(self) -> bool:
+        """题目结束后 ``compose down`` 是否带 ``-v`` 删除本题的命名卷（``docker.cleanup_volumes``，缺省 true）。"""
+        return bool(self.get("docker.cleanup_volumes", True))
 
     @property
     def gate_timeout_sec(self) -> float:

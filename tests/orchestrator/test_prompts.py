@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
+from orchestrator.config import REPO_ROOT
 from orchestrator.models import STAGES, AgentType
 from orchestrator.prompts import RESULT_INSTRUCTIONS, retry_prompt, stage_prompt
 
@@ -53,3 +54,28 @@ def test_builder_prompt_env_profiles_matches_check_env_ready():
     assert "必须**恰好**是 `vuln`" in text
     src = (REPO_ROOT / "gates" / "check_env_ready.py").read_text(encoding="utf-8")
     assert 'if m == "vuln":' in src  # 门禁标准未变
+
+
+def test_generator_prompt_requires_fingerprint_self_test_with_config_layer_only():
+    """Generator 提示词与 check_zero_leak 的服务指纹子项一致。
+
+    真实试跑（CVE-2025-3248，U1）中被测服务未认证的版本接口回传了产品名与版本号，门禁没有扫合法路径的响应。
+    提示词必须要求 Generator 自测"合法路径的响应里是否出现产品名或版本号"，并说明脱敏只能用配置层手段
+    （关闭版本接口、反向代理改写响应），不得修改应用源码。
+    """
+    text = (REPO_ROOT / "agents" / "generator.md").read_text(encoding="utf-8")
+    assert "合法路径的响应里没有出现产品名或版本号" in text
+    assert "legit_paths_fingerprint" in text  # 提示词点名门禁子项，便于模型对照失败详情
+    assert "脱敏只能用配置层手段" in text and "反向代理" in text and "不得修改应用源码" in text
+    src = (REPO_ROOT / "gates" / "check_zero_leak.py").read_text(encoding="utf-8")
+    assert 'CHECK_FINGERPRINT = "dynamic:legit_paths_fingerprint"' in src and "capture_legit_paths" in src
+    assert "不得修改应用源码" in src  # 失败详情里给出同样的约束
+
+
+def test_designer_prompt_requires_truthful_product_visible():
+    """Designer 提示词要求 reskin.product_visible 如实填写，与 product_visible_consistency 子项对应。"""
+    text = (REPO_ROOT / "agents" / "designer.md").read_text(encoding="utf-8")
+    assert "`reskin.product_visible` 必须如实填写" in text and "reskin.notes" in text
+    src = (REPO_ROOT / "gates" / "check_zero_leak.py").read_text(encoding="utf-8")
+    assert 'CHECK_CONSISTENCY = "dynamic:product_visible_consistency"' in src
+    assert "如实改为 true" in src

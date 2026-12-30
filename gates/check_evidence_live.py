@@ -20,6 +20,7 @@ from typing import Any
 import yaml
 
 from gates.common import (
+    NOCANARY_PROJECT_SUFFIX,
     Check,
     GateResult,
     TaskContext,
@@ -223,7 +224,7 @@ def run(task_dir: Path, ctx: TaskContext) -> GateResult:
             if compose is None:
                 res.add(Check.unknown("canary_disabled_oracle_fails", "禁用 canary 后找不到 docker-compose.yaml", owner="builder", target="environment/"))
             else:
-                dis = start_env(ctx, "vuln", compose_file=compose, suffix="-nocanary")
+                dis = start_env(ctx, "vuln", compose_file=compose, suffix=NOCANARY_PROJECT_SUFFIX)
                 try:
                     if not dis.up_result or not dis.up_result.ok or not dis.healthy:
                         detail = dis.health_detail if (dis.up_result and dis.up_result.ok) else "compose up 失败"
