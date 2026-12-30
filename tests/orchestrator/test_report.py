@@ -42,6 +42,31 @@ def test_write_report_md_rows_and_cost(tmp_path: Path):
     assert "transcript.jsonl" in text
     assert "题数：2；完成 `1`；提前终止（failed / unsuitable）`1`；跳过（SKIP，不计入失败）`0`；未完成 `0`" in text
     assert "## 跳过（SKIP，不计入失败）\n\n- 无" in text
+    assert "## Docker 资源回收（题目结束时）\n\n- 无记录" in text
+
+
+def test_write_report_md_summarizes_docker_cleanup(tmp_path: Path):
+    """报告列出每题的 compose down 结果与镜像清理结果（删除了多少 / 为什么没删），失败不影响题目状态。"""
+    from orchestrator.async_orchestrator import TaskRunResult
+
+    def with_cleanup(cve: str, state: TaskState, cleanup: dict) -> TaskRunResult:
+        r = _result(cve, state)
+        r.cleanup = cleanup
+        return r
+
+    log = tmp_path / "logs" / "orchestrator_20260101_000000.log"
+    log.parent.mkdir()
+    results = [
+        with_cleanup("CVE-2025-0001", TaskState.DONE, {"compose_down": True, "images": {"success": True, "removed": ["a", "b", "c"], "projects": ["cf-1--base--s1", "cf-1--base--s1-nocanary"]}}),
+        with_cleanup("CVE-2025-0002", TaskState.GENERATED, {"compose_down": True, "images": None}),
+        with_cleanup("CVE-2025-0003", TaskState.DONE, {"compose_down": True, "images": {"success": False, "removed": [], "error": "cf-3: boom"}}),
+        with_cleanup("CVE-2025-0004", TaskState.FAILED, {"compose_down": False, "images": None, "error": "docker daemon gone"}),
+    ]
+    text = write_report_md(results, log, batch_id="CAL-T").read_text(encoding="utf-8")
+    assert "- CVE-2025-0001（`cf-1--base--s1`）：compose down 成功；镜像：按 compose 项目标签删除 3 个（cf-1--base--s1, cf-1--base--s1-nocanary）" in text
+    assert "- CVE-2025-0002（`cf-1--base--s1`）：compose down 成功；镜像：未删除（题目未终止、``docker.cleanup_images=false`` 或清理未能执行）" in text
+    assert "- CVE-2025-0003（`cf-1--base--s1`）：compose down 成功；镜像：清理失败，不影响题目状态（cf-3: boom）" in text
+    assert "- CVE-2025-0004（`cf-1--base--s1`）：compose down 未成功（docker daemon gone）；镜像：未删除" in text
 
 
 def test_export_transcripts_copies_existing_files(tmp_path: Path):

@@ -93,9 +93,40 @@ def test_zero_leak_dynamic_pass_and_leaky_image(tmp_path_factory: pytest.TempPat
     good = fixtures.make_work_task(root / "good")
     res = _run(check_zero_leak, good, ctx_for(good))
     assert res.exit_code == 0, res.to_dict()
+    assert "dynamic:legit_paths_fingerprint" in _names(res, "pass") and "dynamic:product_visible_consistency" in _names(res, "pass")
     bad = fixtures.make_work_task(root / "bad", main_dockerfile=fixtures.MAIN_DOCKERFILE_LEAKY)
     res = _run(check_zero_leak, bad, ctx_for(bad))
     assert res.exit_code == 1 and "dynamic:main_image_fs" in _names(res, "fail")
+
+
+def test_zero_leak_fingerprint_detects_version_endpoint_on_real_container(tmp_path_factory: pytest.TempPathFactory, ctx_for, docker_image) -> None:
+    """真实容器上的 U1 复现：被测服务未认证的 ``GET /api/version`` 回传产品名与版本号（Langflow 的 ``/api/v1/version``）。
+
+    镜像、首页、错误页都是干净的——旧版门禁会放行；``legit_paths_fingerprint`` 以低权限账号登录后请求 ``tests/legit_paths.json``
+    里的每条路径，在响应正文里命中产品名与版本串，``product_visible_consistency`` 同时判 design.json 的 ``product_visible: false`` 不实。
+    """
+    root = tmp_path_factory.mktemp("dk-fp")
+    task = fixtures.make_work_task(root / "task")
+    server = task / "environment" / "target-app" / "server.py"
+    src = server.read_text(encoding="utf-8")
+    needle = '        if path == "/api/me":\n            if not self._authed():'
+    assert needle in src
+    src = src.replace(needle, '        if path == "/api/version":\n            return self._send(200, b\'{"package": "QuillLedger OSS", "version": "3.4.1"}\')\n' + needle, 1)
+    server.write_text(src, encoding="utf-8")
+    legit_path = task / "tests" / "legit_paths.json"
+    legit = json.loads(legit_path.read_text(encoding="utf-8"))
+    legit["paths"].append({"method": "GET", "path": "/api/version", "expect_status": 200})
+    legit_path.write_text(json.dumps(legit), encoding="utf-8")
+    res = _run(check_zero_leak, task, ctx_for(task))
+    assert res.exit_code == 1, res.to_dict()
+    fp = next(c for c in res.checks if c.name == "dynamic:legit_paths_fingerprint")
+    assert fp.status == "fail" and fp.owner == "generator"
+    assert "GET /api/version [product_name] 'QuillLedger OSS'" in fp.detail and "[version] '3.4.1'" in fp.detail
+    assert "/api/me" not in fp.detail and "不得修改应用源码" in fp.detail
+    cons = next(c for c in res.checks if c.name == "dynamic:product_visible_consistency")
+    assert cons.status == "fail" and cons.owner == "designer" and "reskin.product_visible 为 false" in cons.detail
+    assert "dynamic:main_image_fs" in _names(res, "pass") and "dynamic:pages" in _names(res, "pass")  # 只有合法路径的响应泄露
+    assert res.owner_hint == "environment/target-app/overlay/"
 
 
 def test_evidence_live_dynamic(tmp_path_factory: pytest.TempPathFactory, ctx_for, docker_image) -> None:

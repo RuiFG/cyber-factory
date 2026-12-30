@@ -44,6 +44,19 @@ def _fmt_gates(first_pass: dict[str, str]) -> str:
     return ", ".join(f"{k.replace('check_', '')}@{v[11:19] if v else '?'}" for k, v in sorted(first_pass.items()))
 
 
+def _fmt_cleanup(cleanup: dict) -> str:
+    """``TaskRunResult.cleanup`` 的一行摘要：compose down 是否成功、镜像删除了多少 / 为什么没删。"""
+    down = "compose down 成功" if cleanup.get("compose_down") else "compose down 未成功"
+    if cleanup.get("error"):
+        down += f"（{cleanup['error']}）"
+    images = cleanup.get("images")
+    if images is None:
+        return f"{down}；镜像：未删除（题目未终止、``docker.cleanup_images=false`` 或清理未能执行）"
+    if images.get("success"):
+        return f"{down}；镜像：按 compose 项目标签删除 {len(images.get('removed') or [])} 个（{', '.join(images.get('projects') or [])}）"
+    return f"{down}；镜像：清理失败，不影响题目状态（{images.get('error') or '未知原因'}）"
+
+
 def write_report_md(
     results: Iterable[Any],
     log_path: Path,
@@ -104,6 +117,12 @@ def write_report_md(
             f"SKIP 的门禁：{', '.join(sorted(g for g, rec in r.state.gate_results.items() if rec.skipped)) or '—'}；"
             f"所需前置条件：{req_text}；未满足 / 无法判定：{unmet_text}；宿主事实：{facts_text or '—'}"
         )
+    lines += ["", "## Docker 资源回收（题目结束时）", ""]
+    cleaned = [r for r in results if getattr(r, "cleanup", None)]
+    if not cleaned:
+        lines.append("- 无记录（``--no-docker-cleanup`` / ``--dry-run``，或没有可清理的 compose 文件与镜像）")
+    for r in cleaned:
+        lines.append(f"- {r.cve_id}（`{r.task_id}`）：{_fmt_cleanup(r.cleanup)}")
     lines += ["", "## 成本统计（按 agent）", "", "| agent | tokens in | tokens out | prompts | 会话耗时(s) |", "|---|---|---|---|---|"]
     totals: dict[str, dict[str, float]] = {}
     for r in results:

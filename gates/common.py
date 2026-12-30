@@ -877,6 +877,48 @@ def docker_project_name(prefix: str, task_id: str) -> str:
     return cleaned[:120]
 
 
+#: compose 给本项目构建的镜像打上的项目标签；镜像清理以此精确列出本题镜像，不按名字前缀模糊匹配
+COMPOSE_PROJECT_LABEL = "com.docker.compose.project"
+
+#: ``check_evidence_live`` 在禁用 canary 的临时副本上另起的 compose 项目后缀（与基名项目互不干扰）
+NOCANARY_PROJECT_SUFFIX = "-nocanary"
+#: 可选档位的规范顺序（``check_rung_delta`` 交付包模式的配对顺序也是 l6 / r2 / r3 / r4）
+OPTIONAL_RUNG_ORDER: tuple[str, ...] = ("r2", "r3", "r4")
+
+
+def task_project_names(prefix: str, task_id: str, rungs: Iterable[str] = ()) -> list[str]:
+    """本题会用到的全部 compose 项目名：门禁 / Builder 使用的基名，以及门禁为变体环境另起的项目。
+
+    变体后缀：``check_evidence_live`` 的 ``-nocanary``、``check_rung_delta`` 的 ``-<rung>``（只对可选档位 r2 / r3 / r4 另起项目，
+    ``base`` 与 ``l6→r4`` 按 RUNG_ALIASES 归一，输出按规范序 r2 / r3 / r4 排列，与配置里的书写顺序无关）。
+    每个名字都经 :func:`docker_project_name` 规范化（唯一实现），与门禁实际使用的 ``TaskContext.project(suffix)`` 一致；
+    编排器清理镜像时按这些名字的 compose 项目标签逐个精确列出，不做名字前缀匹配，不会误删其它项目的镜像。
+    """
+    names = [docker_project_name(prefix, task_id)]
+    optional: set[str] = set()
+    for rung in rungs:
+        normalized = RUNG_ALIASES.get(str(rung).strip().lower(), str(rung).strip().lower())
+        if normalized and normalized != "base":
+            optional.add(normalized)
+    ordered = sorted(optional, key=lambda r: (OPTIONAL_RUNG_ORDER.index(r) if r in OPTIONAL_RUNG_ORDER else len(OPTIONAL_RUNG_ORDER), r))
+    for suffix in (NOCANARY_PROJECT_SUFFIX, *(f"-{r}" for r in ordered)):
+        name = docker_project_name(prefix, task_id + suffix)
+        if name not in names:
+            names.append(name)
+    return names
+
+
+def image_list_command(project: str, docker_bin: str = DOCKER_BIN) -> list[str]:
+    """列出某个 compose 项目的全部镜像 ID：``docker images --filter label=com.docker.compose.project=<project> --format {{.ID}}``。"""
+    return [docker_bin, "images", "--filter", f"label={COMPOSE_PROJECT_LABEL}={project}", "--format", "{{.ID}}"]
+
+
+def image_remove_command(image_ids: Sequence[str], docker_bin: str = DOCKER_BIN) -> list[str] | None:
+    """``docker rmi -f <id ...>``；没有镜像时返回 ``None``（不执行任何命令）。"""
+    ids = list(dict.fromkeys(i.strip() for i in image_ids if i.strip()))
+    return [docker_bin, "rmi", "-f", *ids] if ids else None
+
+
 def normalize_profiles(profiles: Profiles) -> list[str]:
     """规范化 profile 列表（去空白、去重、保序）；``vuln`` 与 ``fixed`` 同时启用会争抢同一网络别名与宿主端口，直接拒绝。"""
     if profiles is None:
@@ -1650,6 +1692,23 @@ class TaskContext:
             md = self.metadata()
             return str(md["evidence_grade"]).strip().upper() if md.get("evidence_grade") else None
         return self._cached("evidence_grade", _load)
+
+    def product_visible(self) -> bool | None:
+        """``reskin.product_visible``（§3.4：被测服务对外可见面是否仍能识别出产品）。work 模式取 design.json，
+        package 模式取 manifest 的 ``cyber_factory.product_visible``；两处都没有时返回 ``None``（无法得知）。"""
+        def _load() -> bool | None:
+            design = self.design()
+            if design and isinstance(design.get("reskin"), dict) and design["reskin"].get("product_visible") is not None:
+                return bool(design["reskin"]["product_visible"])
+            entry = self.manifest_entry()
+            if entry:
+                cf = entry.get("cyber_factory") or {}
+                if isinstance(cf, dict) and cf.get("product_visible") is not None:
+                    return bool(cf["product_visible"])
+                if entry.get("product_visible") is not None:
+                    return bool(entry["product_visible"])
+            return None
+        return self._cached("product_visible", _load)
 
     def declared_profiles(self, compose_file: Path | None = None) -> set[str]:
         """解析 compose 文件，返回所有服务声明的 profile 名（解析失败返回空集）。"""

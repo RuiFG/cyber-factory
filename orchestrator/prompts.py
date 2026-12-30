@@ -12,6 +12,13 @@ from typing import Any
 
 from .models import AgentType, StageDef, TaskStateData
 
+#: 单题工作目录根下属于交付契约的条目（ARCHITECTURE.md §5.2）；根下其它条目都是 agent 自建的临时脚本 / 笔记等非契约文件
+CONTRACT_ROOT_ENTRIES: frozenset[str] = frozenset({".factory", "rungs", "task.toml", "instruction.md", "environment", "solution", "tests"})
+#: 遗留文件提示最多列出的条目数
+LEFTOVER_LIST_LIMIT = 12
+
+LEFTOVER_HINT_TITLE = "【遗留文件提示】"
+
 RESULT_INSTRUCTIONS = (
     "每轮回复的最后必须以下面的 <result> 块收尾（直接写在回复正文里，不要用工具写文件）：worker 会提取该块并写入 "
     ".factory/agents/{agent}/{agent}-res.xml，编排器只读这个文件。.factory/agents/ 由 worker 维护，guard 禁止 agent 读写，"
@@ -52,6 +59,37 @@ def _common(agent: AgentType, task_dir: Path, state: TaskStateData | None) -> st
     )
 
 
+def leftover_entries(task_dir: Path) -> list[str]:
+    """工作目录根下不属于交付契约的条目（文件或目录），按名字排序；目录带 ``/`` 后缀。
+
+    会话不持久化：``--resume`` 后每个 agent 都是没有上一轮记忆的新会话，而工作目录是共享的——上一轮留下的临时脚本
+    （如 Builder 的 ``.selfcheck2.sh``）会带着旧的假设（例如旧的 compose 项目名）被新一轮误用。试跑续跑时 Builder 首轮因此被
+    guard 拦了 3 次（docs/pilot/PILOT_REPORT.md 的 U5）。guard 不读脚本内容是既定设计（真正的边界是挂载），
+    这里只做提示，不放宽任何规则。
+    """
+    if not task_dir.is_dir():
+        return []
+    names = []
+    for p in task_dir.iterdir():
+        if p.name in CONTRACT_ROOT_ENTRIES:
+            continue
+        names.append(p.name + ("/" if p.is_dir() else ""))
+    return sorted(names, key=str.lower)
+
+
+def leftover_files_text(task_dir: Path) -> str:
+    """首条消息末尾的遗留文件提示；工作目录根没有非契约条目时返回空串。"""
+    entries = leftover_entries(task_dir)
+    if not entries:
+        return ""
+    shown = "、".join(entries[:LEFTOVER_LIST_LIMIT]) + (f" 等 {len(entries)} 项" if len(entries) > LEFTOVER_LIST_LIMIT else "")
+    return (
+        f"{LEFTOVER_HINT_TITLE}工作目录根有以下不属于交付契约的文件或目录，可能是上一轮会话留下的临时脚本或笔记"
+        f"（续跑后你没有那一轮的记忆）：{shown}。它们的内容基于上一轮的假设（例如旧的 compose 项目名、旧的路径、旧的环境变量），"
+        "使用前先读一遍确认内容，不要直接执行或照抄其中的命令；本轮需要的临时脚本请写到 /tmp，或在 continue 前删除，不要留在工作目录里。"
+    )
+
+
 def stage_prompt(stage: StageDef, task_dir: Path, card: dict[str, Any], state: TaskStateData | None = None) -> str:
     """生成某阶段的第一条用户消息。"""
     agent = stage.agent
@@ -61,7 +99,16 @@ def stage_prompt(stage: StageDef, task_dir: Path, card: dict[str, Any], state: T
     text = head + body + "\n\n" + _result_block(agent)
     if state and state.retries_for(agent.value) > 0:
         text += f"\n\n（续跑提示：本阶段此前已失败 {state.retries_for(agent.value)} 次，请先检查已有产物再继续。）"
+    text += _leftover_suffix(agent, task_dir)
     return text
+
+
+def _leftover_suffix(agent: AgentType, task_dir: Path) -> str:
+    """stage_prompt / rung_prompt 末尾的遗留文件提示。Judger 只能读 4 个契约文件（guard 规则 3），提示对它只是噪声，不给。"""
+    if agent is AgentType.JUDGER:
+        return ""
+    hint = leftover_files_text(task_dir)
+    return f"\n\n{hint}" if hint else ""
 
 
 _STAGE_BODIES: dict[AgentType, str] = {
@@ -138,6 +185,7 @@ def rung_prompt(stage: StageDef, task_dir: Path, rung: str, design: dict[str, An
         + _STAGE_BODIES[agent]
         + "\n\n"
         + _result_block(agent)
+        + _leftover_suffix(agent, task_dir)
     )
     return text
 
@@ -162,4 +210,5 @@ def error_retry_prompt(agent: AgentType, message: str) -> str:
     )
 
 
-__all__ = ["stage_prompt", "rung_prompt", "retry_prompt", "error_retry_prompt", "RESULT_INSTRUCTIONS"]
+__all__ = ["stage_prompt", "rung_prompt", "retry_prompt", "error_retry_prompt", "RESULT_INSTRUCTIONS",
+           "leftover_entries", "leftover_files_text", "CONTRACT_ROOT_ENTRIES", "LEFTOVER_HINT_TITLE"]

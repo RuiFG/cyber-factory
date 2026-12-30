@@ -16,6 +16,7 @@ from orchestrator.models import (
     TaskStateData,
     Termination,
 )
+from orchestrator.prompts import LEFTOVER_HINT_TITLE
 from tests.orchestrator.conftest import (
     load_state,
     make_orchestrator,
@@ -271,6 +272,34 @@ async def test_phase1_then_phase2_resume_completes_without_upstream_sessions(con
     assert workers_of(orch2.worker_factory, "designer") == []
     assert workers_of(orch2.worker_factory, "generator") == []
     assert len(workers_of(orch2.worker_factory, "builder")) == 1  # 会话按需重建
+
+
+async def test_resume_warns_fresh_sessions_about_leftover_scripts_from_previous_run(config, cve_md):
+    """续跑时的遗留脚本（PILOT_REPORT U5）：上一轮留在工作目录根的临时脚本会在首条消息里被点名。
+
+    会话不持久化，`--resume` 后 Builder 是没有上一轮记忆的新会话；试跑时它把根目录残留的 `.selfcheck2.sh`（含旧项目名
+    `cf-cf-94-…`）里的命令照搬出来，被 guard 的 Docker 作用域规则拦了 3 次。修复只是提示（不放宽 guard）：
+    首条消息列出根目录的非契约文件并要求使用前确认内容。
+    """
+    orch1 = make_orchestrator(config, phase="phase1")
+    r1 = await run_one(orch1, cve_md)
+    assert r1.state.state is TaskState.GENERATED
+    assert LEFTOVER_HINT_TITLE not in workers_of(orch1.worker_factory, "generator")[0].prompts[0]  # 首轮工作目录是干净的
+    # 上一轮会话（这里手工模拟）在工作目录根留下了自检脚本
+    (r1.task_dir / ".selfcheck2.sh").write_text("docker compose -p cf-cf-94-sable--base--s60694898 ps\n", encoding="utf-8")
+    (r1.task_dir / "build.log").write_text("...\n", encoding="utf-8")
+    orch2 = make_orchestrator(config, phase="phase2")
+    r2 = await run_one(orch2, cve_md, resume=True)
+    assert r2.ok, r2.status
+    builder_prompt = workers_of(orch2.worker_factory, "builder")[0].prompts[0]
+    assert LEFTOVER_HINT_TITLE in builder_prompt and ".selfcheck2.sh" in builder_prompt and "build.log" in builder_prompt
+    assert "使用前先读一遍确认内容" in builder_prompt and "不要直接执行" in builder_prompt
+    # 契约条目不列；提示词开头仍是 compose 项目名（guard 严格比对的依据）
+    assert "instruction.md" not in builder_prompt.split(LEFTOVER_HINT_TITLE, 1)[1]
+    assert builder_prompt.startswith("compose 项目名：")
+    # Judger 只能读 4 个契约文件，不给提示
+    judger_prompt = workers_of(orch2.worker_factory, "judger")[0].prompts[0]
+    assert LEFTOVER_HINT_TITLE not in judger_prompt
 
 
 async def test_phase2_skips_tasks_not_generated(config, cve_md):

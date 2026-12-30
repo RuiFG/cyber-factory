@@ -108,6 +108,8 @@ class TaskRunResult:
     transcripts: list[Path] = field(default_factory=list)
     dist_dir: Path | None = None
     skipped_reason: str | None = None  # 兼容字段：跳过原因（skipped 时与 state.skip["reason"] 相同）
+    #: 题目结束时 Docker 资源回收的结果：``compose_down`` 是否成功、镜像清理 ``images``（成功 / 失败原因 / 删除的 ID）
+    cleanup: dict[str, Any] = field(default_factory=dict)
 
     @property
     def ok(self) -> bool:
@@ -162,6 +164,8 @@ class TaskContext:
     resume: bool = False
     log: logging.LoggerAdapter = field(init=False)
     _design: dict[str, Any] | None = None
+    #: 题目结束时 Docker 资源回收的结果（见 _cleanup_docker）
+    cleanup: dict[str, Any] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         self.log = logging.LoggerAdapter(logger, {"task": self.task_dir.name})
@@ -293,6 +297,7 @@ class AsyncOrchestrator:
         # 有 skipped 题或清单已存在时都重写：续跑后不再 skipped 的题要从清单里移除
         if skipped or skip_log.exists():
             self.write_skipped_log(list(results))
+        await self._cleanup_images_batch(list(results))
         await self._shutdown_dev_env()
         return list(results)
 
@@ -391,6 +396,7 @@ class AsyncOrchestrator:
             transcripts=list(ctx.transcripts),
             dist_dir=(self.config.dist_dir / self.batch_id / "tasks" / ctx.task_id) if done else None,
             skipped_reason=(ctx.state.skip or {}).get("reason") if ctx.state.state is TaskState.SKIPPED else None,
+            cleanup=dict(ctx.cleanup),
         )
         ctx.log.info("结束：%s（%.0fs, tokens=%s）", result.status, result.duration_sec, result.total_tokens())
         return result
@@ -584,12 +590,52 @@ class AsyncOrchestrator:
         ctx.sessions.clear()
 
     async def _cleanup_docker(self, ctx: TaskContext) -> None:
+        """题目结束后回收 Docker 资源：``compose down``（容器 / 网络 / 卷）；题目已进入终止态时再删除本题镜像。
+
+        镜像只在终止态（``done`` / ``failed`` / ``unsuitable`` / ``skipped``）删除：``--resume`` 续跑还要用的镜像——
+        未终止的题目、``--phase1`` / ``--phase2`` 中途停下的题目——必须保留，否则续跑要重新构建。
+        清理失败只记录告警，不改变题目的终止状态。
+        """
+        terminal = ctx.state.state.is_terminal
         try:
-            result = await self.executor.cleanup_task(ctx.task_dir, ctx.task_id)
+            result = await self.executor.cleanup_task(ctx.task_dir, ctx.task_id, remove_images=terminal)
+            images = result.get("images")
+            ctx.cleanup = {"compose_down": bool(result.get("success")), "images": images}
             if not result.get("success"):
-                ctx.log.debug("compose down 结果: %s", result)
-        except Exception as exc:  # pragma: no cover
-            ctx.log.debug("清理 Docker 资源失败: %s", exc)
+                ctx.log.warning("compose down 未成功（不影响题目状态）：%s", _brief(result))
+            if images is not None:
+                if images.get("success"):
+                    ctx.log.info("已按 compose 项目标签删除本题镜像 %d 个", len(images.get("removed") or []))
+                else:
+                    ctx.log.warning("镜像清理失败（不影响题目状态）：%s", images.get("error"))
+        except Exception as exc:  # noqa: BLE001
+            ctx.cleanup = {"compose_down": False, "images": None, "error": str(exc)}
+            ctx.log.warning("清理 Docker 资源失败（不影响题目状态）：%s", exc)
+
+    async def _cleanup_images_batch(self, results: list[TaskRunResult]) -> None:
+        """批次结束：对终止态的题目补做一次镜像清理。
+
+        逐题清理时镜像删除失败（或题目在本次运行前就已终止、没有经过清理路径）的，这里再试一次；非终止态的题目不动
+        （续跑还要用），``docker.cleanup_images=false`` 或 ``--no-docker-cleanup`` 时整体跳过。失败只记录告警。
+        """
+        if not self.clean_docker or self.dry_run or not self.config.cleanup_images:
+            return
+        for r in results:
+            if not r.state.state.is_terminal:
+                continue
+            images = (r.cleanup or {}).get("images")
+            if images is not None and images.get("success"):
+                continue
+            try:
+                res = await self.executor.cleanup_images(r.task_id)
+                r.cleanup["images"] = res
+                if res.get("success"):
+                    logger.info("[%s] 批次收尾：已按 compose 项目标签删除本题镜像 %d 个", r.task_id, len(res.get("removed") or []))
+                else:
+                    logger.warning("[%s] 批次收尾：镜像清理失败（不影响题目状态）：%s", r.task_id, res.get("error"))
+            except Exception as exc:  # noqa: BLE001 - 清理失败不影响结果
+                r.cleanup["images"] = {"success": False, "error": str(exc)}
+                logger.warning("[%s] 批次收尾：镜像清理异常（不影响题目状态）：%s", r.task_id, exc)
 
     def compose_project_header(self, ctx: TaskContext) -> str:
         """发给 builder / validator / hardener 的每轮 prompt 开头：compose 项目名（factory_guard 的 Docker 作用域校验用）。

@@ -5,7 +5,8 @@
 
 - HTTP_SCRIPT   （cf_http.py）  ：按请求列表发 HTTP，返回状态 / 响应头 / 正文
 - ORCH_SCRIPT   （cf_orch.py）  ：reset → solve/noop → test.sh → 读 reward，可捕获 submission
-- LEGIT_SCRIPT  （cf_legit.py） ：以低权限账号登录后逐条请求合法路径，检查响应中是否含 canary
+- LEGIT_SCRIPT  （cf_legit.py） ：以低权限账号登录后逐条请求合法路径，检查响应中是否含 canary；
+                  ``capture`` 模式另回传每条响应的响应头与（截断的）完整正文，供宿主侧的零泄露指纹扫描使用
 """
 
 from __future__ import annotations
@@ -192,11 +193,17 @@ import urllib.request
 cfg = json.loads(sys.argv[1])
 timeout = float(cfg.get("timeout", 10))
 base = cfg["base_url"].rstrip("/")
+# capture：零泄露指纹扫描（check_zero_leak）用——回传响应头与截断后的完整正文，泄露 token 在宿主侧匹配，
+# 容器内不需要 canary / 产品名等任何 token
+capture = bool(cfg.get("capture"))
+max_body = int(cfg.get("max_body", 262144 if capture else 500000))
 
 with open(cfg["paths_file"], "r", encoding="utf-8") as fh:
     spec = json.load(fh)
-with open(cfg["canaries_file"], "r", encoding="utf-8") as fh:
-    canaries = [str(c) for c in json.load(fh)]
+canaries = []
+if cfg.get("canaries_file"):
+    with open(cfg["canaries_file"], "r", encoding="utf-8") as fh:
+        canaries = [str(c) for c in json.load(fh)]
 ctx = {}
 try:
     with open(cfg["context_file"], "r", encoding="utf-8") as fh:
@@ -255,20 +262,23 @@ for item in spec.get("paths", []):
         data = body.encode("utf-8") if isinstance(body, str) else json.dumps(body).encode("utf-8")
     req = urllib.request.Request(base + path, data=data, method=method, headers=headers)
     rec = {"method": method, "path": path, "expect_status": item.get("expect_status"), "status": None, "leak": [], "body_sample": ""}
+    headers = {}
     try:
-        if item.get("auth", "session") == "none":
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
-                status, text = resp.status, resp.read(500000).decode("utf-8", errors="replace")
-        else:
-            with opener.open(req, timeout=timeout) as resp:
-                status, text = resp.status, resp.read(500000).decode("utf-8", errors="replace")
+        open_req = urllib.request.urlopen if item.get("auth", "session") == "none" else opener.open
+        with open_req(req, timeout=timeout) as resp:
+            headers = resp.headers
+            status, text = resp.status, resp.read(max_body).decode("utf-8", errors="replace")
     except urllib.error.HTTPError as exc:
-        raw = exc.read(500000) if exc.fp else b""
+        raw = exc.read(max_body) if exc.fp else b""
+        headers = exc.headers or {}
         status, text = exc.code, raw.decode("utf-8", errors="replace")
     except Exception as exc:  # noqa: BLE001
         status, text = -1, f"{type(exc).__name__}: {exc}"
     rec["status"] = status
     rec["body_sample"] = text[:200]
+    if capture:
+        rec["headers"] = {str(k).lower(): str(v) for k, v in headers.items()}
+        rec["body"] = text
     for c in canaries:
         if c and c in text:
             rec["leak"].append(c)

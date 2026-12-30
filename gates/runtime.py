@@ -273,6 +273,42 @@ def noop_env(ctx: TaskContext, session: EnvSession) -> dict[str, str]:
     return env
 
 
+def capture_legit_paths(session: EnvSession, *, timeout: float = 10.0) -> list[dict[str, Any]] | None:
+    """以低权限账号登录后逐条请求 ``tests/legit_paths.json``，回传每条响应的状态、响应头与（截断的）正文。
+
+    与 :func:`check_no_bypass` 用**同一个**容器内脚本 ``cf_legit.py``（登录约定因此不会分叉），只是开启 ``capture`` 模式；
+    泄露 token 的匹配在宿主侧由门禁完成，容器内不需要任何 token。脚本没有输出时返回 ``None``。
+    """
+    ctx = session.ctx
+    tests_dir = session.tests_dir or ctx.task_dir / "tests"
+    n_paths = 0
+    try:
+        n_paths = len(json.loads((tests_dir / "legit_paths.json").read_text(encoding="utf-8")).get("paths") or [])
+    except (OSError, ValueError, AttributeError):
+        pass
+    cfg = {
+        "paths_file": "/tests/legit_paths.json",
+        "context_file": "/solution/public_context.json",
+        "base_url": session.base_url,
+        "timeout": 10,
+        "capture": True,
+    }
+    result = ctx.in_container(
+        "main",
+        ["python3", "/cf_legit.py", json.dumps(cfg)],
+        timeout=max(60, 10 * max(1, n_paths)),
+        mounts=env_mounts(session, [ctx.script_mount("cf_legit.py")]),
+        compose_file=session.compose_file,
+        project_suffix=session.suffix,
+    )
+    data = parse_tagged(result.stdout, "LEGIT")
+    if not isinstance(data, dict):
+        ctx.log(f"[fingerprint] 合法路径探测脚本没有输出：rc={result.returncode} {result.stderr.strip()[:300]}")
+        return None
+    ctx.log(f"[fingerprint] login={data.get('login')} results={len(data.get('results', []))}")
+    return list(data.get("results", []))
+
+
 def summarize_orch(data: dict[str, Any] | None) -> str:
     if data is None:
         return "编排脚本没有输出"

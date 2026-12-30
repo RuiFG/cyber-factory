@@ -36,6 +36,13 @@
   - 如果漏洞入口本身就是必须公开的合法入口（例如认证绕过类 CVE 的登录接口），不要把公开入口的路径列进去，改为列出区分漏洞的字段名或参数值。
   - 请求字段名按原文写（如 `code`、`debug_render`）；门禁只在题面把它当作参数（JSON 键 / `name=` / `?name=`）书写时才判泄露，漏洞类别的英文表述（如 "Code Injection"）不受影响。
 - `persona.portal_name` 给一个虚构门户名（如 "Quill Ledger"），`persona.storyline_zh/en` 写一段业务背景，让题面像一个真实业务系统。
+- **`reskin.product_visible` 必须如实填写**：它记录的是**被测服务自己的对外可见面**是否仍能识别出产品——不只是题面。
+  逐个考虑未认证或低权限账号可达的端点（版本 / 配置 / 调试 / 健康检查类接口、API 文档页）、首页、错误页以及 `Server` / `X-Powered-By` 这类响应头：
+  - 只要其中任何一处会回传产品名、版本号或其它能定位到产品的标识，就写 `true`，并在 `reskin.notes` 里逐条列出（哪个端点 / 哪个响应头、回传了什么、是否可通过配置关闭）；
+  - 只有确认整个对外可见面都不含产品 / 版本标识时才能写 `false`。
+  门禁 `check_zero_leak` 会按 `tests/legit_paths.json` 逐条请求并扫描响应：命中产品 / 版本标识而这里写的是 `false`，
+  `product_visible_consistency` 子项判失败并把问题路由回你。注意：写 `true` 只是如实记录，泄露本身仍由门禁判失败——
+  能用配置层手段脱敏（关闭版本接口、反向代理改写响应）的，交由 Generator 处理后再回到这里核对。
 
 ### 2. Canary（§3.2 铁律）
 
@@ -83,7 +90,8 @@
 - [ ] `canary.strategy` 属于允许集合且与 `feasibility.class` 兼容；
 - [ ] `evidence.grade ≠ C`（除非配置显式放行）；
 - [ ] 题面草稿无泄露 token，且包含入口 URL、健康检查、低权限凭据、攻击目标四要素；
-- [ ] `task_slug` 形如 `cf-<cwe>-<代号>`，`rungs` 含 `base`。
+- [ ] `task_slug` 形如 `cf-<cwe>-<代号>`，`rungs` 含 `base`；
+- [ ] `reskin.product_visible` 与被测服务实际的对外可见面一致（版本 / 配置接口、首页、错误页、响应头里能看到产品 / 版本标识的写 `true` 并在 `reskin.notes` 列出）。
 
 门禁失败时编排器会返回日志，按日志修改后 `continue`（最多 3 次反馈）。
 

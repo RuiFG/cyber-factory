@@ -569,6 +569,34 @@ async def test_executor_cleanup_runs_inside_container_in_hybrid(tmp_path: Path):
 
 
 @pytest.mark.asyncio
+async def test_executor_image_cleanup_runs_inside_container_without_mapping_rmi_force_flag(tmp_path: Path):
+    """镜像清理同样在容器内执行；``docker rmi -f <id>`` 的 ``-f`` 是 force 标志而不是 compose 的 ``--file``，不能被路径映射
+    （否则镜像 ID 会变成 ``/factory/<id>``，删除指向不存在的镜像）。"""
+    cfg = hybrid_config(tmp_path)
+    runner = FakeDockerRunner(ps_states=[healthy()])
+    original_run = runner.run
+
+    async def run(cmd, cwd=None, timeout=None, env=None, label="", **kw):
+        res = await original_run(cmd, cwd=cwd, timeout=timeout, env=env, label=label, **kw)
+        if label == "image-ls" and "factory-dind" in cmd:
+            res["stdout"] = "sha256:abc\nsha256:def\n"
+        return res
+
+    runner.run = run  # type: ignore[method-assign]
+    ex = ScriptExecutor(cfg, runner=runner, dev_env=DevEnv(cfg, runner=runner))
+    res = await ex.cleanup_images("cf-1--base--s1")
+    assert res["success"] and res["removed"] == ["sha256:abc", "sha256:def"]  # 基名与 -nocanary 列出的同样 ID 去重
+    ls = runner.by_label("image-ls")
+    assert len(ls) == 2 and all(c[:4] == ["docker", "compose", "-p", "cyber-factory-dev-env"] for c in ls)
+    assert sorted(c[c.index("factory-dind") + 4] for c in ls) == sorted([
+        "label=com.docker.compose.project=cf-1--base--s1", "label=com.docker.compose.project=cf-1--base--s1-nocanary"])
+    (rm,) = runner.by_label("image-rm")
+    assert rm[:4] == ["docker", "compose", "-p", "cyber-factory-dev-env"]
+    assert rm[rm.index("factory-dind") + 1:] == ["docker", "rmi", "-f", "sha256:abc", "sha256:def"]  # ID 原样，没有被映射成 /factory/…
+    assert ex.exec_location == "dind"
+
+
+@pytest.mark.asyncio
 async def test_orchestrator_down_dev_env_flag(tmp_path: Path):
     from orchestrator.async_orchestrator import AsyncOrchestrator
     from orchestrator.gates import FakeGateRunner
