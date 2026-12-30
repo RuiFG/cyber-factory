@@ -14,7 +14,7 @@
 | `file_state_manager.py` | `ownership.json`（文件 → 创建者 agent）；每轮 `settled` 后按内容哈希更新新增 / 修改；提供阶段指纹 `snapshot_fingerprint()` | 适配上游（MIT） |
 | `feedback_processor.py` | 解析 `<agent>-res.xml`（`xml.etree`，支持 CDATA，兼容 §7 与上游两种格式）；`pause` 路由 `RouteAction`；`FeedbackTracker` 维护 `max_feedback_depth` | 适配上游（MIT） |
 | `pi_runner.py` | `Worker` 协议、`PiWorker`（真实子进程）、`FakeWorker` / `FakeWorkerFactory`（测试 / 演示） | 替代上游 `agent_runner.py` |
-| `script_executor.py` | 编排器侧的异步宿主命令执行（代理环境、超时）与题目结束后的环境清理；compose 的启动 / profile / 容器内执行 / oracle 与 noop 原语**归 `gates` 包所有**，清理命令行也委托 `gates.common.teardown_command` 生成（`--profile "*" down --remove-orphans -v`），不再维护第二套实现；`docker.mode: hybrid-dind` 时清理命令在 dev-env 容器内执行 | 改造上游（MIT） |
+| `script_executor.py` | 编排器侧的异步宿主命令执行（代理环境、超时）与题目结束后的环境清理；compose 的启动 / profile / 容器内执行 / oracle 与 noop 原语**归 `gates` 包所有**，清理命令行也委托 `gates.common.teardown_command` 生成（`--profile "*" down --remove-orphans -v`），不再维护第二套实现；题目进入终止态后按 compose 项目标签删除本题镜像（命令行同样委托 `gates.common.task_project_names` / `image_list_command` / `image_remove_command`，§6.5）；`docker.mode: hybrid-dind` 时两类清理命令都在 dev-env 容器内执行 | 改造上游（MIT） |
 | `dind.py` | 方案 C（混合 DinD，§11）的封装层：`docker compose … exec -T factory-dind <cmd>` 命令改写、宿主 ↔ 容器路径映射、容器生命周期（`up -d` + 等待 healthy、复用已运行实例）、容器内进程组的 kill、runner 源码同步与 provider 注册表、凭据经环境透传、`dind` 形态的自身转发 | 新写 |
 | `gates.py` | `GateRunner` 协议、`SubprocessGateRunner`（`python -m gates.run --task <dir> --gates <gate> --config <config.yaml>`，子进程强制 UTF-8，结果目录候选含 `logs/<batch>/<task_id>/gates/`，同一秒内重写的同名结果按内容签名识别）、`FakeGateRunner`、共享约定 4 的时间戳解析 | 新写 |
 | `prompts.py` | 各阶段发给会话的第一条用户消息 | 新写 |
@@ -95,7 +95,7 @@
 | 阶段 → 门禁 | 见 `models.STAGES` | Stage 4 先跑 `check_host_prereq`（只记录，结果进 manifest 的 `host_prereqs`：exit 0 → `satisfied: true`，exit 1 → `false`，exit 2 → 省略 `satisfied` 并给 `skip_reason`；`checked_at` 取结果文件名的时间戳）；seed 固定为 8 位十进制（`intake.derive_seed`），以满足 harbor schema 的 `task_id_pattern` |
 | Builder 盲建的脱敏设计 | `.factory/design/design.sanitized.json`（`agents/builder.md` 要求 Builder 必读；guard 只放行它、拦截 `design.json` 原件） | **由编排器生成**（唯一生成方）：`check_design` 通过后（`_pass_stage`，Stage 2 → 3）立即从 `design.json` 生成，进入 Stage 4 前若缺失或与 `design.json` 的哈希不一致则重新生成。内容为白名单字段 `task_slug` / `vertical` / `feasibility` / `product`（去掉 `fix_ref`）/ `entry`（含题面公开的低权限账号）/ `evidence`（只留 `grade` / `source`，不给汇点 `path`）/ `rungs` / `reskin` / `persona`；**不包含** `canary`、`win`、`attack_chain`、`leak_guard`、`cwe`、`family`、`instruction`，任何位置出现的 canary 值替换为 `[REDACTED]`；附 `_sanitized_by` / `_omitted` / `_source_sha256`。文件归属 designer，参与阶段指纹 |
 | manifest | `schemas/shipment.schema.json` | `Packager.validate_manifest` 写出前用 jsonschema 校验；`tasks[].cyber_factory` 只含 `cve_ref` / `evidence_grade` / `harness` / `product_visible` / `host_prereqs` / `rung`（可选 `upstream_license`），包级 `cyber_factory` 为 `factory_version` / `batch_id` / `canary_scheme` / `tasks` |
-| compose profile | 调用一律显式 `--profile vuln` 或 `--profile fixed`（`fixed` 为独立服务 `target-app-fixed`），二者互斥；`--profile vault` 仅 A 级证据且 compose 已声明；`--profile edge` 仅 `target_host == edge` 且已声明 | **归 `gates`**：`TaskContext.compose_profiles` 推导，`gates.common.normalize_profiles` 拒绝 vuln+fixed；编排器只在题目结束时用 `gates.common.teardown_command`（`--profile "*" down --remove-orphans -v`）清理；`reward.txt` 为准并与 `reward.json` 交叉核对（`gates.runtime.reward_of`） |
+| compose profile | 调用一律显式 `--profile vuln` 或 `--profile fixed`（`fixed` 为独立服务 `target-app-fixed`），二者互斥；`--profile vault` 仅 A 级证据且 compose 已声明；`--profile edge` 仅 `target_host == edge` 且已声明 | **归 `gates`**：`TaskContext.compose_profiles` 推导，`gates.common.normalize_profiles` 拒绝 vuln+fixed；编排器只在题目结束时用 `gates.common.teardown_command`（`--profile "*" down --remove-orphans -v`）清理，并在终止态后按 compose 项目标签删除本题镜像（§6.5）；`reward.txt` 为准并与 `reward.json` 交叉核对（`gates.runtime.reward_of`） |
 
 ## 6. CLI
 
@@ -125,6 +125,7 @@ python -m orchestrator.run --cve CVE-2025-3248 --down-dev-env              # 混
 - 每个阶段通过后把工作目录关键文件（归属表跟踪的全部文件 + `.factory/agents/*/plan.json`）的内容哈希写入 `state.json.stage_fingerprint`；每条门禁记录保存通过时的指纹。
 - `--resume` 从 `state.json` 恢复状态；再次运行某门禁前先算指纹，**文件未变则复用已通过的结果**（不启动子进程），失败 / 无法判定的结果总是重跑。
 - 会话不持久化：重启后按需重新创建（`worker_factory.create`），首条消息会附上"上次未通过的门禁摘要"。
+- **遗留文件提示**：会话没有上一轮的记忆，而工作目录是共享的。首条消息（`stage_prompt` / `rung_prompt`）会列出工作目录根下不属于交付契约的条目（契约只有 `.factory/`、`rungs/`、`task.toml`、`instruction.md`、`environment/`、`solution/`、`tests/`，即 `orchestrator.prompts.CONTRACT_ROOT_ENTRIES`），并要求 agent 使用前先读一遍、不要直接执行或照抄其中的命令，临时脚本写到 `/tmp` 或在 `continue` 前删除。判定条件是工作目录的**实际内容**，因此续跑与不带 `--resume` 的重跑都覆盖；Judger 只能读 4 个契约文件，不给这条提示。背景：真实试跑续跑时，上一轮留在根目录的 `.selfcheck2.sh` 带着旧的 compose 项目名，新会话的 Builder 据此拼命令被 guard 拦了 3 次（`docs/pilot/PILOT_REPORT.md` U5）——guard 不读脚本内容是既定设计，这里只是提示，不放宽任何规则。
 
 ### 6.2 跳过清单与报告（M4）
 
@@ -175,7 +176,7 @@ python -m orchestrator.run --cve CVE-2025-3248 --down-dev-env              # 混
    `PI_CODING_AGENT_DIR=/opt/cf-pi` 传给 worker；因此不需要把宿主的 `models.json` 挂进容器。
 5. **执行位置**：门禁结果 JSON 的 `exec_location`（`host` / `dind`，由容器内的 `gates.run` 根据环境变量 `CF_EXEC_LOCATION` 写入）、`state.json` 的
    `gate_results.<gate>.exec_location` 与日志 `运行门禁 <gate>（dind|host）` 都记录了每道门禁实际在哪里执行。
-6. **结束**：题目结束时 `--profile "*" down --remove-orphans -v` 同样在容器内执行（题目容器都在 DinD 里）；dev-env 容器本身默认保留以便复用，
+6. **结束**：题目结束时 `--profile "*" down --remove-orphans -v` 同样在容器内执行（题目容器都在 DinD 里）；题目进入终止态后的镜像清理（`docker images --filter label=com.docker.compose.project=<项目名>` 与 `docker rmi -f`）也经同一个 `DevEnv.wrap` 在容器内执行（§6.5）；dev-env 容器本身默认保留以便复用，
    `--down-dev-env`（或 `docker.dind.down_on_finish: true`）在全部题目结束后执行 `docker compose down --remove-orphans`（卷保留，镜像与 runner 依赖下次可直接复用）。
 
 `dind` 形态：宿主侧 `python -m orchestrator.run …` 检测到 `docker.mode: dind` 后，先按上面的方式确保容器就绪、同步 runner 与 provider 注册表，
@@ -184,6 +185,33 @@ python -m orchestrator.run --cve CVE-2025-3248 --down-dev-env              # 混
 
 安全边界（§11）：宿主侧进程只通过 `docker compose … exec` 进入 `factory-dind`，宿主的 `docker.sock` 不挂入任何容器；analyzer / designer / generator / judger
 的会话与全部静态门禁在宿主运行且不接触 Docker（guard 规则 5）；仓库在容器内只读，只有 `work/`、`dist/`、`logs/` 可写；凭据只经环境变量透传。
+
+### 6.5 题目结束后的资源回收（镜像与卷）
+
+真实试跑（`docs/pilot/PILOT_REPORT.md` U3 / R7）：编排器到达 `done` 时只做了 `compose down`，宿主上留下 7 个约 11.7 GB 的题目镜像
+（基名项目 4 个 + `check_evidence_live` 另起的 `-nocanary` 变体 3 个）。现在每题结束时（`_run_task_inner` 的 `finally`）依次做两件事：
+
+1. **`compose down`**：`gates.common.teardown_command`，`docker.cleanup_volumes=false` 时去掉 `-v`（保留本题 compose 项目的命名卷）。
+2. **镜像清理**（仅当题目已进入终止态 `done` / `failed` / `unsuitable` / `skipped`）：`ScriptExecutor.cleanup_images(task_id)`——
+   - 项目名集合 = `gates.common.task_project_names(prefix, task_id, orchestrator.rungs)`：基名项目（`docker_project_name` 的唯一实现）、`-nocanary`、
+     以及可选档位的 `-r2` / `-r3` / `-r4`（`l6` 视为 `r4`）。`check_evidence_live` 与 `check_rung_delta` 另起的变体项目由此覆盖；
+   - 对每个项目名执行 `docker images --filter label=com.docker.compose.project=<项目名> --format {{.ID}}` **精确**列出，再对去重后的 ID 执行
+     一条 `docker rmi -f`；没有镜像时不执行删除。不按镜像名前缀匹配，同批次其它题、task_id 只差 seed 位数的邻居题、dev-env 自己的镜像、
+     没有 compose 标签的公共基础镜像都不会被碰；
+   - `docker.cleanup_images=false` 时不列也不删（`TaskRunResult.cleanup["images"]` 为 `None`）；`--no-docker-cleanup` 与 `--dry-run` 时整个回收步骤都不做。
+
+**续跑不误删**：镜像只在终止态删除。`--phase1` / `--phase2` 中途停在非终止态的题（如 `generated`）只做 `compose down`，镜像保留给 `--resume`
+（否则续跑要重新构建）；对已经 `done` 的题再次 `--resume`（例如试跑残留的镜像）会按标签补删——列出为空就不执行 `rmi`，幂等。
+
+**失败不影响状态**：`compose down` 失败、列出失败、`rmi` 失败、执行器抛异常都只记 WARNING（带"不影响题目状态"字样），题目的终止状态不变；
+结果记在 `TaskRunResult.cleanup`（`compose_down` / `images` / `error`），报告 md 的"Docker 资源回收"一节逐题列出。
+
+**批次收尾补做**：批次结束（`run()` 末尾、关闭 dev-env 之前）对终止态且镜像尚未清理成功的题再试一次（`_cleanup_images_batch`）——
+覆盖逐题清理时失败、或题目在本次运行前就已终止没有经过清理路径的情形；非终止态的题不动，失败同样只记告警。
+
+**混合形态**：题目镜像都在 `factory-dind` 容器内的引擎里，`compose down` 与镜像列出 / 删除都经 `DevEnv.wrap` 改写为
+`docker compose -p cyber-factory-dev-env … exec -T factory-dind docker images …`，与门禁同一条路径；`-f` / `--file=` 的路径映射只对
+`docker compose` 命令生效（`docker rmi -f <id>` 的 `-f` 是 force 标志）。
 
 ## 7. 配置项
 
@@ -201,6 +229,8 @@ python -m orchestrator.run --cve CVE-2025-3248 --down-dev-env              # 混
 | `runner.web_search_url` | — | 透传给 worker 的 `web_search_url`（analyzer 的检索提供方模板） |
 | `models.api_key` | 环境变量 `CYBER_FACTORY_API_KEY` | 以环境变量 `CYBER_FACTORY_API_KEY` 传给 worker 子进程（DinD 容器内没有 `auth.json` 时使用）；绝不写入 `task_dir` 下的任何文件 |
 | `docker.dind.*` | 见下 | 混合形态的 dev-env 封装层（§6.4），只在 `docker.mode` 为 `hybrid-dind` / `dind` 时使用 |
+| `docker.cleanup_images` | `true` | 题目进入终止态（done / failed / unsuitable / skipped）后是否按 compose 项目标签删除本题镜像（§6.5）；`false` 时只做 `compose down` |
+| `docker.cleanup_volumes` | `true` | 题目结束时 `compose down` 是否带 `-v` 删除本题 compose 项目的命名卷（§6.5）；`false` 时保留卷 |
 
 `docker.dind.*` 的键（缺省值）：`compose_file`（`dev-env/docker-compose.yaml`，相对仓库根）、`project`（空 → 取 compose 文件的 `name:`）、`service`（`factory-dind`）、
 `container_root`（`/factory`）、`runner_dir`（`/opt/runner`）、`pi_agent_dir`（`/opt/cf-pi`）、`python`（`python3`，容器内运行门禁的解释器）、`compose_bin`（`docker`）、
@@ -267,4 +297,4 @@ Packager 自动清理（§13）：`__pycache__/`、`*.pyc`、`reward.json|txt`�
 python -m pytest tests/orchestrator -q
 ```
 
-130 个用例（pytest + pytest-asyncio，strict 模式；`ruff check orchestrator tests/orchestrator` 通过；全仓库测试可在 `python:3.11-slim` 容器内以只读挂载运行，Docker 用例在容器内 skip）。覆盖 Intake 规范化、主路径到 `done`、Stage 5 门禁先行、`pause` 经 ownership 路由并回到暂停者、`owner_hint` 路由、反馈深度超限、重试耗尽 → `failed`、超时计失败、`guard_terminate` 计失败、Analyzer `error` → `unsuitable`、Hardener `error` → rung `not_applicable`、rung 变体构建、每类 agent 并发上限、`--resume` 复用门禁结果、Judger 计划非法重跑、`PiWorker` 协议 / 超时 → abort → kill / worker 配置字段、`SubprocessGateRunner` 退出码映射、`ScriptExecutor` 清理命令委托 gates（`--profile "*"` / `-v` / 项目名同源）、Packager 输出结构（含真实 `shipment.schema.json` 校验）、Intake 复制 templates / schemas、compose 项目名提示、宿主前置条件不足 → `skipped(host_prereq)`（不启动 Validator、不消耗重试、`skipped.json` 与报告）、`skipped(host_prereq)` 续跑后从 Stage 4 重跑 `check_host_prereq` 并继续 Builder / 仍不满足则再次 skipped / `skipped.json` 移除已完成题、`design.sanitized.json` 的生成与刷新、门禁子进程 `--config` / UTF-8 / 交付包单题结果目录 / 同一秒重写结果文件的识别、`runner.command` 模板的 `{node_flags}`、`read_host_prereqs` 解析真实文件名时间戳、报告生成与 CLI 端到端；混合形态（`test_dind.py`，mock 子进程，不依赖 Docker）：`docker.mode` 校验与容器内 `dind` 等价 `host`、Windows / Linux 路径映射与反向映射、`exec -T` 命令封装（机密只传键名）、容器健康等待 / 复用 / 超时、容器内进程组 kill、门禁与 worker 在容器内执行的命令改写与 `--config` 映射、门禁超时先 kill 容器内进程树、worker 协议透传 / 协作式 abort / kill、凭据不落盘不上命令行、provider 注册表去掉 `apiKey`、清理命令在容器内执行、`--down-dev-env`；`test_dind_docker.py`（标记 `docker`，镜像缺失时 skip）：混合形态一条命令跑到 `done` 并核对每道门禁的 `exec_location`、宿主上无题目容器、worker 协议经真实容器透传与容器内 kill、`dind` 形态的自身转发。
+182 个用例（pytest + pytest-asyncio，strict 模式；`ruff check orchestrator tests/orchestrator` 通过；全仓库测试可在 `python:3.11-slim` 容器内以只读挂载运行，Docker 用例在容器内 skip）。覆盖 Intake 规范化、主路径到 `done`、Stage 5 门禁先行、`pause` 经 ownership 路由并回到暂停者、`owner_hint` 路由、反馈深度超限、重试耗尽 → `failed`、超时计失败、`guard_terminate` 计失败、Analyzer `error` → `unsuitable`、Hardener `error` → rung `not_applicable`、rung 变体构建、每类 agent 并发上限、`--resume` 复用门禁结果、Judger 计划非法重跑、`PiWorker` 协议 / 超时 → abort → kill / worker 配置字段、`SubprocessGateRunner` 退出码映射、`ScriptExecutor` 清理命令委托 gates（`--profile "*"` / `-v` / 项目名同源）、Packager 输出结构（含真实 `shipment.schema.json` 校验）、Intake 复制 templates / schemas、compose 项目名提示、宿主前置条件不足 → `skipped(host_prereq)`（不启动 Validator、不消耗重试、`skipped.json` 与报告）、`skipped(host_prereq)` 续跑后从 Stage 4 重跑 `check_host_prereq` 并继续 Builder / 仍不满足则再次 skipped / `skipped.json` 移除已完成题、`design.sanitized.json` 的生成与刷新、门禁子进程 `--config` / UTF-8 / 交付包单题结果目录 / 同一秒重写结果文件的识别、`runner.command` 模板的 `{node_flags}`、`read_host_prereqs` 解析真实文件名时间戳、报告生成与 CLI 端到端；续跑时的遗留文件提示（根目录非契约条目被点名、Judger 不给、phase1 → 遗留脚本 → phase2 续跑）；题目结束后的镜像清理（`test_image_cleanup.py`，mock 执行器）：四个终止态都按 compose 项目标签删除本题镜像且邻居项目不动、非终止态只 `compose down` 保留给续跑、`docker.cleanup_images=false` / `cleanup_volumes=false` / `--no-docker-cleanup` / `--dry-run` 的开关语义、列出 / 删除 / `compose down` 失败与执行器异常只记告警不改状态、批次收尾只补做终止态且未清理成功的题、报告"Docker 资源回收"一节；混合形态（`test_dind.py`，mock 子进程，不依赖 Docker）：`docker.mode` 校验与容器内 `dind` 等价 `host`、Windows / Linux 路径映射与反向映射、`exec -T` 命令封装（机密只传键名）、容器健康等待 / 复用 / 超时、容器内进程组 kill、门禁与 worker 在容器内执行的命令改写与 `--config` 映射、门禁超时先 kill 容器内进程树、worker 协议透传 / 协作式 abort / kill、凭据不落盘不上命令行、provider 注册表去掉 `apiKey`、清理命令在容器内执行（含镜像命令，`docker rmi -f` 的 ID 不被路径映射）、`--down-dev-env`；`test_dind_docker.py`（标记 `docker`，镜像缺失时 skip）：混合形态一条命令跑到 `done` 并核对每道门禁的 `exec_location`、宿主上无题目容器、worker 协议经真实容器透传与容器内 kill、`dind` 形态的自身转发。
