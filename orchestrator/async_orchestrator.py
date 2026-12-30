@@ -619,7 +619,7 @@ class AsyncOrchestrator:
         except Exception as exc:
             ctx.log.error("%s 会话异常: %s", agent.value, exc)
             settled = Settled(status="crashed", agent=agent.value, error=str(exc))
-        ctx.state.add_usage(agent.value, settled.usage)
+        ctx.state.add_usage(agent.value, settled.usage, duration_sec=settled.duration_sec)
         if settled.res_xml is None and settled.status == RESULT_STATUS_PAUSE:
             settled.res_xml = ctx.feedback.result_path(agent)
         return settled

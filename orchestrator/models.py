@@ -527,8 +527,12 @@ class TaskStateData:
         self.updated_at = utc_now_iso()
         return self.protocol_errors[agent]
 
-    def add_usage(self, agent: str, usage: dict[str, Any] | None) -> None:
-        self.usage.setdefault(agent, Usage()).add(usage)
+    def add_usage(self, agent: str, usage: dict[str, Any] | None, *, duration_sec: float = 0.0) -> None:
+        """累计一个 agent 的用量；``duration_sec`` 是本轮 prompt 的墙钟耗时（含等待 abort 的时间），累加到该 agent。"""
+        u = self.usage.setdefault(agent, Usage())
+        u.add(usage)
+        if duration_sec:
+            u.duration_sec += float(duration_sec)
 
     def total_usage(self) -> Usage:
         total = Usage()

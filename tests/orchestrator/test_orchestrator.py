@@ -840,3 +840,31 @@ def test_normalize_settled_reads_protocol_error_and_status_source():
     assert s.status == "error" and s.protocol_error and s.status_source == "synonym"
     s2 = normalize_settled(AgentType.BUILDER, {"status": "continue"}, Path("t"), 0.0)
     assert s2.protocol_error is None and s2.status_source == "literal"
+
+
+# ---------------------------------------------------------------- usage.<agent>.duration_sec
+
+
+def test_add_usage_accumulates_duration_per_agent():
+    from orchestrator.models import TaskStateData, Usage
+
+    st = TaskStateData(task_id="cf-1--base--s1", cve_id="CVE-1", state=TaskState.GENERATED)
+    st.add_usage("builder", {"input": 10, "output": 5}, duration_sec=12.5)
+    st.add_usage("builder", None, duration_sec=0.5)  # 没有用量数据的轮次（如超时 / 崩溃）也计入耗时
+    st.add_usage("builder", {"input": 1, "output": 1}, duration_sec=7.0)
+    st.add_usage("judger", {"input": 1, "output": 1})
+    assert st.usage["builder"].duration_sec == pytest.approx(20.0) and st.usage["builder"].prompt_count == 2
+    assert st.usage["judger"].duration_sec == 0.0
+    assert Usage.from_dict(st.usage["builder"].to_dict()).duration_sec == pytest.approx(20.0)
+
+
+async def test_state_usage_records_wall_clock_per_agent(config, cve_md):
+    """每轮 prompt 的墙钟耗时（PiWorker.prompt 的 duration_sec）累计进 state.json 的 usage.<agent>.duration_sec。"""
+    orch = make_orchestrator(config, latencies={"builder": 0.2, "analyzer": 0.05})
+    result = await run_one(orch, cve_md)
+    assert result.ok, result.status
+    saved = load_state(result.task_dir)
+    assert saved["usage"]["builder"]["duration_sec"] >= 0.2
+    assert saved["usage"]["analyzer"]["duration_sec"] >= 0.05
+    assert saved["usage"]["designer"]["duration_sec"] >= 0.0
+    assert result.state.total_usage().duration_sec >= 0.25
