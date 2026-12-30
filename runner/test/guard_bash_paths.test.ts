@@ -301,3 +301,52 @@ test("classifyToken：~ 展开到 home 目录，/c/… 按盘符还原（Windows
   assert.equal(classifyToken("$PWD/solution/a.py", TASK, home)?.abs, path.join(TASK, "solution", "a.py"));
   assert.equal(classifyToken("--file=/tmp/a", TASK, home)?.abs, path.resolve("/tmp/a"));
 });
+
+/* ------------------------------------------------------------------ */
+/* 规则3 的误报修正（真实试跑 CVE-2025-3248：df /、for 循环词表里的 URL 路径被误拦）   */
+/* ------------------------------------------------------------------ */
+
+test("规则3 bash：df / du / ls 等只做列出的命令，参数不受 task-dir 边界限制", () => {
+  allowed(bash("builder", "df /"), "df /");
+  allowed(bash("builder", "df -h /var/lib/docker"), "df -h 挂载点");
+  allowed(bash("builder", "du -sh /var/lib/docker 2>/dev/null"), "du -sh");
+  allowed(bash("builder", "ls /"), "ls /");
+  allowed(bash("builder", "ls -la /c/Users 2>/dev/null | head -5"), "ls /c/Users");
+  allowed(bash("builder", "ls /etc | grep -i release; stat /etc/hosts; tree /sys/fs | head"), "ls / stat / tree");
+  allowed(bash("validator", "du -sh environment/target-app/src; df -h ."), "du 目录内");
+  // 只是参数放行：重定向目标与会话目录规则照常生效
+  blocked(bash("builder", "ls / > " + ABS + "/.factory/agents/x"), "ls 的重定向目标在会话目录", /会话目录/);
+  blocked(bash("builder", "df -h /var/lib > /c/Users/someone/x.txt"), "df 的重定向目标在目录外", /路径越界/);
+  // 读文件内容的命令不在此列
+  blocked(bash("builder", "cat /etc/passwd"), "cat /etc/passwd", /路径越界/);
+  blocked(bash("builder", "head -5 /c/Users/someone/.bashrc"), "head 目录外文件", /路径越界/);
+});
+
+test("规则3 bash：for 循环词表里的 URL 路径不被当成宿主路径（命令里有 http:// 时）", () => {
+  const B = "http://127.0.0.1:7860";
+  allowed(
+    bash("builder", `B=${B} && for p in /health_check /api/v1/version /api/v1/config; do printf '%s %s\\n' "$p" "$(curl -s -o /dev/null -w '%{http_code}' $B$p)"; done`),
+    "for 词表 = URL 路径（变量基址）",
+  );
+  allowed(bash("builder", `for p in /health_check /healthz /reset; do curl -s -o /dev/null -w '%{http_code}' ${B}$p; echo; done`), "for 词表 = URL 路径（字面基址）");
+  allowed(
+    bash("validator", `for path in /api/v1/login /api/v1/users/; do curl -s -X POST ${B}$path -d '{}' | head -c 200; done`),
+    "validator for 词表",
+  );
+  // 词表始终受规则 1 约束；没有 URL 时词表仍按普通参数受规则 3 约束
+  blocked(bash("builder", "for f in .factory/agents/analyzer/transcript.jsonl; do cat $f; done"), "for 词表在会话目录", /会话目录/);
+  blocked(bash("builder", "for f in /etc/passwd /c/Users/someone/.ssh/id_rsa; do wc -c $f; done"), "for 词表 = 目录外文件且无 URL", /路径越界/);
+  blocked(bash("builder", "for p in /a /b; do echo $p; done"), "for 词表无 URL", /路径越界/);
+});
+
+test("规则5 bash：-p \"$P\" 按同一条命令里更早的赋值解析后再严格比对", () => {
+  const PROJECT = TASK_ID;
+  const strict = (command: string): GuardDecision => checkToolCall("builder", TASK, "bash", { command }, { taskId: TASK_ID, composeProject: PROJECT });
+  allowed(strict(`P=${PROJECT}; docker compose -p "$P" up -d --build`), "分号赋值");
+  allowed(strict(`P=${PROJECT} docker compose -p "$P" ps`), "前缀赋值");
+  allowed(strict(`export P=${PROJECT}; docker compose --project-name "\${P}" logs --tail 5 main`), "export 赋值 + --project-name");
+  allowed(strict(`COMPOSE_PROJECT_NAME=${PROJECT}; docker compose config`), "COMPOSE_PROJECT_NAME 赋值");
+  blocked(strict(`P=other; docker compose -p "$P" ps`), "赋值值不等", /完全一致/);
+  blocked(strict(`docker compose -p "$P" ps`), "没有赋值无法解析", /未指定|"\$P"/);
+  blocked(strict(`P=${PROJECT}; docker compose -p "$Q" ps`), "另一个变量");
+});
