@@ -69,10 +69,11 @@ export interface GuardBlockInfo {
 const RM_RF_FLAGS = String.raw`(-[a-zA-Z]*r[a-zA-Z]*f[a-zA-Z]*|-[a-zA-Z]*f[a-zA-Z]*r[a-zA-Z]*)`;
 
 export const DANGEROUS_COMMAND_PATTERNS: ReadonlyArray<readonly [RegExp, string]> = [
-  // 影响全部容器的 docker 命令
-  [/\bdocker\s+rm\s+.*\$\(\s*docker\s+(container\s+)?(ps|ls)/i, "批量删除容器 docker rm $(docker ps ...)"],
-  [/\bdocker\s+stop\s+.*\$\(\s*docker\s+(container\s+)?(ps|ls)/i, "批量停止容器 docker stop $(docker ps ...)"],
-  [/\bdocker\s+kill\s+.*\$\(\s*docker\s+(container\s+)?(ps|ls)/i, "批量杀死容器 docker kill $(docker ps ...)"],
+  // 影响全部容器的 docker 命令（`$(docker ps …)` 必须与 docker rm/stop/kill 同在一段命令里：
+  // `docker stop <单个容器名>; …; echo "$(docker ps -q | wc -l)"` 是只停一个容器再统计，不是批量操作）
+  [/\bdocker\s+rm\s+[^;&|\n]*\$\(\s*docker\s+(container\s+)?(ps|ls)/i, "批量删除容器 docker rm $(docker ps ...)"],
+  [/\bdocker\s+stop\s+[^;&|\n]*\$\(\s*docker\s+(container\s+)?(ps|ls)/i, "批量停止容器 docker stop $(docker ps ...)"],
+  [/\bdocker\s+kill\s+[^;&|\n]*\$\(\s*docker\s+(container\s+)?(ps|ls)/i, "批量杀死容器 docker kill $(docker ps ...)"],
 
   // 危险系统命令（只匹配真正危险的模式：rm -rf /app/xxx 是允许的，只有 rm -rf / 或 /* 被拦截）
   [new RegExp(String.raw`\brm\s+${RM_RF_FLAGS}\s+/\s*$`, "i"), "删除根文件系统 rm -rf /"],

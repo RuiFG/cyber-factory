@@ -284,10 +284,22 @@ test("规则4 危险命令：放行普通命令", () => {
     "echo 'rm -rf /'",
     "grep -r 'docker system prune' docs",
     "ls -la",
+    // 回归（校准批次 CVE-2024-36399）：只停一个门禁遗留的一次性容器，后面的 $(docker ps …) 属于另一段命令——此前被 .* 跨段误判为批量停止并 terminate 会话
+    `docker stop ${TASK_ID}-target-app-run-658c9c1f371e 2>&1; docker compose -p ${TASK_ID} down --remove-orphans 2>&1 | tail -5; echo "containers: $(docker ps -a --filter label=com.docker.compose.project=${TASK_ID} -q | wc -l)"`,
+    `docker stop ${TASK_ID}-target-app-run-658c9c1f371e && echo done`,
+    `docker rm ${TASK_ID}-main-1; docker ps -a`,
   ]) {
     const d = bash("validator", cmd);
     allowed(d, cmd);
     assert.equal(d.terminate, undefined, `${cmd} 不应 terminate`);
+  }
+  // 跨段不再误判，但同一段内的批量操作仍然拦截
+  for (const cmd of [
+    "docker stop $(docker ps -q) 2>&1; echo done",
+    "docker rm -f $(docker ps -aq) && docker ps -a",
+    "echo a; docker kill $(docker container ls -q)",
+  ]) {
+    assert.ok(dangerousCommandReason(cmd), `${cmd} 仍应判为危险命令`);
   }
 });
 
