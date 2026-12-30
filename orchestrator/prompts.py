@@ -13,7 +13,9 @@ from typing import Any
 from .models import AgentType, StageDef, TaskStateData
 
 RESULT_INSTRUCTIONS = (
-    "每轮结束前，把结果写到 .factory/agents/{agent}/{agent}-res.xml，格式：\n"
+    "每轮回复的最后必须以下面的 <result> 块收尾（直接写在回复正文里，不要用工具写文件）：worker 会提取该块并写入 "
+    ".factory/agents/{agent}/{agent}-res.xml，编排器只读这个文件。.factory/agents/ 由 worker 维护，guard 禁止 agent 读写，"
+    "不要尝试自己创建或写入 {agent}-res.xml。格式：\n"
     "<result><status>continue|pause|error</status><message><![CDATA[...]]></message>"
     "{pause_extra}</result>\n"
     "- continue：本阶段产物已完成；\n"
@@ -141,7 +143,7 @@ def rung_prompt(stage: StageDef, task_dir: Path, rung: str, design: dict[str, An
 
 
 def retry_prompt(agent: AgentType, reason: str) -> str:
-    return f"上一轮未完成（{reason}）。请检查工作目录中的已有产物，修复问题后继续；完成后按约定写出 {agent.value}-res.xml。"
+    return f"上一轮未完成（{reason}）。请检查工作目录中的已有产物，修复问题后继续；完成后在回复最后以 <result> 块收尾（不要自己写 {agent.value}-res.xml）。"
 
 
 def error_retry_prompt(agent: AgentType, message: str) -> str:

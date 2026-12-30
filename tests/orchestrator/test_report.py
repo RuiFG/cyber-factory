@@ -126,3 +126,36 @@ def test_cli_exit_code_ignores_skipped(tmp_path: Path):
     # fake-workers 演示下 host_prereq 通过；此处验证 CLI 退出码不受 skipped 逻辑影响（skipped 不计入失败）
     code = main(["--cve", "CVE-2025-3248", "--config", str(cfg_path), "--fake-workers", "--no-docker-cleanup"])
     assert code == 0
+
+
+def test_cli_real_run_builds_worker_factory_and_keeps_docker_mode_override(tmp_path: Path, monkeypatch):
+    """不带 --fake-workers / --dry-run 的真实运行必须创建 PiWorkerFactory（否则编排器静默退化为 dry-run），
+    且 --docker-mode 的覆盖在 _run() 重新加载配置后仍然生效。"""
+    import orchestrator.async_orchestrator as ao
+    from orchestrator.pi_runner import PiWorkerFactory
+
+    captured: dict = {}
+
+    async def fake_run(self, inputs, *, resume=False, gates_only=False):
+        captured["dry_run"] = self.dry_run
+        captured["factory"] = self.worker_factory
+        captured["docker_mode"] = self.config.docker_mode
+        captured["hybrid"] = self.hybrid
+        return []
+
+    monkeypatch.setattr(ao.AsyncOrchestrator, "run", fake_run)
+    repo = tmp_path / "repo"
+    (repo / "original_cves_md").mkdir(parents=True)
+    (repo / "original_cves_md" / "CVE-2025-3248.md").write_text("# CVE-2025-3248\n\nx\n", encoding="utf-8")
+    cfg_path = repo / "config.yaml"
+    cfg_path.write_text(yaml.safe_dump({**_paths(repo), "docker": {"mode": "hybrid-dind"}}), encoding="utf-8")
+
+    assert main(["--cve", "CVE-2025-3248", "--config", str(cfg_path), "--docker-mode", "host", "--no-docker-cleanup"]) == 0
+    assert captured["dry_run"] is False
+    assert isinstance(captured["factory"], PiWorkerFactory)
+    assert captured["docker_mode"] == "host" and captured["hybrid"] is False
+
+    # 显式 --dry-run 仍为 dry-run（不启动 worker）
+    captured.clear()
+    assert main(["--cve", "CVE-2025-3248", "--config", str(cfg_path), "--docker-mode", "host", "--dry-run"]) == 0
+    assert captured["dry_run"] is True and captured["docker_mode"] == "host"
