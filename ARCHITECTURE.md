@@ -615,10 +615,11 @@ Python ──spawn──▶ node runner/agent_worker.ts --agent validator --task
 Python ──▶ {"type":"prompt","text":"..."}                 # 可多次发送，同一会话；运行中到达的 prompt 会排队
 Python ──▶ {"type":"abort"} / {"type":"shutdown"}         # 中止当前轮次 / 结束进程（退出码 0）；stdin 关闭等价于 shutdown
 Worker ──▶ {"type":"ready","agent":"...","pid":123,"model":"provider/model","tools":[...]}
-Worker ──▶ {"type":"event","kind":"tool_call"|"tool_result"|"text_delta"|"agent_settled"|"usage"|"guard_block"|"guard_terminate", ...}
+Worker ──▶ {"type":"event","kind":"tool_call"|"tool_result"|"text_delta"|"thinking"|"agent_settled"|"usage"|"guard_block"|"guard_terminate", ...}
 Worker ──▶ {"type":"log","level":"info|warn|error","message":"..."}
-Worker ──▶ {"type":"settled","status":"continue|pause|error","res_xml":"<path>","last_text":"...",
-                     "usage":{...},"turn_usage":{...},"turn":1,"aborted":false,"target_file":"(pause 时)"}   # 每轮结束
+Worker ──▶ {"type":"settled","status":"continue|pause|error|stalled","res_xml":"<path>","last_text":"...",
+                     "usage":{...},"turn_usage":{...},"turn":1,"aborted":false,"target_file":"(pause 时)",
+                     "error":"no progress for N s（仅 status=stalled 时，此时 aborted=true）"}   # 每轮结束
 ```
 
 一行一个 JSON（UTF-8，`\n` 结尾）；stdout **只有**协议消息，人类可读日志走 stderr。退出码：`0` 正常；`2` 协议错误（非法 JSON、未知 `type`、`prompt` 缺少 `text`）；`3` 配置错误（参数、config、提示词文件、模型或凭据）。
@@ -663,7 +664,7 @@ await session.prompt(text);
 
 transcript 落盘：每条 `user` / `assistant` / `toolResult` 消息一行追加到 `.factory/agents/<agent>/transcript.jsonl`（含 `toolCalls`、`usage`、`stopReason`、`turn`），对应上游的 `.logs/`；每轮结束把提取出的 `<result>` 规范化后重写为 `<agent>-res.xml`。用量字段 `usage` / `turn_usage` / `usage_total` 为 `{input, output, cacheRead, cacheWrite, total, cost}`，编排器优先累计 `turn_usage`。
 
-`--config` 文件由编排器写出（`.factory/agents/<agent>/worker-config.json`），只含非机密字段：`provider` / `model` / `thinking` / `prompts_dir`（绝对路径）/ `task_id` / `proxy?` / `web_search_url?` / `allowed_outside_paths`。Node ≥ 22.18 可直接运行 `.ts`；更旧的版本需要 `--import tsx`，由编排器 `runner.command` 模板的 `{node_flags}` 占位符实现（Node < 22.18 时展开为 `--import tsx` 两个参数，否则去掉；混合形态下容器内 Node ≥ 22.18，不需要它）。`@earendil-works/pi-coding-agent` 1.12.0 本身要求 Node ≥ 22.19。
+`--config` 文件由编排器写出（`.factory/agents/<agent>/worker-config.json`；混合形态另写容器路径副本 `worker-config.dind.json`），只含非机密字段：`provider` / `model` / `thinking` / `prompts_dir`（绝对路径）/ `task_id` / `compose_project` / `proxy?` / `web_search_url?` / `allowed_outside_paths` / `bash_default_timeout_sec?` / `stall_timeout_sec`。worker 启动后立即输出一次 `ready`（在监听 stdin 之前）；`PiWorker.start()` 收到 `ready` 后才返回，未收到 `ready` 前退出或超过 `runner.ready_timeout_sec`（缺省 60 s）即清理并报错。Node ≥ 22.18 可直接运行 `.ts`；更旧的版本需要 `--import tsx`，由编排器 `runner.command` 模板的 `{node_flags}` 占位符实现（Node < 22.18 时展开为 `--import tsx` 两个参数，否则去掉；混合形态下容器内 Node ≥ 22.18，不需要它）。`@earendil-works/pi-coding-agent` 1.12.0 本身要求 Node ≥ 22.19。
 
 ### 9.3 `runner/factory_guard.ts`：权限在代码层强制
 
@@ -699,9 +700,17 @@ transcript 落盘：每条 `user` / `assistant` / `toolResult` 消息一行追�
 - **阶段顺序**：Stage 5 先检查，失败时启动 Validator。可选的 Stage 6 先生成变体再验收。Stage 7 由 Judger 提供评审记录，相关检查通过后由 Packager 打包，最终验收通过后进入 `done`。
 - **compose 项目名**：全仓库唯一实现是 `gates.common.docker_project_name(docker.compose_project_prefix, task_id)`——`compose_project_prefix + task_id`，统一小写、`[^a-z0-9_-]` 替换为 `-`、首字符为数字时补 `cf-`、最长 120 字符（Stage 2 之前 `task_id` 是 CVE 编号，如 `cf-cve-2025-3248`；之后如 `cf-89-quill--base--s20260101`，task_id 已以前缀开头时不再重复添加）。发给 Builder / Validator / Hardener 的**每一轮** prompt 都以这个项目名开头；门禁（`TaskContext.project`）、编排器清理与 runner guard（要求 builder / validator / hardener 的 `docker compose -p` 与 `worker-config.json` 里的 `compose_project` 完全相等）三处一致。compose 的启动 / profile / 容器内执行归 `gates` 包，编排器只在题目结束时清理（`--profile "*" down --remove-orphans -v`）。`--profile vault` 只在证据等级为 A 且 compose 已声明时启用，`--profile edge` 只在 `target_host == edge` 且已声明时启用；`vuln` 与 `fixed` 互斥。
 - **并发与限流**：`max_concurrent_tasks` 全局；`agents.limits.<agent>` 每类信号量（Builder 限 Docker 资源，本机 20 核 / 16 GB 建议 `builder: 3`、`validator: 4`）；需要容器的门禁子进程共用 `builder + validator` 的槽位。
-- **超时**：`agents.timeouts.<agent>` 秒；到时向 worker 发 `abort`（本轮作废并输出 `aborted=true` 的 `settled`），等待 `orchestrator.abort_grace_sec`（缺省 10 秒）后仍无 `settled` 则 `kill`；记为一次失败。worker 报告 `guard_terminate`（危险命令）时本轮同样作废并计一次失败。
+- **超时**：
+  - **会话总时长兜底**：`agents.timeouts.<agent>` 秒；到时向 worker 发 `abort`（本轮作废并输出 `aborted=true` 的 `settled`），等待 `orchestrator.abort_grace_sec`（缺省 10 秒）后仍无 `settled` 则 `kill`；记为一次失败（`timed_out=true`，走 `retry_prompt`）。
+  - **无进展超时（`runner.stall_timeout_sec`，缺省 300 s，`<= 0` 关闭）**：runner 在每轮 `prompt` 内维护最近进展时间——收到 `text_delta`、`thinking`、`tool_call`、`tool_result`、assistant `message`（含 `usage`）即刷新；**有工具在执行期间（存在未返回结果的 `tool_call`）不启用无进展计时**，长命令由工具自身 timeout 约束。超时即调用 `session.abort()` 并输出 `status="stalled"`、`aborted=true`、`error="no progress for N s"` 的 `settled`（不带 `protocol_error`）。
+  - **bash 工具缺省超时（`runner.bash_default_timeout_sec`，runner 侧缺省 900 s，`<= 0` 关闭）**：`factory_guard` 在模型未给合法 `timeout` 参数时就地为 bash 工具调用补上缺省值，避免落入 REPL / 等 stdin 的命令无超时挂起；模型显式给出的 `timeout` 不动。
+  - worker 报告 `guard_terminate`（危险命令）时本轮作废并计一次失败。
 - **反馈路由**：解析 `<agent>-res.xml`；`pause` 时按 `ownership.json` 找到 `target_file` 的创建者（查不到时按静态规则兜底：`instruction.md` → designer，`solution/`、`tests/` → generator，`environment/` → builder，`research/` → analyzer），向其常驻 worker 发送新 prompt；创建者 `continue` 后再向暂停者发送"已修复，请继续"。`max_feedback_depth = 3`。门禁失败时按结果 JSON 的 `owner_hint` + `ownership.json` 决定去向，属于其它 agent 的文件先路由给创建者。
-- **重试口径**：失败（门禁未过 / `error` / 超时 / `guard_terminate`）计一次重试；`orchestrator.max_retries` 是**首次尝试之外**的重试次数，即同一阶段最多尝试 `max_retries + 1` 次，仍失败则 `failed(stage, reason)`。Stage 5 的四项门禁全部通过时不启动 Validator，也不消耗重试。
+- **重试口径**：失败（门禁未过 / `error` / 超时 / `guard_terminate`）计一次重试；`orchestrator.max_retries` 是**首次尝试之外**的重试次数，即同一阶段最多尝试 `max_retries + 1` 次，仍失败则 `failed(stage, reason)`。结果块协议格式错误单独计入 `protocol_errors`（上限 `orchestrator.max_protocol_errors`，缺省 2），不消耗 `max_retries`。Stage 5 的四项门禁全部通过时不启动 Validator，也不消耗重试。
+- **基础设施错误的恢复语义（`stalled` 与 `crashed` 共用路径）**：
+  - **识别范围**：`settled.status == "stalled"`（runner 无进展超时），以及 `settled.status == "crashed"` 或 `settled.error` 含 `Connection lost` / `worker stdout closed` 的进程 / 连接中断。`PiWorker` 侧另在 `prompt()` 入口检测进程已退出、stdout EOF、`stdin` 正在关闭或未 ready——即使 `self.alive` 因事件循环尚未回收退出码而滞后为真，也会先完整 `shutdown()` 旧实例（发送 `shutdown` 或必要时 `kill`、唤醒遗留 pending future、取消并等待 reader / stderr 任务结束、关闭子进程 transport），再 `start()` 新进程并等到 `ready` 后才发送 prompt。stdin 发送遇 `ConnectionResetError` / `BrokenPipeError` 时本轮立即返回 `crashed`（标记 `_broken`，不往死管道继续写）。
+  - **编排器处理**：`_agent_stage`、`_deliver_feedback`（创建者反馈轮，重试计在被反馈的创建者头上）、`_final_stage`（Judger）都走同一套 `_infra_recovery`：① 计入该 agent 的 `retries`（超过 `max_retries` 终止为 `failed(stage, …)`）；② `crashed` / 连接错误先 `shutdown()` 旧 worker 释放会话与进程句柄；③ 统一 `await asyncio.sleep(orchestrator.crash_backoff_sec)`（**缺省 3 秒**，`<= 0` 关闭；因此同一阶段任意相邻两次基础设施错误之间必有退避，不会在同一秒内连发 prompt 烧光重试）；④ `crashed` 在退避后 `start()` 重启 worker；⑤ 发送续跑提示——`crashed` 用 `crash_retry_prompt`（"上一轮因 worker 进程中断，工作目录中已完成的产物仍然有效，请从中断处继续"），`stalled` 用 `stall_retry_prompt`（"上一轮因模型无响应而中断，工作目录中的已完成产物仍然有效，请从中断处继续"）。
+  - **不计门禁失败**：基础设施重试分支在进入 `_parse_result` / `_run_gates` 之前即 `continue`，因此不运行当前阶段门禁、不写 `gate_results` 失败记录，也不增加 `protocol_errors`。宿主、`hybrid-dind`、`dind` 三种形态共用同一份 `PiWorker` 与状态机逻辑（`worker-config.dind.json` 同样携带 `stall_timeout_sec`）。
 - **可恢复（M4）**：重启后 `--resume` 从 `.factory/state.json` 恢复；每个阶段通过后把工作目录关键文件的内容哈希记入 `stage_fingerprint`，再次运行某门禁前先算指纹，文件未变则复用已通过的结果，失败 / 无法判定的结果总是重跑。§9.2 的会话保存在内存中，进程重启后重新创建会话，首条消息附上"上次未通过的门禁摘要"。
 - **报告**：`logs/orchestrator_<ts>.{log,md}`，每题一行：状态、各门禁首次通过时间、重试次数、token 用量、耗时；另有按 agent 的成本统计与 transcript 路径。`--export-transcripts <dir>` 把每题 `.factory/agents/<agent>/transcript.jsonl` 复制为 `<dir>/<task_id>/<agent>.jsonl` 并生成 `index.md`；存在 `skipped` 的题时批次结束写入 `logs/<batch>/skipped.json`。
 - **入口与演示**：CLI 见 `docs/ORCHESTRATOR.md` §6（`--cve` / `--batch` / `--phase1` / `--phase2` / `--gates-only` / `--dry-run` / `--list` / `--resume` / `--fake-workers` / `--real-gates` / `--docker-mode` / `--down-dev-env` / `--export-transcripts`）。`--fake-workers` 用 `orchestrator/demo.py` 的 `FakeWorker` + `FakeGateRunner` 不调用模型、不依赖 Docker 地走完整条流水线到 `done`；`--fake-workers --real-gates` 则让门禁走真实的 `python -m gates.run` 子进程（假 agent 渲染仓库原始模板并写一个最小被测服务，动态门禁需要 Docker），是「编排器 → 门禁子进程 → 结果读取 → 状态推进」链路的端到端演示。`--docker-mode` 覆盖 `config.yaml` 的 `docker.mode`（§11）。
@@ -804,6 +813,11 @@ gates:
   | `orchestrator.batch_id` | `CAL-YYYY-MM` | 批次号，决定 `dist/<batch>/` 与 `logs/<batch>/` |
   | `orchestrator.gate_timeout_sec` | `1800` | 单个门禁子进程的超时 |
   | `orchestrator.abort_grace_sec` | `10` | 超时 `abort` 后等待 `settled` 的秒数，之后 `kill` |
+  | `orchestrator.crash_backoff_sec` | `3` | `stalled` / `crashed` 等基础设施错误重试前的退避秒数（`<= 0` 关闭），保证连续基础设施错误不重发在同一秒（§10） |
+  | `orchestrator.max_protocol_errors` | `2` | 每个 agent 可容忍的结果块协议格式错误次数，不计入 `max_retries`；超过判 `failed` |
+  | `runner.stall_timeout_sec` | `300` | runner 无进展超时秒数（写入 `worker-config*.json`；`<= 0` 关闭），超时输出 `settled.status="stalled"`（§9.2、§10） |
+  | `runner.bash_default_timeout_sec` | `900`（runner 缺省） | agent 的 bash 工具未指定 `timeout` 时由 guard 注入的缺省超时秒数；配置为正数时写入 `worker-config*.json` 的 `bash_default_timeout_sec`，`<= 0` 关闭 |
+  | `runner.ready_timeout_sec` | `60` | `PiWorker.start()` 等待子进程发出 `ready` 的上限秒数，超时或提前退出即清理并报错 |
   | `runner.command` | `["node", "{node_flags}", "{script}", "--agent", "{agent}", "--task-dir", "{task_dir}", "--config", "{config}"]` | worker 启动命令模板。`{node_flags}` 在 Node < 22.18 时展开为 `--import tsx` 两个参数，否则去掉（不留空参数）；自定义模板没有 `{node_flags}` 时编排器仍会为旧版 Node 在脚本路径前补上 |
   | `runner.script` | `runner/agent_worker.ts` | worker 脚本（相对仓库根） |
   | `runner.python` | `sys.executable` | 门禁子进程使用的解释器 |
@@ -931,7 +945,16 @@ gates:
 | pi SDK 会话构造 | 示意代码 | 按 1.12.0 的实际 API：`ModelRuntime.create({authPath, modelsPath})` + `setRuntimeApiKey`、`SettingsManager.inMemory()`、`DefaultResourceLoader` 关闭六类用户级资源、`createAgentSession` 需传入同一个 `modelRuntime`、`session.bindExtensions({mode: "rpc"})` | §9.2、`runner/session_factory.ts` |
 | guard 规则 | 6 条 | 工具白名单、危险命令、宿主包管理器、Docker 作用域（项目名需包含 `task_id`，大小写不敏感）、无 Docker 权限、文件工具与 bash 两套路径规则；bash 路径规则是启发式的，已知绕过方式见 `docs/RUNNER.md` §3 | §9.3、`runner/factory_guard.ts` |
 | 模型凭据 | 未规定传递方式 | 只经子进程环境变量 `CYBER_FACTORY_API_KEY` 传递，`worker-config*.json` 不含密钥，worker 加载后从自身环境删除；混合形态下经 `docker compose exec -e CYBER_FACTORY_API_KEY`（不带值）透传进容器，取值顺序 `models.api_key` > 环境变量 > 宿主 `models.json` 的 `apiKey` | §9.4、§11、`orchestrator/pi_runner.py`、`orchestrator/dind.py` |
-| 重试口径 | `max_retries` | 首次尝试之外的重试次数（同一阶段最多 `max_retries + 1` 次尝试） | §10、`orchestrator/async_orchestrator.py` |
-| 配置键 | §12 的键 | 另有扩展键：`orchestrator.batch_id` / `gate_timeout_sec` / `abort_grace_sec`、`runner.command`（含 `{node_flags}`）/ `script` / `python` / `web_search_url`、`models.api_key`、`docker.dind.*`（方案 C 封装层）、`gates.*` 若干；`allowed_outside_paths` 是 `worker-config.json` 字段 | §12、`orchestrator/config.py` |
+| 重试口径 | `max_retries` | 首次尝试之外的重试次数（同一阶段最多 `max_retries + 1` 次尝试）；协议格式错误单独计 `protocol_errors`；`stalled` 与 `crashed`（含 Connection lost / stdout closed）走基础设施恢复（worker 重启 + `crash_backoff_sec` 退避 + 续跑提示），计入 `retries` 但不运行门禁、不计门禁失败 | §10、`orchestrator/async_orchestrator.py`、`orchestrator/pi_runner.py` |
+| 配置键 | §12 的键 | 另有扩展键：`orchestrator.batch_id` / `gate_timeout_sec` / `abort_grace_sec` / `crash_backoff_sec` / `max_protocol_errors`、`runner.command`（含 `{node_flags}`）/ `script` / `python` / `web_search_url` / `stall_timeout_sec` / `bash_default_timeout_sec` / `ready_timeout_sec`、`models.api_key`、`docker.dind.*`（方案 C 封装层）、`docker.cleanup_images` / `cleanup_volumes`、`gates.*` 若干；`allowed_outside_paths` 是 `worker-config.json` 字段 | §12、`orchestrator/config.py` |
 | 运行环境 | 方案 C 混合 DinD（设计） | 已实现：`docker.mode` 三种形态（`host` / `hybrid-dind` 缺省 / `dind`），编排器进入 Stage 4 前自动 `up -d` dev-env 并等待 healthy，Builder / Validator / Hardener 的 worker 与 Docker 门禁在 `factory-dind` 内执行（`/opt/runner` + `sync-runner.sh`、`/opt/cf-pi/models.json`），`--docker-mode` / `--down-dev-env` 控制 | §11、`orchestrator/dind.py`、`dev-env/README.md` |
 | Python 版本 | `>= 3.11` | integration 工作包已把 `gates/check_exploit_ready.py` 的 f-string 改为 3.11 兼容写法，全仓库测试可在 `python:3.11-slim` 容器内运行；dev-env 镜像仍用 Python 3.13 基底（与宿主一致） | `pyproject.toml`、`gates/check_exploit_ready.py`、`dev-env/Dockerfile` |
+
+### 校准批次实测要点（2026-12-30，4 道 Web 类 CVE）
+
+在完成 1 道 RCE 试跑（CVE-2025-3248，Langflow，到达 `done`）之后，用 4 道不同类别的真实 Web CVE 跑了首个校准批次（WeGIA `CVE-2025-46828` SQLi、Kanboard `CVE-2024-36399` 越权、Vite `CVE-2025-30208` 路径遍历、memos `CVE-2024-29029` SSRF），详细证据见 [`docs/pilot/CALIBRATION_REPORT.md`](docs/pilot/CALIBRATION_REPORT.md)，选型见 [`docs/pilot/CALIBRATION_BATCH_PLAN.md`](docs/pilot/CALIBRATION_BATCH_PLAN.md)。要点如下：
+
+- **并发上限与排队**：本机为 20 核 / 16 GB（可用内存约 15.9 GB），批次用 `max_concurrent_tasks=2`、`max_retries=3`、`docker.mode=host`、`magpie/glm-5.4`。先跑 memos 与 Kanboard；Vite 与 WeGIA 分别排队约 **184.8 / 186.5 分钟**才进入 Intake（Vite 实际 Stage 1 只用 23.9 min、WeGIA 21.2 min，不能拿批次全局起点算 Stage 1 用时）。两题并发已让长轮次与门禁大量重叠；在 16 GB 宿主上继续抬高 `max_concurrent_tasks` 会进一步放大 Docker 构建与内存压力。
+- **各阶段通过率与 Stage 4 瓶颈**：Stage 1 `check_research`、Stage 2 `check_design`（新题面泄露门禁 `leak_guard_vuln_params` / `vuln_params_not_in_draft` 4/4 首过）、Stage 3 `check_generated` **最终都是 4/4 通过**，但严格零重试通过率只有 S1 75%、S2 25%、S3 25%（失败原因主要是提示词写法与门禁解析不一致，已在批次修复中收敛）。真正的瓶颈在 **Stage 4（Builder / `check_env_ready`）**：只有 Kanboard 到达 `built`（且 `check_env_ready` 首次跑满 1800s 门禁超时、第 2 次才过），通过率在 Stage 4 跌到 **1/4（25%）**，到 `done` 为 **0/4**。Kanboard 在 Stage 5 通过了 `check_exploit_ready`（oracle 3/3=1、noop=0）、`check_fixed_negative` 与 `check_no_bypass`，卡在 `check_evidence_live` 的 `canary_disabled_oracle_fails` 无法判定（`exit=2`：CANARY 置空时种子脚本退出 1 导致环境未启动，并非无 canary 也能得分）。
+- **成本与超时结构**：批次账面费用（`state.json.usage`）合计 **$29.9120**，transcript 实时费用 **$31.2745**（差额 $1.3625 为被外部杀进程打断、未 `settled` 而未入账的轮次）。全批 8 次会话总时长超时（1200s designer / 1800s generator、builder）的轮次费用合计 **$9.8968**（占账面费用 **33.1%**），其中 6 次是在最后一次工具正常返回后仅 3.8–207.8s 即被整轮预算切断——长 agentic 轮次在单会话里持续 25–30 min 做几十到上百次工具调用，很容易顶到 `agents.timeouts` 上限。这直接促成了 `runner.stall_timeout_sec`（默认 300s 无进展超时、工具执行期间不计时）与 bash 缺省超时 900s 的引入。
+- **最终失败的直接机制（已修复）**：本批外部 $10/题预算红线由脚本 `kill_task.py` 以 `taskkill /F /T` 强杀 worker 实现（编排器自身没有内建成本上限），外加批次结束时的人工终止，导致 worker 进程在轮次中途被杀（stdout EOF / `Connection lost`）；当时编排器在死管道上 **1 秒内连续重发 prompt**，瞬间烧光剩余 `max_retries`，表现为 `failed(built): builder 发送 prompt 失败: Connection lost` 与 `failed(validated): validator worker stdout closed`（均非模型服务卡死）。修复后由 §10「基础设施错误的恢复语义」处理：死管道检测 + 完整 `shutdown()`/`start()` 到 `ready` + `orchestrator.crash_backoff_sec` 退避 + 续跑提示，且计入 `retries` 而不计门禁失败。内建的优雅预算控制、零泄露门禁扫描范围收敛仍是后续工作。

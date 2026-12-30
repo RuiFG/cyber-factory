@@ -15,10 +15,22 @@
 - 结果 XML 接受中文状态词；协议格式错误单独计数（`orchestrator.max_protocol_errors`），不占用门禁重试次数。
 - `usage.<agent>.duration_sec` 正确累计；guard 放行 `df` / `du` / `ls` 与含 URL 的 `for` 词表。
 - Judger 评审中的否定结论（如"bypass_risk：无"）不再记为风险；模板 `check.py` 对异步采集的服务端证据做有界等待。
+- 校准批次暴露的 bash 缺省超时问题：bash 工具未指定 `timeout` 时由 `factory_guard` 注入缺省超时（`runner.bash_default_timeout_sec`，默认 900 s，`<= 0` 关闭），避免双 heredoc 落入 Windows `_pyrepl` 挂到整个会话超时。
+- 校准批次暴露的危险命令跨段误判：`docker rm/stop/kill $(docker ps …)` 正则不再用 `.*` 跨过 `;`、`|`、换行匹配另一命令段里的 `$(docker ps)`，避免误触发 `guard_terminate` 消耗重试。
+- 校准批次暴露的门禁子进程超时问题：`gates/common.py::run_cmd` 改用 `Popen` + 超时 `kill_tree()`（Windows `taskkill /F /T`、POSIX 进程组 kill）结束整棵进程树，不再因 `docker-compose.exe` 孙进程握着 stdout/stderr 管道而死等到 `gate_timeout_sec`；`check_env_ready` 的镜像内扫描显式带 `--entrypoint sh`（覆盖 Kanboard s6 等不执行命令参数的入口）。
+- B 级证据提示词与门禁一致性：A / B 级都必须建 `environment/evidence/`；写明种子 / 启动脚本在 `CANARY` 为空时必须照常启动（供 `check_evidence_live` 的禁用 canary 环境拉起），`/tmp` 临时文件用 bash heredoc 写而非 `write` 工具；Analyzer 提示词要求字面带出 `feasibility.class: <值>` 以匹配门禁解析。
+- 批次日志可观测性：`PiWorker` 日志前缀统一带 `<task_id>/<agent>`（`log_tag`），多题并发时启动、stderr、guard 拦截与超时日志可区分所属题目。
+- 无进展超时：新增 `runner.stall_timeout_sec`（缺省 300 s，`<= 0` 关闭），runner 在每轮中超过该时长没有模型进展事件（`text_delta`、`thinking`、`tool_call`、`tool_result`、`usage`）即中止本轮并输出 `settled.status="stalled"`（`aborted=true`，`error="no progress for N s"`；工具执行期间不触发，会话总时长超时仍作兜底）；编排器将其识别为基础设施错误重试，不运行门禁、不记为门禁失败。
+- 死连接重建与基础设施退避：`PiWorker` 不再只依赖滞后的 `alive`（进程退出 / stdout EOF / `ConnectionResetError` / `BrokenPipeError` / `stdout closed` 均触发完整 `shutdown()` 清理任务与 pending future → `start()` 并等到 `ready` 后才发 prompt）；编排器把 `stalled`、`crashed` 与错误含 `Connection lost` / `worker stdout closed` 的情况走同一套基础设施恢复路径（重启 worker、按 `orchestrator.crash_backoff_sec`（缺省 3 s）退避、发送"工作目录中已完成的产物仍然有效，请从中断处继续"提示、计入该 agent 重试但不计门禁失败），不再对已断开的管道在同一秒内连发 prompt 烧光重试。`start()` 也会等待收到 `ready` 才返回（`runner.ready_timeout_sec` 缺省 60 s）。
 
 ### 试跑
 
 - CVE-2025-3248（Langflow）端到端试跑到达 `done`：14 个门禁全部通过，累计约 6.3 美元、81 分钟。报告见 `docs/pilot/PILOT_REPORT.md`。
+
+### 校准
+
+- 4 道 Web 类校准题（WeGIA CVE-2025-46828 SQLi、Kanboard CVE-2024-36399 越权、Vite CVE-2025-30208 路径遍历、memos CVE-2024-29029 SSRF）在 `max_concurrent_tasks=2`、`max_retries=3`、`docker.mode=host`、`magpie/glm-5.4` 下运行：前 3 个阶段（`check_research` / `check_design` / `check_generated`）最终通过率均为 **4/4**，但 **0/4 到达 `done`**（Kanboard 到达 `built` 并在 Stage 5 通过 `check_exploit_ready` / `check_fixed_negative` / `check_no_bypass`，卡在 `check_evidence_live` 的 CANARY 置空环境启动失败与外部强杀）。
+- 账面费用（`state.json`）合计 $29.91，transcript 实时费用 $31.27；Stage 4 是主要瓶颈，批次内另受外部 $10/题看门狗强杀与批次人工终止影响而中断。报告及失败机制核对见 `docs/pilot/CALIBRATION_REPORT.md`，选型计划见 `docs/pilot/CALIBRATION_BATCH_PLAN.md`。累计已跑过 5 道真实 CVE（1 道 RCE 到 `done`）。
 
 ## [0.1.0] - 2026-12-30
 

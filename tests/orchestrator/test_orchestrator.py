@@ -994,3 +994,158 @@ async def test_judger_bypass_risk_template_negation_is_not_a_flag():
     assert judger_flags_bypass_risk("### D. bypass_risk：有（依据：/api/v1/logs 回放日志缓冲）\n") is True
     assert judger_flags_bypass_risk("D. bypass_risk：yes — canary 可经 /health_check 读到\n") is True
     assert judger_flags_bypass_risk("- 存在比漏洞更简单的拿分路径：首页公开了演示数据\n") is True
+
+
+# ---------------------------------------------------------------- 基础设施错误（crashed / stalled）共用恢复与退避
+
+CRASH_RESUME_TEXT = "上一轮因 worker 进程中断，工作目录中已完成的产物仍然有效，请从中断处继续"
+
+
+async def test_crashed_and_connection_lost_share_infra_recovery_without_gate_failure(config, cve_md):
+    """status=crashed 以及 error 含 Connection lost / worker stdout closed 都走基础设施路径：重启 worker、计 retries、不跑门禁。"""
+    calls = {"n": 0}
+
+    def flaky(w, text):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return {"status": "crashed", "error": "worker stdout closed"}
+        if calls["n"] == 2:
+            # status 甚至是 error，只要错误信息含 Connection lost 也按基础设施中断处理，不走 error_retry_prompt
+            return {"status": "error", "error": "发送 prompt 失败: Connection lost", "last_text": ""}
+        return "continue"
+
+    gates = FakeGateRunner()
+    orch = make_orchestrator(config, scripts={"builder": flaky}, gate_runner=gates)
+    result = await run_one(orch, cve_md)
+    assert result.ok, result.status
+    assert result.state.retries_for("builder") == 2
+    assert result.state.protocol_errors == {}
+    assert gates.calls_for("check_env_ready") == 1  # 只有最后 continue 的那轮跑了门禁
+    builder = workers_of(orch.worker_factory, "builder")[0]
+    assert len(builder.prompts) == 3
+    assert CRASH_RESUME_TEXT in builder.prompts[1] and "worker stdout closed" in builder.prompts[1]
+    assert CRASH_RESUME_TEXT in builder.prompts[2] and "Connection lost" in builder.prompts[2]
+    # 每次 crashed 都先 shutdown 旧实例、再 start（重启）后才发下一条 prompt
+    assert [e[0] for e in builder.lifecycle][:7] == [
+        "start", "prompt", "shutdown", "start", "prompt", "shutdown", "start",
+    ]
+
+
+async def test_crashed_exhausts_agent_retries_without_recording_gate_failure(config, cve_md):
+    config.data["orchestrator"]["max_retries"] = 1
+    gates = FakeGateRunner()
+    orch = make_orchestrator(config, scripts={"builder": {"status": "crashed", "error": "worker stdout closed"}}, gate_runner=gates)
+    result = await run_one(orch, cve_md)
+    assert not result.ok and result.state.state is TaskState.FAILED
+    assert result.state.retries_for("builder") == 2
+    builder = workers_of(orch.worker_factory, "builder")[0]
+    assert len(builder.prompts) == 2 and CRASH_RESUME_TEXT in builder.prompts[1]
+    assert result.state.termination is not None and result.state.termination.stage == "built"
+    assert "worker stdout closed" in result.state.termination.reason
+    assert gates.calls_for("check_env_ready") == 0
+    assert "check_env_ready" not in result.state.gate_results
+    assert result.state.protocol_errors == {}
+
+
+async def test_consecutive_stalled_and_crashed_infra_errors_have_backoff_and_do_not_exhaust_in_one_second(config, cve_md):
+    """连续两次基础设施错误（第一次 crashed、第二次 stalled）之间也必须经过 crash_backoff_sec 退避。"""
+    config.data["orchestrator"]["max_retries"] = 2
+    config.data["orchestrator"]["crash_backoff_sec"] = 1.05
+    orch = make_orchestrator(config, scripts={"builder": [{"status": "crashed", "error": "worker stdout closed"}, _stalled(300), "continue"]})
+    result = await run_one(orch, cve_md)
+    assert result.ok, result.status
+    assert result.state.retries_for("builder") == 2
+    builder = workers_of(orch.worker_factory, "builder")[0]
+    ts = [t for (kind, t, _text) in builder.lifecycle if kind == "prompt"]
+    assert len(ts) == 3
+    assert ts[1] - ts[0] >= 1.04 and ts[2] - ts[1] >= 1.04
+    assert int(ts[1]) - int(ts[0]) >= 1 and int(ts[2]) - int(ts[1]) >= 1  # 任意相邻两次 prompt 都不在同一秒
+    assert CRASH_RESUME_TEXT in builder.prompts[1]
+    assert "上一轮因模型无响应而中断" in builder.prompts[2]  # stalled 与 crashed 共用恢复路径但保留各自的续跑说明
+
+
+async def test_crash_backoff_sec_default_is_3(tmp_path: Path):
+    from orchestrator.config import load_config
+
+    cfg = load_config(None, repo_root=tmp_path)
+    assert cfg.crash_backoff_sec == 3.0
+
+
+@pytest.mark.asyncio
+async def test_orchestrator_with_real_pi_worker_recovers_from_midturn_kill_with_backoff(config, cve_md, tmp_path: Path):
+    """端到端（真子进程 + 真 PiWorker + AsyncOrchestrator）：Builder 首轮进程被 os._exit 杀掉，编排器退避并重启新进程发续跑提示。"""
+    import sys
+    import textwrap
+
+    from orchestrator.async_orchestrator import AsyncOrchestrator
+    from orchestrator.demo import demo_worker_factory
+    from orchestrator.pi_runner import PiWorker
+
+    log_file = tmp_path / "real_worker.jsonl"
+    script = tmp_path / "crash_builder.py"
+    script.write_text(
+        textwrap.dedent(
+            f"""
+            import json, os, sys, time
+            sys.stdin.reconfigure(encoding="utf-8", errors="replace")
+            sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+            LOG = {str(log_file)!r}
+
+            def log(kind, text=""):
+                with open(LOG, "a", encoding="utf-8") as fh:
+                    fh.write(json.dumps({{"kind": kind, "pid": os.getpid(), "ts": time.time(), "text": text}}) + "\\n")
+
+            log("start")
+            print(json.dumps({{"type": "ready", "agent": "builder", "pid": os.getpid(), "model": "fake", "tools": []}}), flush=True)
+            for line in sys.stdin:
+                if not line.strip():
+                    continue
+                msg = json.loads(line)
+                if msg.get("type") == "prompt":
+                    text = msg.get("text", "")
+                    log("prompt", text)
+                    if {CRASH_RESUME_TEXT!r} not in text:
+                        log("killed")
+                        os._exit(137)  # 轮次中途被外部杀掉：stdout EOF，不给收尾机会
+                    print(json.dumps({{"type": "settled", "status": "continue", "aborted": False, "last_text": "rebuilt ok", "turn": 1,
+                                      "turn_usage": {{"input": 4, "output": 2, "total": 6, "cost": 0.001}}}}), flush=True)
+                elif msg.get("type") == "shutdown":
+                    log("shutdown_received")
+                    break
+            """
+        ),
+        encoding="utf-8",
+    )
+
+    class MixedFactory:
+        """非 Builder 用 demo 假 agent（保证 Stage 1–3 与打包契约产物齐全），Builder 用真实 PiWorker 子进程。"""
+
+        def __init__(self):
+            self.demo = demo_worker_factory()
+
+        def create(self, agent, task_dir, state=None):
+            if agent is AgentType.BUILDER:
+                tid = (state.task_id if state is not None and state.task_id else "") or task_dir.name
+                w = PiWorker(config, agent, task_dir, task_id=tid)
+                w.command = [sys.executable, str(script)]
+                return w
+            return self.demo.create(agent, task_dir, state)
+
+    config.data["orchestrator"]["crash_backoff_sec"] = 0.6
+    config.data["orchestrator"]["max_retries"] = 2
+    config.data["runner"]["ready_timeout_sec"] = 10
+    gates = FakeGateRunner()
+    orch = AsyncOrchestrator(config, gate_runner=gates, worker_factory=MixedFactory(), clean_docker=False)
+    result = await run_one(orch, cve_md)
+    assert result.ok, result.status
+    assert result.state.retries_for("builder") == 1
+    assert gates.calls_for("check_env_ready") == 1  # crashed 轮未跑门禁，重建后 continue 跑了 1 次
+
+    entries = [json.loads(line) for line in log_file.read_text(encoding="utf-8").splitlines()]
+    prompts = [e for e in entries if e["kind"] == "prompt"]
+    dying = next(e for e in entries if e["kind"] == "killed")
+    assert len(prompts) == 2 and prompts[0]["pid"] != prompts[1]["pid"]
+    new_pid_prompts = [e for e in prompts if e["pid"] == prompts[1]["pid"]]
+    assert len(new_pid_prompts) == 1 and new_pid_prompts[0]["text"] == prompts[1]["text"]
+    assert CRASH_RESUME_TEXT in prompts[1]["text"]
+    assert prompts[1]["ts"] - dying["ts"] >= 0.6  # 从旧进程死亡到新进程收到续跑提示之间至少有 crash_backoff_sec

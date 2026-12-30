@@ -608,3 +608,39 @@ worker exited with code 0
 
 - 全部代码、测试、文档改动提交在当前分支 `klein/cf-calibration` 上；**未合并到 `main`、未 push**。
 - 按约束没有启动任何流水线会话，没有 `--resume` 续跑校准批次；唯一的真实模型调用就是上述一次 6.90s 的 judger 探测。
+
+---
+
+## 附录补充（后续任务）：死连接重建与基础设施退避修复（未启动任何流水线模型会话）
+
+在 `klein/cf-calibration` 上先执行 `git merge main`（fast-forward 到 `f10b84c`，含校准报告与无进展超时）后完成。针对上文 §5.4 与建议 1/2 指出的「死管道秒级重试雪崩」，本轮只做代码、测试与文档收尾，未启动任何流水线模型会话。
+
+### 设计
+
+- **`PiWorker`（`orchestrator/pi_runner.py`）不再依赖滞后的 `self.alive`**：
+  - 新增 `_pipe_broken()` 综合判断：进程 `returncode` 非空、stdout 已 EOF（`_read_stdout` 结束时置 `_stdout_closed` / `_broken`）、stdin 为 `None` 或 `is_closing()`、未 `ready`、显式 `_closed` / `_broken`（stdin 写入抛 `OSError` 时置位）。
+  - `prompt()` 入口发现管道/进程已坏时，调用 `start()`；`start()` 若看到已有 `self.proc` 会先**完整 `shutdown()`**（能发 `shutdown` 则等待退出，5s 不退则 `kill`；**无论进程是否已退出**都在 `finally` 里唤醒并清空 `_pending`、限时等待并在超时后取消 `reader`/`stderr` 任务且 `gather` 等取消完成、关闭子进程 transport），再 spawn 新进程。
+  - **`start()` 等待 `ready` 才返回**：监听 `_ready_event`，上限 `runner.ready_timeout_sec`（缺省 60s）；stdout 在 `ready` 前 EOF 会立即唤醒该事件并快速报错（不白等超时），超时或提前退出都会 `shutdown()` 清理后抛 `RuntimeError`。`_read_stdout` / `_read_stderr` 只处理 `self.proc is proc`（本代进程）的消息与状态清理，杜绝旧 reader 迟到回调污染新进程。
+  - `prompt()` 中 `_send` 捕获 `OSError`（含 `ConnectionResetError` / `BrokenPipeError` / `ConnectionError`）立即返回 `Settled(status="crashed", error=f"发送 prompt 失败: {exc}")`，关闭 stdin 并标记 `_broken`；下一轮 `prompt()` 必然先 `shutdown` + `start`。`prompt()` 结束 `finally` 里清理 `self._pending` 引用。
+- **编排器统一基础设施恢复路径 `_infra_recovery`（`orchestrator/async_orchestrator.py`）**：
+  - `_crash_reason()` 匹配 `status == "crashed"` 或 `error` 含 `Connection lost` / `worker stdout closed`；与 `stalled` 在 `_agent_stage`、`_deliver_feedback`（创建者反馈轮，计创建者自身重试）和 `_final_stage`（Judger）三处共用同一分支。
+  - 步骤：① 调 `_count_retry` 计入该 agent 的 `retries`（超过 `max_retries` 返回 `None` 由调用方判失败/返回未修复）；② `crashed` 先 `await worker.shutdown()`；③ 统一 `asyncio.sleep(crash_backoff_sec)`（新配置键 **`orchestrator.crash_backoff_sec`**，缺省 **3 秒**，`<= 0` 关闭），保证相邻两次基础设施错误（含 `crashed` 与 `stalled` 混合连续出现）之间必有退避；④ `crashed` 退避后 `await worker.start()` 重启；⑤ 发送对应续跑提示——`crashed` 用新 `crash_retry_prompt`（逐字含「**上一轮因 worker 进程中断，工作目录中已完成的产物仍然有效，请从中断处继续**」），`stalled` 用 `stall_retry_prompt`。两条分支都在 `_run_gates` 之前 `continue`，因此**计重试、不运行门禁、不计门禁失败、不动 `protocol_errors`**。原 `timeout` 会话总时长分支保留 `retry_prompt` 不变。宿主与混合形态共用这一状态机逻辑。
+
+### 测试（全部实跑通过）
+
+- `python -m pytest -q -m "not docker"`：**`412 passed, 14 deselected in 164.91s (0:02:44)`**（0 警告；较上一任务的 402 净增 **10** 个非 Docker 用例，Docker 用例 14 个未运行）。
+  新增 10 个用例覆盖：
+  - `PiWorker` 层（`test_pi_runner.py` 3 个）：真实子进程在轮次内 `os._exit(137)` 模拟外部强杀（本轮返回 `crashed`/`worker stdout closed` 时 `returncode` 仍为 None、`alive` 滞后为真），断言下一次 `prompt` 前严格按 `start` 内调 `shutdown`（任务与 pending 已清空）→ 新 PID 进程收到 `ready` → 才发下一条 prompt，且新进程只收到这一条消息；mock stdin `drain()` 抛 `ConnectionResetError("Connection lost")` 而 `returncode=None` 时返回 `crashed`、下一次 prompt 重建新进程并只把新提示发给新进程；子进程不发 `ready` 直接退出时 `start()` 快速失败并清理任务。
+  - 编排器层（`test_orchestrator.py` 5 个）：`crashed` 与 `error` 含 `Connection lost` 混合时计 `retries`、不计门禁失败/协议错误且 `lifecycle` 顺序为 `start→prompt→shutdown→start→prompt…`；`crashed` 耗尽重试时不运行 `check_env_ready` 也不写门禁失败记录；`crashed` 后紧接 `stalled`（混合基础设施错误）设 `crash_backoff_sec=1.05` 时三次 prompt 间隔均 `>=1.04s` 且相邻两次不落在同一整数秒；`crash_backoff_sec` 缺省为 `3.0`；**真子进程 Builder 被 `os._exit(137)` 杀掉 + 真 `PiWorker` + `AsyncOrchestrator`** 端到端验证：退避后重启新 PID 进程，新进程收到的第一条消息就是 crash 续跑提示，死亡到下一轮 prompt 的时间差 `>=0.6s`，题目最终到 `done`。
+  - 混合形态（`test_dind.py` 2 个）：容器 `exec` 内 worker 被杀导致 stdout EOF 后重建（`ensure_runner` 与 `start` 再次执行、先 `ready` 后发 prompt、旧 `shutdown` 在新 spawn 前完成）；`hybrid-dind` 编排器下 Builder `crashed`（含 `Connection lost`）走同一套 `shutdown + 0.25s 退避 + start + 续跑提示` 路径并到 `done`。
+- `cd runner && npm run typecheck && npm test`：`tsc --noEmit` 通过，`tests 102 / pass 102 / fail 0`。
+- `ruff check orchestrator tests/orchestrator`：`All checks passed!`。
+- 相对链接检查：对本轮修改的 Markdown 文档（`README.md`、`ARCHITECTURE.md`、`CHANGELOG.md`、`docs/README.md`、`docs/ORCHESTRATOR.md`、`docs/RUNNER.md` 及本报告）中的相对链接逐项解析路径检查，全部指向存在的文件/目录（详见提交前链接检查脚本输出）。
+
+### 文档改动摘要
+
+- `README.md`：「当前状态」与「已知限制」更新为累计 5 道真实 CVE（1 道 RCE 到 `done`；4 道校准题前 3 阶段 4/4 通过、0/4 到 `done`），链接 `docs/pilot/CALIBRATION_REPORT.md` 与 `CALIBRATION_BATCH_PLAN.md`，补充 Stage 4 瓶颈、指纹门禁误报/范围、外部强杀与基础设施恢复局限说明；测试数量按本轮实跑更新为 pytest 非 Docker **412**（注明上一任务基线 **402** + 本次新增 10 个）与 runner **102**（各分目录数量同步为 24 + 155 + 198 + 35 = 412，Docker 14 个）。
+- `ARCHITECTURE.md`：§9.2 同步 `thinking` / `stalled` 协议字段与 `ready` 握手；§10 新增「基础设施错误的恢复语义」（`stalled`/`crashed` 识别、重启 + 退避 + 续跑提示、不计门禁失败）并把 `runner.stall_timeout_sec` / `runner.bash_default_timeout_sec` / `orchestrator.crash_backoff_sec` 写进超时与配置键小节；附录 C 更新重试/配置键行并新增「校准批次实测要点」小节（并发上限 2 与约 185 分钟排队、Stage 4 瓶颈、成本与超时结构、死连接秒级重试根因）。
+- `CHANGELOG.md`：`[Unreleased]` 的 Fixed 补充 7 项校准相关修复（bash 缺省超时、危险命令跨段误判、门禁子进程超时结束进程树、B 级证据提示词一致性、批次日志带 `task_id`、无进展超时、死连接重建与退避），并新增 `### 校准` 小节记录 4 道校准题通过率、费用与报告链接。
+- `docs/README.md`：索引新增 `pilot/CALIBRATION_REPORT.md` 与 `pilot/CALIBRATION_BATCH_PLAN.md` 两行。
+- 同步更新 `docs/ORCHESTRATOR.md`（§3 基础设施恢复行、§7 配置表 `crash_backoff_sec` / `ready_timeout_sec`）与 `docs/RUNNER.md`（`ready` 握手与断管道重建说明）。

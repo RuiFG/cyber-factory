@@ -6,19 +6,19 @@
 
 ## 当前状态
 
-M0–M4 的代码已实现并完成 integration（编排器与门禁真实联调）与 hybrid（`docker.mode` 三种形态、方案 C 混合调度）两个集成工作包（`pyproject.toml` 版本 `0.1.0`）。已用一道真实 Web 类 CVE（CVE-2025-3248，Langflow）完成端到端试跑并到达 `done`，报告见 [`docs/pilot/PILOT_REPORT.md`](docs/pilot/PILOT_REPORT.md)；多题的校准批次（M1–M4 验收）尚未运行。
+M0–M4 的代码已实现并完成 integration（编排器与门禁真实联调）与 hybrid（`docker.mode` 三种形态、方案 C 混合调度）两个集成工作包（`pyproject.toml` 版本 `0.1.0`）。目前已跑过 **5 道真实 CVE**：1 道 RCE 试跑（CVE-2025-3248，Langflow）到达 `done`（报告见 [`docs/pilot/PILOT_REPORT.md`](docs/pilot/PILOT_REPORT.md)）；随后 4 道不同类别的 Web 校准题（WeGIA SQLi、Kanboard 越权、Vite 路径遍历、memos SSRF）组成校准批次，**前 3 个阶段（`check_research` / `check_design` / `check_generated`）最终 4/4 全部通过，但 0/4 到达 `done`**（1 题走到 `built` 后在 Stage 5 失败，瓶颈在 Stage 4 环境构建与门禁超时，叠加当时的外部成本看门狗强杀与模型长轮次超时，详见 [`docs/pilot/CALIBRATION_REPORT.md`](docs/pilot/CALIBRATION_REPORT.md)，选型与计划见 [`docs/pilot/CALIBRATION_BATCH_PLAN.md`](docs/pilot/CALIBRATION_BATCH_PLAN.md)）。
 
 | 模块 | 内容 | 测试 |
 |---|---|---|
-| `gates/` | 15 个确定性门禁与统一入口 `python -m gates.run`（§8）；compose 控制的唯一归属（项目名 `docker_project_name`） | `tests/gates/`：117 个非 Docker 用例 + 8 个 `docker` 标记用例 |
-| `schemas/` · `templates/` | `task.toml` / `design.json` / 门禁结果 / 包级 manifest 的 JSON Schema；Harbor 题目骨架、noop 脚本、A 级证据 sidecar 模板 | `tests/contracts/` 24 个、`tests/templates/` 31 个 + 2 个 Docker 用例 |
-| `runner/` | pi SDK worker（一进程一会话，JSON-lines 协议）、`factory_guard` 权限扩展、analyzer 专用的 `web_search` / `fetch_content` | `cd runner && npm test`：86 个用例；`npm run typecheck` |
-| `orchestrator/` | 状态机、并发 / 限流 / 超时、重试与反馈路由、Intake / Packager、断点续跑、成本统计、`--fake-workers` / `--real-gates` 演示、`dind.py` 混合调度 | `tests/orchestrator/`：134 个非 Docker 用例 + 3 个 Docker 用例 |
+| `gates/` | 15 个确定性门禁与统一入口 `python -m gates.run`（§8）；compose 控制的唯一归属（项目名 `docker_project_name`） | `tests/gates/`：155 个非 Docker 用例 + 9 个 `docker` 标记用例 |
+| `schemas/` · `templates/` | `task.toml` / `design.json` / 门禁结果 / 包级 manifest 的 JSON Schema；Harbor 题目骨架、noop 脚本、A 级证据 sidecar 模板 | `tests/contracts/` 24 个、`tests/templates/` 35 个非 Docker 用例 + 2 个 Docker 用例 |
+| `runner/` | pi SDK worker（一进程一会话，JSON-lines 协议、无进展超时 `stall_timeout_sec`）、`factory_guard` 权限扩展（含 bash 缺省超时与危险命令跨段误伤修复）、analyzer 专用的 `web_search` / `fetch_content` | `cd runner && npm test`：102 个用例；`npm run typecheck` |
+| `orchestrator/` | 状态机、并发 / 限流 / 超时、重试（含协议错误独立计数与 `stalled`/`crashed` 基础设施退避恢复）与反馈路由、Intake / Packager、断点续跑、成本统计、`--fake-workers` / `--real-gates` 演示、`dind.py` 混合调度 | `tests/orchestrator/`：198 个非 Docker 用例 + 3 个 Docker 用例 |
 | `agents/` | 七类会话的提示词（四要素写法）与权限一览 | `runner/test/prompt_commands.test.ts` 把提示词中的命令逐条过 guard |
 | `docs/` | 各模块实现说明与 M0 静态回归报告 | — |
 | `dev-env/` | §11 方案 C 的运行环境（`factory-dind` 容器、runner 同步脚本） | 混合形态端到端用例见 `tests/orchestrator/test_dind_docker.py` |
 
-Python 测试合计 319 个用例（含 13 个需要本机 Docker 的 `docker` 标记用例；非 Docker 用例 306 个：`tests/contracts` 24 + `tests/gates` 117 + `tests/orchestrator` 134 + `tests/templates` 31）；要求 Python ≥ 3.11，非 Docker 用例已在 3.11 下验证。
+Python 测试当前非 Docker 用例 **412** 个（`tests/contracts` 24 + `tests/gates` 155 + `tests/orchestrator` 198 + `tests/templates` 35；另有 14 个需要本机 Docker 的 `docker` 标记用例，合计 426 个。其中 402 个来自校准报告与无进展超时合入时的基线，本次死连接重建与退避重试再新增 10 个非 Docker 用例）；要求 Python ≥ 3.11，非 Docker 用例已在 3.11 下验证。
 
 ## 安装
 
@@ -63,7 +63,7 @@ python -m gates.run --batch dist/<batch> --static                # 对交付包�
 python -m gates.run --task <dir> --static                        # 不依赖 Docker 的门禁 + 混合门禁的静态子项
 
 # 测试
-python -m pytest -q -m "not docker"                             # 非 Docker 用例（306 个）；去掉 -m 则连 13 个 Docker 用例一起跑
+python -m pytest -q -m "not docker"                             # 非 Docker 用例（412 个；上次无进展超时报告基线为 402）；去掉 -m 则连 14 个 Docker 用例一起跑
 cd runner && npm test                                            # runner 单元测试（不触网）
 ```
 
@@ -95,7 +95,7 @@ cd runner && npm test                                            # runner 单元
   变量拼接的路径（`p=solution; cat $p/check.py`）、不提及受保护路径的递归遍历（`grep -r keyword .`、`find . -type f | xargs cat`、`tar czf /tmp/a.tgz .`）、
   先把脚本写进工作目录再执行、先创建指向外部的符号链接再读取、内嵌代码里不经 `open()` 的读取、heredoc 正文，以及 `docker` / `git` / `node` / `npm`
   命令的参数不受目录外路径规则限制。真正的边界是运行环境的挂载（见 `dev-env/README.md` §6）。
-- 真实 CVE 目前只试跑了一道（CVE-2025-3248，到达 `done`，累计花费约 6.3 美元，见 [`docs/pilot/PILOT_REPORT.md`](docs/pilot/PILOT_REPORT.md)）；多题的校准批次（§14 M1–M4 的验收）尚未运行，各阶段通过率仍缺少统计意义上的数据。试跑暴露的题目质量问题：题面点名了漏洞端点（新的 `check_design` 规则已能拦截），被测服务的版本接口会返回产品名与版本（尚未被门禁覆盖）。M0 的静态回归结果见
+- 真实 CVE 已跑过 **5 道**（1 道 RCE 试跑 CVE-2025-3248 到达 `done`，累计约 6.3 美元，见 [`docs/pilot/PILOT_REPORT.md`](docs/pilot/PILOT_REPORT.md)；4 道校准题中前 3 个阶段 4/4 通过、**0/4 到达 `done`**，见 [`docs/pilot/CALIBRATION_REPORT.md`](docs/pilot/CALIBRATION_REPORT.md)）。校准批次暴露了三点局限：① **Stage 4（Builder / `check_env_ready`）是瓶颈**——`max_concurrent_tasks=2`（16 GB 宿主）下排队久，长轮次顶满 1200/1800s 会话总超时，且提示词与门禁/guard 不一致（bash 无默认超时落入 REPL、B 级 `environment/evidence/`、CANARY 为空时启动退出、危险命令跨段误伤、Windows 门禁孙进程管道挂起等）已针对性修复但尚未用完整批次复跑验证；② **零泄露 / 指纹门禁**——新指纹门禁已能拦截版本接口与合法路径响应里的产品名，但 `check_zero_leak` 的静态目录扫描会扫进 `environment/target-app/src/` 上游源码目录、短产品名 / 版本号子串存在误报，题面语义是否泄露也因 Judger 未到达而缺少数据；③ **预算与外部杀进程**——每题 / 批次美元上限尚无编排器内建优雅停止机制（本批外部 `kill_task.py` 强杀 worker 曾引发死连接秒级重试，现已通过 `crashed`/`stalled` 基础设施退避恢复缓解，内建预算控制仍待做）。M0 的静态回归结果见
   [`docs/m0/M0_REPORT.md`](docs/m0/M0_REPORT.md)。
 - 混合形态下，题目环境的基础镜像（如 `python:3.11-slim`）需要由容器内的引擎自己拉取：全新的 DinD 数据卷首次运行时每个镜像约 40–70 秒（之后缓存在卷里），
   宿主上已拉取的镜像不会自动出现在 DinD 内。

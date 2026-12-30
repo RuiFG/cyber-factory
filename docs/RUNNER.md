@@ -47,7 +47,8 @@ Worker ──▶ {"type":"settled","status":"continue|pause|error|stalled","res_
 ```
 
 - 一行一个 JSON（UTF-8，`\n` 结尾）；stdout **只有**协议消息，人类可读日志走 stderr。
-- `settled` 在每轮 `session.prompt()` 结束后输出一次；`prompt()` 抛异常时 `status = "error"`、`last_text` 为错误信息。
+- `settled` 在每轮 `session.prompt()` 结束后输出一次（无进展超时时提前于 `session.prompt()` 自然返回而输出 `status="stalled"`）；`prompt()` 抛异常时 `status = "error"`、`last_text` 为错误信息。
+- `ready`：worker 启动并完成会话构造后立即发出一次 `ready`（在监听 stdin 之前）。编排器 `PiWorker.start()` 收到 `ready` 才返回；若进程在轮次中途被外部杀掉或管道断开（`ConnectionResetError` / `BrokenPipeError` / `stdout closed`），`PiWorker` 不会往旧管道重发，而是先完整 `shutdown()` 清理旧 reader / stderr 任务与 pending future，再 `start()` 新进程等到 `ready` 后发送本轮 prompt。
 - `status_source`：`literal`（`<status>` 原文就是 `continue|pause|error`）或 `synonym`（由"暂停 / 继续 / 错误"等同义词映射而来，见"每轮结束时的落盘"）。
 - `protocol_error`：回复结尾没有合规的 `<result>` 块（缺失 / 未闭合 / 状态无法识别 / pause 缺 `target_file` / 缺 `message`）时的说明；
   此时 `status` 为 `error`，但编排器把它与 agent 自己返回的 `error` 分开处理（`orchestrator.max_protocol_errors`，不计入门禁重试）。
