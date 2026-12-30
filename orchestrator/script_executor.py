@@ -125,16 +125,21 @@ class ScriptExecutor:
         return await self.run_command(cmd, cwd=task_dir, timeout=timeout, label=label)
 
     async def devenv_command(self, cmd: list[str], task_dir: Path | None = None, *, timeout: float | None = None, label: str = "") -> dict[str, Any]:
-        """在 dev-env 容器内执行一条 compose 命令（``-f <file>`` 的宿主路径映射为容器内路径；其余参数原样保留）。"""
+        """在 dev-env 容器内执行一条 compose 命令（``-f <file>`` 的宿主路径映射为容器内路径；其余参数原样保留）。
+
+        只有 ``docker compose`` / ``docker-compose`` 命令才做 ``-f`` / ``--file=`` 的路径映射：``docker rmi -f <id>`` 的 ``-f`` 是
+        force 标志，后随的是镜像 ID 而不是文件，映射成 ``/factory/<id>`` 会让删除指向不存在的镜像。
+        """
         assert self.dev_env is not None
         await self.dev_env.ensure_ready()
         inner: list[str] = []
         args = list(cmd)
+        maps_compose_file = cmd[:2] == ["docker", "compose"] or cmd[:1] == ["docker-compose"]
         while args:
             arg = args.pop(0)
-            if arg == "-f" and args:
+            if maps_compose_file and arg == "-f" and args:
                 inner += ["-f", self.dev_env.to_container(args.pop(0))]
-            elif arg.startswith("--file="):
+            elif maps_compose_file and arg.startswith("--file="):
                 inner += ["--file=" + self.dev_env.to_container(arg.split("=", 1)[1])]
             else:
                 inner.append(arg)
