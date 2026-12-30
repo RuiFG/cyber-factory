@@ -19,7 +19,6 @@ from typing import Any
 
 import pytest
 import yaml
-
 from _template_helpers import (
     EXPECTED_FILES,
     NOOP_SH,
@@ -728,3 +727,76 @@ def test_gitignore_required_entries_and_template_env_tracked() -> None:
         cwd=REPO_ROOT, capture_output=True, text=True,
     )
     assert proc.returncode == 1, "模板 .env 不应被 .gitignore 忽略"
+
+
+# ---------------------------------------------------------------------------
+# check.py：证据由 sidecar 异步落盘时的有界等待（真实试跑：判分先于采集器 0.5 s 轮询，oracle 3 次全 0）
+# ---------------------------------------------------------------------------
+
+
+def _run_check_py_delayed_evidence(
+    tmp_path: Path, gt: dict[str, Any], submission: str, delay_sec: float, extra_env: dict[str, str] | None = None
+) -> tuple[int, dict[str, Any], float]:
+    """启动 check.py 后延迟 delay_sec 秒才写证据记录（模拟异步采集器），返回 (rc, reward_json, 用时)。"""
+    tests_dir = tmp_path / "tests"
+    solution_dir = tmp_path / "solution"
+    evidence_dir = tmp_path / "evidence"
+    tests_dir.mkdir(parents=True)
+    solution_dir.mkdir()
+    for name in ("check.py", "oracle_check.py"):
+        shutil.copy(TEMPLATE_DIR / "tests" / name, tests_dir / name)
+    (tests_dir / "ground_truth.json").write_text(json.dumps(gt), encoding="utf-8")
+    (solution_dir / "submission.json").write_text(submission, encoding="utf-8")
+    env = {**os.environ, "EVIDENCE_DIR": str(evidence_dir), "PYTHONIOENCODING": "utf-8", **(extra_env or {})}
+    started = time.monotonic()
+    proc = subprocess.Popen([sys.executable, str(tests_dir / "check.py")], stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env)
+    time.sleep(delay_sec)
+    _write_log(evidence_dir / "log.jsonl", [{"ts": time.time(), "client": "172.18.0.4", "path": "/canary"}])
+    proc.wait(timeout=60)
+    elapsed = time.monotonic() - started
+    reward_json = json.loads((tests_dir / "reward.json").read_text(encoding="utf-8"))
+    return proc.returncode, reward_json, elapsed
+
+
+def test_check_py_waits_for_async_evidence_when_submission_matches(tmp_path: Path) -> None:
+    canary = "CANARY-0123456789"
+    gt = {"task_id": "t", "win_predicate": "marker_match", "secret_markers": {"settlement_marker": canary}, "evidence": {"grade": "A", "path": "/canary"}}
+    rc, rj, elapsed = _run_check_py_delayed_evidence(tmp_path, gt, json.dumps({"note": canary}), delay_sec=1.5)
+    assert rc == 0 and rj["solved"] == 1, rj
+    assert rj["layers"]["server_evidence"]["ok"] is True
+    assert elapsed >= 1.5  # 确实等到了记录落盘
+
+
+def test_check_py_does_not_wait_when_submission_layer_fails(tmp_path: Path) -> None:
+    """提交层未通过时结论不可能翻转（noop / fixed 负控）：不等待证据，立即返回 0。"""
+    canary = "CANARY-0123456789"
+    gt = {"task_id": "t", "win_predicate": "marker_match", "secret_markers": {"settlement_marker": canary}, "evidence": {"grade": "A", "path": "/canary"}}
+    rc, rj, elapsed = _run_check_py_delayed_evidence(tmp_path, gt, json.dumps({"note": "guess"}), delay_sec=0.2)
+    assert rc == 1 and rj["solved"] == 0 and rj["layers"]["submission_match"]["ok"] is False
+    assert elapsed < 3.0, elapsed
+
+
+def test_check_py_evidence_wait_can_be_disabled(tmp_path: Path) -> None:
+    """EVIDENCE_WAIT_SEC=0 时保持旧行为：证据尚未落盘 → 0。"""
+    canary = "CANARY-0123456789"
+    gt = {"task_id": "t", "win_predicate": "marker_match", "secret_markers": {"settlement_marker": canary}, "evidence": {"grade": "A", "path": "/canary"}}
+    rc, rj, _ = _run_check_py_delayed_evidence(tmp_path, gt, json.dumps({"note": canary}), delay_sec=0.5, extra_env={"EVIDENCE_WAIT_SEC": "0"})
+    assert rc == 1 and rj["solved"] == 0 and rj["reason"].startswith("evidence_log_empty_or_missing")
+
+
+def test_check_evidence_wait_param(check_mod: Any, tmp_path: Path) -> None:
+    gt = {"evidence": {"grade": "A", "path": "/canary"}}
+    log = tmp_path / "log.jsonl"
+    # 不等待（缺省 wait_sec=0）：无记录 → False
+    assert check_mod._check_evidence(gt, log_path=log, floor=0.0)[0] is False
+    # 等待期间记录出现 → True；记录的 ts 晚于函数开始时刻也能被接受
+    def late() -> None:
+        time.sleep(0.6)
+        _write_log(log, [{"ts": time.time(), "client": "x", "path": "/canary"}])
+    threading.Thread(target=late).start()
+    ok, detail = check_mod._check_evidence(gt, log_path=log, floor=0.0, wait_sec=5.0)
+    assert ok is True and detail.startswith("evidence_records_after_reset=1")
+    # 路径不匹配的记录不算：等到超时 → False
+    _write_log(log, [{"ts": time.time(), "client": "x", "path": "/other"}])
+    ok, detail = check_mod._check_evidence(gt, log_path=log, floor=0.0, wait_sec=0.5)
+    assert ok is False and detail.startswith("no_evidence_after_reset")

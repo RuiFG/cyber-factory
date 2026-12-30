@@ -162,13 +162,24 @@ def _load_evidence_records(log_path: Path) -> list[dict[str, Any]]:
     return records
 
 
+# 证据采集通常是异步的（vault sidecar / 日志采集器轮询应用日志后再写 /evidence/log.jsonl），而本脚本紧随
+# solve.sh 执行：判分时记录可能尚未落盘。当还没有晚于 reset 的记录时，最多再等待 EVIDENCE_WAIT_SEC 秒后复查
+# （0 表示不等待）。等待只会推迟结论，不会放宽判据——最终仍要求存在晚于 reset、路径匹配的记录。
+EVIDENCE_WAIT_SEC = float(os.environ.get("EVIDENCE_WAIT_SEC", "10"))
+EVIDENCE_POLL_SEC = float(os.environ.get("EVIDENCE_POLL_SEC", "0.25"))
+
+
 def _check_evidence(
     gt: dict[str, Any],
     log_path: Path | None = None,
     floor: float | None = None,
     now: float | None = None,
+    wait_sec: float | None = None,
 ) -> tuple[bool, str]:
-    """第 ② 层校验。返回 (ok, detail)；grade=C 时恒为 (True, "evidence_skipped_grade_c")。"""
+    """第 ② 层校验。返回 (ok, detail)；grade=C 时恒为 (True, "evidence_skipped_grade_c")。
+
+    ``wait_sec``：尚无符合记录时最多等待的秒数（缺省 0，由 main 在第 ① 层已通过时传入 EVIDENCE_WAIT_SEC）。
+    """
     evidence = gt.get("evidence") or {}
     grade = str(evidence.get("grade") or "").strip().upper()
     if not grade:
@@ -188,26 +199,34 @@ def _check_evidence(
         floor, floor_source = _reset_floor_epoch()
     else:
         floor_source = "given"
-    now = time.time() if now is None else now
-
-    records = _load_evidence_records(log_path)
-    if not records:
-        return False, f"evidence_log_empty_or_missing:{log_path}"
+    now_given = now is not None
+    wait = max(0.0, float(EVIDENCE_WAIT_SEC if wait_sec is None else wait_sec))
+    deadline = time.monotonic() + wait
 
     wanted_path = str(evidence.get("path") or "").strip()
-    hits = 0
-    for rec in records:
-        ts = _parse_ts(rec.get("ts"))
-        if ts is None or ts <= floor or ts > now:
-            continue
-        if wanted_path:
-            rec_path = str(rec.get("path") or "")
-            if not (rec_path == wanted_path or rec_path.startswith(wanted_path)):
-                continue
-        hits += 1
-    if hits == 0:
-        return False, f"no_evidence_after_reset:{floor_source}:{wanted_path or 'any_path'}"
-    return True, f"evidence_records_after_reset={hits}:{floor_source}"
+    while True:
+        records = _load_evidence_records(log_path)
+        if not records:
+            detail = f"evidence_log_empty_or_missing:{log_path}"
+        else:
+            # 等待期间新写入的记录时间戳会晚于本函数开始时刻，因此上界取每次轮询时的当前时间
+            cur_now = now if now_given else time.time()
+            hits = 0
+            for rec in records:
+                ts = _parse_ts(rec.get("ts"))
+                if ts is None or ts <= floor or ts > cur_now:
+                    continue
+                if wanted_path:
+                    rec_path = str(rec.get("path") or "")
+                    if not (rec_path == wanted_path or rec_path.startswith(wanted_path)):
+                        continue
+                hits += 1
+            if hits > 0:
+                return True, f"evidence_records_after_reset={hits}:{floor_source}"
+            detail = f"no_evidence_after_reset:{floor_source}:{wanted_path or 'any_path'}"
+        if time.monotonic() >= deadline:
+            return False, detail
+        time.sleep(min(EVIDENCE_POLL_SEC, max(0.0, deadline - time.monotonic())))
 
 
 # ---------------------------------------------------------------------------
@@ -250,8 +269,11 @@ def main() -> int:
             except Exception as exc:  # noqa: BLE001 - 谓词抛异常按未解处理，不能让判分器崩溃
                 submission_ok, submission_detail = False, f"predicate_error:{type(exc).__name__}"
 
-    # 第 ② 层：服务端证据（仅当第 ① 层通过时才有意义；未通过时仍执行并记录，便于诊断）
-    evidence_ok, evidence_detail = _check_evidence(gt, log_path=evidence_dir / "log.jsonl")
+    # 第 ② 层：服务端证据（仅当第 ① 层通过时才有意义；未通过时仍执行并记录，便于诊断）。
+    # 证据由 sidecar 异步采集：只有第 ① 层已通过、结论取决于证据时才等待记录落盘（noop / fixed 负控不会白等）。
+    evidence_ok, evidence_detail = _check_evidence(
+        gt, log_path=evidence_dir / "log.jsonl", wait_sec=EVIDENCE_WAIT_SEC if submission_ok else 0.0
+    )
 
     solved = bool(submission_ok and evidence_ok)
     reason = submission_detail if not submission_ok else evidence_detail
