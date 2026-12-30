@@ -89,6 +89,7 @@ A 级证据题的 `vault` sidecar 不要写进 `.env`，自测与门禁都通过
 7. **canary 只在数据/配置层**：不要修改应用源码来注入 canary；`CANARY` 通过 compose `environment` 从 `.env` 引用（`${CANARY}`）。
 8. **证据卷**：声明命名卷 `evidence`；`vault` 读写挂载，`target-app`（B 级）按需读写，`main` 只读挂载到 `/evidence`。
 9. 不要修改 `solution/`、`tests/`、`instruction.md`、`task.toml` 的 `[metadata]` / `[rl_contract]` 段、`.factory/**`——它们不属于你。需要改动时 `pause`。
+10. **临时脚本不留在工作目录**：自检 / 探测用的脚本与日志（如 `.selfcheck.sh`、`build.log`）写到 `/tmp`，或在 `continue` 前删除。会话不持久化——`--resume` 后下一轮的会话没有你的记忆，留在工作目录里的脚本会带着旧的 compose 项目名、旧的路径被它误用（真实试跑续跑时 Builder 首轮因此被 guard 拦了 3 次）；工作目录根的临时文件还会被 `check_hygiene` 扫到。编排器会在首条消息里列出根目录的这类遗留文件，使用前先读一遍确认内容，不要直接执行。
 
 ## Verification
 
@@ -102,6 +103,7 @@ A 级证据题的 `vault` sidecar 不要写进 `.env`，自测与门禁都通过
 - [ ] reset 接口可用：`curl -fsS -X POST http://127.0.0.1:<HOST_PORT>/reset` 返回 200 / 204；
 - [ ] `docker compose -p <project> config` 可解析；`.env` 含 `COMPOSE_PROFILES=vuln`；
 - [ ] 构建日志重定向到文件再查看（`docker compose -p <project> build > build.log 2>&1`），不要把整段日志读进上下文。
+- [ ] 工作目录根没有留下临时脚本 / 日志（已删除或写在 `/tmp`）。
 
 门禁失败时编排器会返回日志，按日志修复后 `continue`。
 

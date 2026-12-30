@@ -175,7 +175,7 @@ async def test_cleanup_images_scope_is_exactly_the_task_compose_projects(tmp_pat
     runner = FakeDockerRunner(_image_store())
     ex = ScriptExecutor(cfg, runner=runner)
     assert ex.task_projects(TASK) == PROJECTS
-    assert all(p == docker_project_name("cf-", TASK + s) for p, s in zip(PROJECTS, ["", "-nocanary", "-r2", "-r3", "-r4"]))
+    assert all(p == docker_project_name("cf-", TASK + s) for p, s in zip(PROJECTS, ["", "-nocanary", "-r2", "-r3", "-r4"], strict=True))
     # 缺省只交付 base：只有基名项目与 -nocanary 变体
     assert ScriptExecutor(host_config(tmp_path), runner=runner).task_projects(TASK) == PROJECTS[:2]
     res = await ex.cleanup_images(TASK)
