@@ -3,6 +3,23 @@
 本文件记录 Cyber-Factory 的所有值得注意的变更，格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [Unreleased]
+
+### Fixed
+
+- 真实运行路径：CLI 之前没有创建 worker 工厂，真实命令会静默退化为只跑静态门禁；`--docker-mode` 的覆盖在重新加载配置时被冲掉。
+- 提示词不再要求 agent 自己写 `.factory/agents/*/res.xml`（与 guard 的会话目录禁令矛盾）；builder 提示词的 `.env` profile 要求与 `check_env_ready` 对齐。
+- `check_design` 新增 `leak_guard_vuln_params`（Web 类题目必须声明漏洞入口）与 `vuln_params_not_in_draft`；`check_instruction_lint` 开始扫描 `solution/public_context.json`。
+- `check_hygiene` 的构建机路径检查只扫描流水线产出的文件，不再误报上游源码树。
+- compose 项目名不再出现 `cf-cf-` 双前缀；guard 要求项目名与 `worker-config.json` 的 `compose_project` 完全相等。
+- 结果 XML 接受中文状态词；协议格式错误单独计数（`orchestrator.max_protocol_errors`），不占用门禁重试次数。
+- `usage.<agent>.duration_sec` 正确累计；guard 放行 `df` / `du` / `ls` 与含 URL 的 `for` 词表。
+- Judger 评审中的否定结论（如"bypass_risk：无"）不再记为风险；模板 `check.py` 对异步采集的服务端证据做有界等待。
+
+### 试跑
+
+- CVE-2025-3248（Langflow）端到端试跑到达 `done`：14 个门禁全部通过，累计约 6.3 美元、81 分钟。报告见 `docs/pilot/PILOT_REPORT.md`。
+
 ## [0.1.0] - 2026-12-30
 
 首个可运行版本：M0–M4 的代码全部实现，并完成 integration（编排器与门禁真实联调）与 hybrid（`docker.mode` 三种形态、方案 C 混合调度）
@@ -84,7 +101,7 @@
 
 ### 已知问题
 
-- 真实 CVE 的校准批次尚未运行，各阶段通过率没有实测数据。
+- 真实 CVE 只试跑了一道，多题校准批次尚未运行；试跑暴露的未修复问题（被测服务指纹披露未被门禁覆盖、编排器收尾不删除题目镜像等）见 `docs/pilot/PILOT_REPORT.md`。
 - `factory_guard` 的 bash 路径规则是启发式的，不是沙箱边界（`docs/RUNNER.md` §3）。
 - 混合形态下，全新的 DinD 数据卷首次运行时需要由容器内引擎拉取被测基础镜像（每个约 40–70 秒）；Linux 宿主上容器内写出的文件属主为 root；
   dev-env 是单例，改变 compose 配置会重建容器（`README.md` 已知限制）。

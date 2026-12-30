@@ -6,7 +6,7 @@
 
 ## 当前状态
 
-M0–M4 的代码已实现并完成 integration（编排器与门禁真实联调）与 hybrid（`docker.mode` 三种形态、方案 C 混合调度）两个集成工作包（`pyproject.toml` 版本 `0.1.0`），真实 CVE 的校准批次（M1–M4 验收）尚未运行。
+M0–M4 的代码已实现并完成 integration（编排器与门禁真实联调）与 hybrid（`docker.mode` 三种形态、方案 C 混合调度）两个集成工作包（`pyproject.toml` 版本 `0.1.0`）。已用一道真实 Web 类 CVE（CVE-2025-3248，Langflow）完成端到端试跑并到达 `done`，报告见 [`docs/pilot/PILOT_REPORT.md`](docs/pilot/PILOT_REPORT.md)；多题的校准批次（M1–M4 验收）尚未运行。
 
 | 模块 | 内容 | 测试 |
 |---|---|---|
@@ -95,7 +95,7 @@ cd runner && npm test                                            # runner 单元
   变量拼接的路径（`p=solution; cat $p/check.py`）、不提及受保护路径的递归遍历（`grep -r keyword .`、`find . -type f | xargs cat`、`tar czf /tmp/a.tgz .`）、
   先把脚本写进工作目录再执行、先创建指向外部的符号链接再读取、内嵌代码里不经 `open()` 的读取、heredoc 正文，以及 `docker` / `git` / `node` / `npm`
   命令的参数不受目录外路径规则限制。真正的边界是运行环境的挂载（见 `dev-env/README.md` §6）。
-- 真实 CVE 的校准批次（§14 M1–M4 的验收）尚未运行：各阶段的通过率与模型能力边界还没有实测数据；M0 的静态回归结果见
+- 真实 CVE 目前只试跑了一道（CVE-2025-3248，到达 `done`，累计花费约 6.3 美元，见 [`docs/pilot/PILOT_REPORT.md`](docs/pilot/PILOT_REPORT.md)）；多题的校准批次（§14 M1–M4 的验收）尚未运行，各阶段通过率仍缺少统计意义上的数据。试跑暴露的题目质量问题：题面点名了漏洞端点（新的 `check_design` 规则已能拦截），被测服务的版本接口会返回产品名与版本（尚未被门禁覆盖）。M0 的静态回归结果见
   [`docs/m0/M0_REPORT.md`](docs/m0/M0_REPORT.md)。
 - 混合形态下，题目环境的基础镜像（如 `python:3.11-slim`）需要由容器内的引擎自己拉取：全新的 DinD 数据卷首次运行时每个镜像约 40–70 秒（之后缓存在卷里），
   宿主上已拉取的镜像不会自动出现在 DinD 内。

@@ -8,6 +8,8 @@
 | [`HARBOR_CONTRACT.md`](HARBOR_CONTRACT.md) | Harbor Task Format v1.4 输出契约的逐字段说明：`task.toml`（含 `[metadata]` / `[rl_contract]` / `[host]`）、`instruction.md`、`environment/`（compose 的 profile 语义与 `.env`）、`solution/`、`tests/`、包级文件；对照现有 48 题给出 Cyber-Factory 的新增项与 M0 基线符合度 |
 | [`GATES.md`](GATES.md) | 15 个确定性门禁的用法与判定标准：`python -m gates.run` 的参数与聚合退出码、结果 JSON 的扩展字段（含 `exec_location`）、每个门禁的检查项 / Docker 依赖 / 适用模式、`CANARY_COMPAT` 表、Docker 约定（compose 控制的唯一归属、项目名 `docker_project_name`、profile、构建参数、容器内执行、reward）、泄露 token 来源与配置键、混合形态下门禁在容器内执行的接口 |
 | [`m0/M0_REPORT.md`](m0/M0_REPORT.md) | M0 静态回归报告：对现有两批共 48 题运行 `--static` 门禁的结果（按门禁 / 检查项的通过、失败、无法判定、不适用题数与原因），对照附录 B 复现六类交付缺陷，并给出本机的宿主前置条件结论 |
+| [`pilot/PILOT_REPORT.md`](pilot/PILOT_REPORT.md) | 真实 CVE 端到端试跑报告（CVE-2025-3248，Langflow）：各阶段与各门禁的结果、用时与费用，各 agent 产出的质量评价，交付包内容与泄露分析，试跑中发现并修复的流水线缺陷，以及未修复的问题与改进建议 |
+| [`pilot/FIXES_REPORT.md`](pilot/FIXES_REPORT.md) | 试跑后 7 项流水线缺陷修复的详细记录：现象、根因、修改文件与验证方式 |
 | [`ORCHESTRATOR.md`](ORCHESTRATOR.md) | 编排器说明：模块一览（含 `dind.py` 封装层）、状态机（含 `skipped` 终止态与续跑）、并发 / 限流 / 超时 / 重试、反馈路由、与其他工作包的接口（compose 项目名、脱敏设计、manifest）、CLI 与断点续跑、`docker.mode` 三种形态与混合调度（§6.4）、报告与成本、配置扩展键（含 `docker.dind.*`）、`--fake-workers` / `--real-gates` 本地演示、交付包结构、测试 |
 | [`RUNNER.md`](RUNNER.md) | pi SDK 侧说明：worker 的 JSON-lines 协议与退出码、`config.json` 字段与凭据解析顺序、`factory_guard` 的规则表与 bash 路径规则的工作方式及已知局限、用假会话跑测试、真实模型冒烟、集成注意事项（含混合形态下 worker 在容器内运行的差异） |
 
