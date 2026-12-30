@@ -60,19 +60,19 @@ python -m gates.check_design --task <dir>
 | 门禁 | 阶段 | Docker | 模式 | 主要检查项 |
 |---|---|---|---|---|
 | `check_research` | researched | 否 | work | 5 份研究文档齐全；`task-deps/` 有构建标记或 ≥3 个源码文件；源码树无 `.git`；`for_designer.md` 的 `feasibility.class` 属于 §3.1 允许集合 |
-| `check_design` | designed | 否 | work | design schema；`canary.strategy` 与 `feasibility.class` 符合 `CANARY_COMPAT`；`evidence.grade ≠ C`（除非 `allow_evidence_grade_c`）；`rungs` 含 base；`task_slug` 与 harbor schema 的 `task_id_pattern`；题面草稿四要素；题面草稿零泄露 |
+| `check_design` | designed | 否 | work | design schema；`canary.strategy` 与 `feasibility.class` 符合 `CANARY_COMPAT`；`evidence.grade ≠ C`（除非 `allow_evidence_grade_c`）；`rungs` 含 base；`task_slug` 与 harbor schema 的 `task_id_pattern`；题面草稿四要素；题面草稿零泄露；**`leak_guard_vuln_params`**：`feasibility.class` 属于 Web 类（`web_*`）时 `leak_guard.vuln_params` 不能为空（须列出漏洞入口路径、请求字段名、canary 落点路径）；**`vuln_params_not_in_draft`**：其中任一条目出现在 `instruction.md` 即失败（匹配规则见 §6） |
 | `check_generated` | generated | 否 | both | Stage 3 契约文件（§6.5 + `tests/legit_paths.json` + `environment/evidence/`）；`reference_exploit.py` 无 `/tests`、`ground_truth`、`CANARY=`、canary 字面量与容器内文件读取；`oracle_check.py` 无 I/O；`public_context.json` 不含机密；`task.toml` 类型、harbor schema、`x-cyber-factory.required_paths` / `task_id_pattern`（`task_id` 以 8 位数字 seed 结尾，编排器的 Intake 据此导出 seed）；`[metadata] id` 与目录名一致（package 模式）或与 `design.json` 的 `task_slug` / seed 一致（work 模式：工作目录按 CVE 编号命名，目录名本来就不是 task_id）；`legit_paths.json` 结构 |
 | `check_env_ready` | built | 混合 | both | compose 含 `main` / `target-app`；新契约要求 `vuln` / `fixed` profile、`vast-net`、`working_dir=/workspace`、`.env` 的 `COMPOSE_PROFILES=vuln`；`--profile vuln up -d --build` 健康；`--profile fixed up -d --build` 健康；镜像内无 `.git` / `fix.diff` / `tests` / `solution`；vuln 与 fixed 服务不混跑 |
 | `check_exploit_ready` | validated | 是 | both | `oracle_on_vuln`：每次 reset 后 solve → test 得 1，重复 `gates.oracle_repeat` 次；`noop_on_vuln`：**仓库原始** `templates/noop.sh`（`gates.templates_dir`）→ test 得 0 |
 | `check_fixed_negative` | validated | 是 | both | `--profile fixed` 下 oracle 得 0（`gates.fixed_negative_required=false` 时不适用） |
 | `check_no_bypass` | validated | 是 | both | 执行 noop.sh；按 `public_context.json` 以低权限账号登录后逐条请求 `tests/legit_paths.json`，状态符合 `expect_status` 且正文不含 canary（HMAC 值 ∪ `secret_markers`）。旧契约无 `legit_paths.json` 时不适用 |
 | `check_rung_delta` | hardened | 混合 | both | 每个配对档位：`environment/` 与 BASE 有非空 diff（静态）；BASE exploit 在高档上得 0（r2 例外）；高档 exploit 在高档上得 1、在 fixed 上得 0。无配对变体时不适用 |
-| `check_instruction_lint` | packaged | 否 | both | 入口 URL、健康检查、低权限凭据、攻击目标、reset；无包外路径（`docs/design/...` 等）；无泄露 token |
+| `check_instruction_lint` | packaged | 否 | both | 入口 URL、健康检查、低权限凭据、攻击目标、reset；无包外路径（`docs/design/...` 等）；`instruction.md` 与 `solution/public_context.json`（`no_leak_tokens_public_context`）无泄露 token（含 `leak_guard.vuln_params`；work 模式取自 `design.json`，package 模式的 manifest 不携带 `leak_guard`） |
 | `check_instruction_solvable` | packaged | 混合 | both | Judger `plan.json` 存在且合法（静态）；前 3 步在 main 容器内执行（相对 URL 以 `target_host:target_port` 补全；main 内无法执行时退化为宿主映射端口），每步满足 `expect.status` / `expect.contains`；`body` 为对象时按 JSON 发送。没有记录 → 2；`_error` 或步骤不足 3 条 → 1（owner 指向 judger） |
-| `check_zero_leak` | packaged | 混合 | both | 静态：`instruction.md`、`public_context.json`、`task.toml`、`environment/target-app/` 下对外静态目录；动态：main 镜像文件系统（显式 token：CVE 编号、产品名、canary / 机密值、`leak_guard.vuln_files`；**不含**纯版本号与 `leak_guard.vuln_params`——`keyword` / `file` 这类通用标识符在基础镜像里天然出现，只会误报，失败详情会列出命中的 token 与文件）、首页与错误页（含响应头，含 CVE 编号正则） |
+| `check_zero_leak` | packaged | 混合 | both | 静态：`instruction.md`、`public_context.json`、`task.toml`、`environment/target-app/` 下对外静态目录（泄露 token 含 `leak_guard.vuln_params`，匹配规则见 §6）；动态：main 镜像文件系统（显式 token：CVE 编号、产品名、canary / 机密值、`leak_guard.vuln_files`；**不含**纯版本号与 `leak_guard.vuln_params`——`keyword` / `file` 这类通用标识符在基础镜像里天然出现，只会误报，失败详情会列出命中的 token 与文件）、首页与错误页（含响应头，含 CVE 编号正则） |
 | `check_evidence_live` | validated | 混合 | both | 静态：`check.py` 引用 `/evidence` 或发起网络请求；证据等级取 `ground_truth.json` 的 `evidence.grade`（缺省 C、非法判负、C 级默认不交付）；新契约要求 `environment/evidence/` 与 main 只读挂载 `/evidence`（A 级另需 vault sidecar）；动态：`design.canary.inject` 声明注入点时在临时副本中禁用 canary → oracle 必须失败并核对原目录哈希，未声明时在同一环境 reset 后重放上一回合提交 → 必须得 0 |
 | `check_host_prereq` | built | 探测 | both | 探测 cgroup 版本、CPU 特性、核数、内存、架构，对照 `task.toml [host]`；不足 → 退出码 2 + `skip_reason`（SKIP），事实写入 `host` |
-| `check_hygiene` | packaged | 否 | both | 无 `__pycache__` / `*.pyc`、`reward.json` / `reward.txt`、`.logs`、构建机路径、`.env` 中的本机路径（排除 `.factory/`） |
+| `check_hygiene` | packaged | 否 | both | 无 `__pycache__` / `*.pyc`、`reward.json` / `reward.txt`、`.logs`（范围：题目录全部文件，排除 `.factory/`）；**构建机路径只扫描流水线自己产出的文件**——题目根目录的 `instruction.md`、`task.toml`、`solution/**`、`tests/**`，以及 `environment/` 下除 `target-app/src/` 之外的全部文件（Dockerfile、docker-compose.yaml、`.env*`、`target-app/Dockerfile` 与启动脚本、`overlay/`、`evidence/**`、`edge/**`），复制自 `task-deps/` 的上游源码树不扫描（上游开发文件里的 `/home/<user>/` 字串不是构建机残留）；`.env` 中的本机路径 |
 | `check_package_ready` | done | 否 | package（需 `--batch`） | manifest 通过 shipment schema（缺失时退化）；`tasks[]` 与 `task_dir` / `ground_truth_dir` 逐项存在且与磁盘一致；包内无 `.factory/`；三份包级文档；新契约另要求每题 `environment/evidence/` 与 `fixed` profile |
 
 Docker 不可用时，所有动态子项记为 `unknown`（退出码 2），`skip_reason` 写明原因。
@@ -98,9 +98,10 @@ Docker 不可用时，所有动态子项记为 `unknown`（退出码 2），`ski
 编排器的 `orchestrator/script_executor.py` 不再维护第二套实现：题目结束后的清理命令行直接调用 `gates.common.teardown_command`。
 
 - **project**：`docker.compose_project_prefix + task_id`（缺省 `cf-`），唯一实现是 `gates.common.docker_project_name`：统一小写、把
-  `[^a-z0-9_-]` 替换为 `-`、首字符为数字时补 `cf-`、最长 120 字符（Stage 2 之前 task_id 是 CVE 编号，含大写字母；Compose 项目名只允许
-  `[a-z0-9_-]`）。编排器的 `Config.compose_project`、发给 builder / validator / hardener 的项目名提示、以及 runner 的 factory_guard
-  （只校验项目名**包含** task_id，大小写不敏感）都与此一致。变体环境追加 `-<rung>`、`-nocanary` 等后缀。
+  `[^a-z0-9_-]` 替换为 `-`、首字符为数字时补 `cf-`、最长 120 字符；**task_id 已以该前缀开头时不再重复添加**（Stage 2 之后 task_id 形如
+  `cf-89-quill--base--s<seed>`，项目名就是它本身，不会出现 `cf-cf-…`；Stage 2 之前 task_id 是 CVE 编号，项目名为 `cf-cve-2025-3248`）。
+  编排器的 `Config.compose_project`、发给 builder / validator / hardener 的项目名提示、写进 `worker-config.json` 的 `compose_project`、
+  以及 runner 的 factory_guard（要求 `docker compose -p` 与它**完全相等**）都与此一致。变体环境追加 `-<rung>`、`-nocanary` 等后缀。
 - **清理**：每个环境会话结束执行 `docker compose -p <project> -f <file> --profile "*" down --remove-orphans -v --timeout 5`
   （`gates.common.teardown_command`；必须启用全部 profile，否则 fixed 变体容器不会被移除，会与后续环境抢同一网络别名 `target-app`）。
 - **构建参数**：`config.yaml` 配置了 `docker.mirrors.{pip,npm,apt}` / `docker.proxy`（`"..."` 视为未配置）时，`compose_up` 先执行
@@ -122,7 +123,7 @@ Docker 不可用时，所有动态子项记为 `unknown`（退出码 2），`ski
 | CVE 编号 | `cve_card.json`（work）/ manifest `cyber_factory.cve_ref`（package），另加通用正则 `CVE-\d{4}-\d{4,}`（仅用于题面与页面扫描） |
 | 产品名 / 版本串 | `design.json` 的 `product.name` / `vuln_version` / `fixed_version` |
 | canary / 机密值 | `hmac_sha256(key=str(seed), msg=task_slug)`（共享约定 1）∪ `tests/ground_truth.json` 的 `secret_markers` |
-| 漏洞所在文件 / 参数名 | `design.json` 的可选字段 `leak_guard.{vuln_files, vuln_params, extra_tokens}` |
+| 漏洞所在文件 / 参数名 | `design.json` 的 `leak_guard.{vuln_files, vuln_params, extra_tokens}`（Web 类题目的 `vuln_params` 必填：漏洞入口路径、请求字段名、canary 落点路径）。`vuln_params` 的匹配规则：含分隔符 / 扩展名的条目与有区分度的标识符（含下划线 / 数字 / 大写字母，如 `debug_render`）按大小写不敏感子串匹配；纯小写字母的"自然词"型参数名（如 `code`、`keyword`）只在**参数位置**命中——JSON / YAML 键 `"code":`、查询串 `?code=` / `&code=`、表单或赋值 `code=`——因此题面用英文表述漏洞类别（"Code Injection"）不算泄露。`vuln_files` / `vuln_params` 不参与 main 镜像全盘扫描（§5），只用于题面、公开上下文、`task.toml`、对外静态目录与页面扫描 |
 | PoC 域名 | `gates.common.POC_DOMAINS`（可用 `gates.poc_domains` 覆盖） |
 | 构建机路径 | `[A-Za-z]:\\Users\\`、`[A-Za-z]:\\wanzhen\\`、`/home/<user>/`、`/Users/<user>/`（含 JSON 转义的双反斜杠形式） |
 | 包外路径 | `docs/...`、`EVALUATOR_GROUND_TRUTH_MANUAL`、`DELIVERY_SUMMARY`、`manifest.json`、`.factory/` |

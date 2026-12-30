@@ -832,7 +832,7 @@ async def test_creator_protocol_error_during_pause_routing_is_reasked(config, cv
     assert any("合规的 <result> 块" in p for p in generator.prompts[1:])
 
 
-def test_normalize_settled_reads_protocol_error_and_status_source():
+async def test_normalize_settled_reads_protocol_error_and_status_source():
     from orchestrator.models import AgentType
     from orchestrator.pi_runner import normalize_settled
 
@@ -845,7 +845,7 @@ def test_normalize_settled_reads_protocol_error_and_status_source():
 # ---------------------------------------------------------------- usage.<agent>.duration_sec
 
 
-def test_add_usage_accumulates_duration_per_agent():
+async def test_add_usage_accumulates_duration_per_agent():
     from orchestrator.models import TaskStateData, Usage
 
     st = TaskStateData(task_id="cf-1--base--s1", cve_id="CVE-1", state=TaskState.GENERATED)

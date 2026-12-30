@@ -40,11 +40,15 @@ Worker ──▶ {"type":"event","kind":"usage","usage":{...},"turn_usage":{...}
 Worker ──▶ {"type":"event","kind":"agent_settled","aborted":false}
 Worker ──▶ {"type":"event","kind":"guard_block"|"guard_terminate","tool":"...","reason":"...","terminate":false}
 Worker ──▶ {"type":"settled","status":"continue|pause|error","res_xml":"<path>","last_text":"...",
-                     "usage":{...},"turn_usage":{...},"turn":1,"aborted":false,"target_file":"(pause 时)"}
+                     "usage":{...},"turn_usage":{...},"turn":1,"aborted":false,"status_source":"literal|synonym",
+                     "target_file":"(pause 时)", "protocol_error":"(仅结果块格式错误且 status=error 时)"}
 ```
 
 - 一行一个 JSON（UTF-8，`\n` 结尾）；stdout **只有**协议消息，人类可读日志走 stderr。
 - `settled` 在每轮 `session.prompt()` 结束后输出一次；`prompt()` 抛异常时 `status = "error"`、`last_text` 为错误信息。
+- `status_source`：`literal`（`<status>` 原文就是 `continue|pause|error`）或 `synonym`（由"暂停 / 继续 / 错误"等同义词映射而来，见"每轮结束时的落盘"）。
+- `protocol_error`：回复结尾没有合规的 `<result>` 块（缺失 / 未闭合 / 状态无法识别 / pause 缺 `target_file` / 缺 `message`）时的说明；
+  此时 `status` 为 `error`，但编排器把它与 agent 自己返回的 `error` 分开处理（`orchestrator.max_protocol_errors`，不计入门禁重试）。
 - `usage` / `turn_usage` / `usage_total`：`{input, output, cacheRead, cacheWrite, total, cost}`。
 - stdin 关闭（EOF）等价于 `shutdown`：等待进行中的轮次结束后以 0 退出。
 - 退出码：`0` 正常；`2` 协议错误（非法 JSON、未知 `type`、`prompt` 缺少 `text`）；`3` 配置错误（参数、config、提示词文件、模型或凭据）。
@@ -57,7 +61,10 @@ Worker ──▶ {"type":"settled","status":"continue|pause|error","res_xml":"<p
 | `.factory/agents/<agent>/<agent>-res.xml` | 从最后一条助手文本提取的 `<result>`，规范化后重写（§7 XML） |
 | `.factory/agents/judger/plan.json`、`review.md` | 仅 judger：`<plan>` 与 `<message>` 的落盘（共享约定 4） |
 
-提取规则：取文本中**最后一个** `<result>…</result>`；`<status>` 不是 `continue|pause|error`、`pause` 缺少
+状态词规范化（`runner/result_xml.ts` 的 `normalizeStatus`）：`<status>` 写成"暂停 / 继续 / 错误"及常见同义写法（等待、已完成、失败、`paused`、`failed`…，
+大小写与首尾标点不敏感，允许 `status: 暂停` 这类前缀）时分别映射为 `pause` / `continue` / `error`，不视为协议错误——真实试跑中 Builder 把状态写成"暂停"曾被判 error 并消耗一次重试。
+
+提取规则：取文本中**最后一个** `<result>…</result>`；`<status>` 无法识别、`pause` 缺少
 `<target_file>`、块未闭合或缺失时，`status` 置为 `error`，`<message>` 以方括号说明原因并保留原文。
 
 ## 2. 启动示例
@@ -73,6 +80,7 @@ Worker ──▶ {"type":"settled","status":"continue|pause|error","res_xml":"<p
   "proxy": "",
   "web_search_url": "https://html.duckduckgo.com/html/?q={query}",
   "task_id": "cf-89-quill--base--s20260101",
+  "compose_project": "cf-89-quill--base--s20260101",
   "allowed_outside_paths": []
 }
 ```
@@ -83,6 +91,9 @@ Worker ──▶ {"type":"settled","status":"continue|pause|error","res_xml":"<p
 - `web_search_url`：提供方模板，`{query}` 会被 URL 编码后替换。
 - `task_id`：覆盖 docker 作用域校验使用的 id（默认取 `--task-dir` 的目录名）。编排器写入的是 `state.json` 当前的 task_id
   （Stage 2 之前为 CVE 编号，之后为 `cf-…--base--s<seed>`），与编排器发给 agent 的 compose 项目名同源。
+- `compose_project`：编排器算好的 compose 项目名（`gates.common.docker_project_name(prefix, task_id)`，与每轮提示开头的
+  `compose 项目名：`、门禁与清理所用 的项目名同源）。给出时 builder / validator / hardener 的 `docker compose -p` /
+  `--project-name` / `COMPOSE_PROJECT_NAME=` 必须与它**完全相等**；未给出时（如 `scripts/smoke.ts`）退回"包含 task_id"的宽松校验。
 - `allowed_outside_paths`：bash 路径规则 3 额外放行的目录（绝对路径），例如编排器挂给 agent 的仓库级模板目录。
 - 凭据（§11：模型凭据不得写入工作目录）按以下优先级解析，config 文件里**不要**写 `api_key`：
   1. `config.api_key`（仍兼容，优先级最高）；
@@ -119,14 +130,14 @@ Node ≥ 22.18 可直接运行 `.ts`（原生类型剥离）；更旧的 Node �
 | 0 | 工具白名单 | 全部 | judger 只允许 `read / grep / find / ls`；其它 agent 只允许 `AGENT_TOOLS[agent]` | block |
 | 4 | 危险命令 | 全部 | `docker system/container/image/volume/network prune`、`docker rm/stop/kill $(docker ps …)`、`rm -rf /`、`rm -rf /*`、`rm -rf ~`、`mkfs.*`、`dd … of=/dev/`、`> /dev/sd*`、fork bomb、`while true … done`（上游移植）、`shutdown/reboot/halt/poweroff` | **block + terminate** |
 | 6 | 宿主包管理器 | 全部 | 命令位置的 `pip/pip3 install`、`python -m pip install`、`npm install/i/add/ci`、`pnpm/yarn …`、`apt`、`apt-get`；`sudo` / 环境赋值 / `xargs` / `bash -c "…"` / `&&` `\|` `;` 拼接都会被识别 | block |
-| 5 | Docker 作用域 | builder / validator / hardener | `docker compose` 缺 `-p <task_id>`（或 `COMPOSE_PROJECT_NAME`）；`docker run` / `docker container run` 缺 `--name <task_id>-*` | block |
+| 5 | Docker 作用域 | builder / validator / hardener | `docker compose` 的项目名与 `composeProject`（worker-config 的 `compose_project`）不相等——缺 `-p`、写成别的名字、少了或多了一层前缀都拦截；`-p "$P"` / `${P}` / `COMPOSE_PROJECT_NAME=x;` 按同一条命令里更早的 `P=x` / `export P=x` 赋值解析后再比对，查不到仍拦截；没有 `composeProject` 时只要求项目名包含 task_id（大小写不敏感）。`docker run` / `docker container run` 缺 `--name <task_id>-*` | block |
 | 5' | 无 Docker 权限 | 其它 agent | 任何 `docker` / `docker-compose` 命令 | block |
 | 1 | 工作目录边界 | 全部 | `read / write / edit / grep / find / ls` 的 `path` resolve 后不在 `task-dir` 内；或落在 `.factory/agents/**` | block |
 | 2 | 盲建 | builder | 上述工具的 `path` 落在 `solution/**`、`tests/**`、`.factory/research/for_exploit.md`、`for_grader.md`、`.factory/design/design.json`（放行 `design.sanitized.json`） | block |
 | 3 | 只读可见范围 | judger | `read` / `grep` 的 `path` 不是 `instruction.md`、`solution/public_context.json`、`.factory/research/public.md`、`task.toml` 之一；`grep` 未指定 `path` | block |
 | 1' | bash：会话目录 | 全部 | bash 命令中任何位置的路径解析后位于 `<task-dir>/.factory/agents/`（相对、绝对或 `../` 回绕） | block |
 | 2' | bash：盲建 | builder | bash 命令中的路径解析后位于 `solution/**`、`tests/**`、`.factory/research/for_exploit.md`、`for_grader.md`、`.factory/design/design.json`；放行 `design.sanitized.json`、`templates/**`、`task-deps/**/fix.diff` | block |
-| 3' | bash：目录之外的绝对路径 | 全部 | 参数是 `task-dir` 之外的绝对路径（`/x`、`C:/x`、`~`、`$HOME`）或以 `../` 开头的逃逸，且命令不是 docker / git / node / npm 等；放行 `/tmp`、`/var/tmp`、系统临时目录、`/dev/null` 等设备、`/proc` 与 `/sys`（`*/environ` 除外）、node 可执行文件、runner 自身路径、`allowedOutsidePaths` | block |
+| 3' | bash：目录之外的绝对路径 | 全部 | 参数是 `task-dir` 之外的绝对路径（`/x`、`C:/x`、`~`、`$HOME`）或以 `../` 开头的逃逸，且命令不是 docker / git / node / npm 等；放行 `/tmp`、`/var/tmp`、系统临时目录、`/dev/null` 等设备、`/proc` 与 `/sys`（`*/environ` 除外）、node 可执行文件、runner 自身路径、`allowedOutsidePaths`；**列出型命令**（`df`、`du`、`ls`、`ll`、`tree`、`stat`、`file`、`lsblk`、`findmnt`）的绝对路径参数不套用本条（只列目录 / 看占用，不读写文件；`..` 逃逸、重定向目标与会话目录规则照常）；`for <var> in <词表>` 的词表在同一条命令里出现 `http://` / `https://` 时视为 URL 路径、不套用本条，没有 URL 时仍按普通参数检查 | block |
 
 放行说明：`task-deps/` 内的 `fix.diff` 对 builder **可见**（`fixed` profile 的 `patched` 阶段需要它，
 见 `templates/harbor_task/`）；编排器在 Intake 阶段把仓库的 `templates/` 复制到 `<task-dir>/.factory/templates/`，
@@ -200,10 +211,11 @@ node runner/scripts/smoke.ts --agent judger --task-dir <dir> --config <cfg.json>
 - `prompts_dir` 请传绝对路径（或以仓库根为 cwd 启动 worker）；提示词文件名固定为 `agents/<agent>.md`。
 - 提示词里的模板引用一律指向题内副本 `.factory/templates/harbor_task/…` 与 `.factory/templates/noop.sh`（Intake 阶段复制）。
 - compose 项目名 `<project>` = `gates.common.docker_project_name(docker.compose_project_prefix, task_id)`（全仓库唯一实现：
-  小写化、`[^a-z0-9_-]` 替换为 `-`、首字符为数字时补 `cf-`、≤ 120 字符；Stage 2 之前 task_id 为 CVE 编号，如 `cf-cve-2025-3248`）。
-  编排器提示、门禁（`TaskContext.project`）与编排器清理三处一致；提示词要求 agent 以编排器本轮提示给出的项目名为准，
-  没有给出时读 `.factory/state.json` 的 `task_id` 再加前缀。guard 只要求项目名包含 `task_id`（大小写不敏感），
-  但用别的名字会与门禁各起一套容器。
+  小写化、`[^a-z0-9_-]` 替换为 `-`、首字符为数字时补 `cf-`、≤ 120 字符、task_id 已以该前缀开头时不再重复添加；Stage 2 之前 task_id 为
+  CVE 编号，如 `cf-cve-2025-3248`，之后形如 `cf-89-quill--base--s<seed>`）。编排器提示、`worker-config.json` 的 `compose_project`、
+  门禁（`TaskContext.project`）与编排器清理四处一致；提示词要求 agent 以编排器本轮提示给出的项目名为准，没有给出时读
+  `.factory/state.json` 的 `task_id` 再经同一函数计算。guard 对 builder / validator / hardener 要求 `docker compose -p` 与
+  `compose_project` **完全相等**（`-p "$P"` 按同一条命令里的赋值解析），写成别的名字会直接拦截，而不是与门禁各起一套容器。
 - `/solution`、`/tests`、`/logs/verifier`、`/workspace` 是容器内路径，提示词一律写成 `docker compose -p <project> exec main …` 的形式；
   在宿主上直接执行会被目录外路径规则拦截。
 - `settled.res_xml` / `transcript.jsonl` 的路径是绝对路径；`.factory/agents/<agent>/` 由 worker 自行创建。

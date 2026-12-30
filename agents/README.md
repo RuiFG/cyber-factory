@@ -38,6 +38,9 @@
 </result>
 ```
 
+- `<status>` 请写英文小写字面值；写成"暂停 / 继续 / 错误"等同义词时 worker 会映射为 `pause` / `continue` / `error`，但结果块缺失、未闭合、
+  状态无法识别、`pause` 缺 `<target_file>`、缺 `<message>` 属于协议格式错误——编排器单独计数（`orchestrator.max_protocol_errors`，缺省 2），
+  只要求重发结果块，不计入门禁重试；超过上限按 `failed` 处理。
 - `continue`：本轮完成，等待编排器的下一条指令（门禁结果、诊断等）。
 - `pause`：需要 `target_file` 的创建者先修改；编排器按 `ownership.json` 路由，修复后再让暂停者继续。
 - `error`：无法完成；Analyzer 的 `error` 使该 CVE 进入 `unsuitable`，Hardener 的 `error` 使该档位 `not_applicable`。
@@ -54,6 +57,15 @@
   `docker-compose.yaml`：`target-app`（profile `vuln`）与 `target-app-fixed`（profile `fixed`）为独立服务。
 - `.factory/templates/evidence/vault/`：A 级证据 sidecar。
 - `.factory/templates/noop.sh`：依赖 `LEGIT_PATHS` 环境变量指向 `tests/legit_paths.json` 的容器内副本。
+
+## 零泄露与盲建的硬约束（门禁与 guard 强制）
+
+- Designer 必须在 `design.json` 的 `leak_guard.vuln_params` 列出漏洞入口路径、请求字段名与 canary 落点路径（Web 类题目为空即 `check_design` 失败）；
+  这些字符串不得出现在 `instruction.md` 与 `solution/public_context.json` 中（`check_design` / `check_instruction_lint` / `check_zero_leak` 扫描）。
+  纯小写字母的"自然词"型参数名（如 `code`）只在参数位置（JSON 键、`name=`、`?name=`）判定，题面用英文写漏洞类别不受影响。
+- Builder 只把 Dockerfile `COPY` 实际需要的子目录复制到 `environment/target-app/src/`，不要整树复制上游仓库（上游开发文件不进入交付包，
+  也不参与 `check_hygiene` 的构建机路径扫描）。
+- Builder / Validator / Hardener 的 `docker compose -p` 必须与编排器给出的 compose 项目名（每轮提示开头；`worker-config.json` 的 `compose_project`）完全相等。
 
 guard 对 `.factory/templates/` 下的路径放行：盲建规则只针对 task-dir 顶层的 `solution/`、`tests/`，会话目录规则只针对 `.factory/agents/`，
 所以 `.factory/templates/harbor_task/solution/…`、`.factory/templates/harbor_task/tests/…` 对所有 agent（含 builder）都可读。
