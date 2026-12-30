@@ -102,6 +102,15 @@ reset 接口行为、`HARDENING_LEVEL` / `SEED` / `CANARY` 三个环境变量的
 `task-deps/fix.diff` **不要删除**：Builder 需要它在 `patched` 阶段构建 `fixed` profile，并负责在镜像内删除。
 你只需确保它不会被 `COPY` 进 `solution/`、`tests/` 或 overlay。
 
+## 成本纪律（输出 token 是本阶段最大的开销）
+
+一次真实试跑里，Generator 输出了约 6 万 token、读入了 700 万 cache-read token。请这样工作：
+
+1. **先骨架后细节**：先 `cp -rn .factory/templates/harbor_task/. .` 并替换全部 `__CF_*__` 占位符，让每个契约文件都先存在，再逐个完善 exploit、判分器与证据层；每完成一个文件就 `python3 -m py_compile` 一次。
+2. **不要在会话里反复读取大文件**：模板文件、研究文档、`task-deps/` 源码都只用 `grep -n` 定位后读需要的行段，不要整篇 `cat`，更不要重复读取；研究文档以 Analyzer 写好的位置为准，不要重新浏览源码树。
+3. **最小改动用 `edit`**：修改已有文件（模板骨架、`check.py`、`legit_paths.json`）用 `edit` 做定点替换，不要用 heredoc 或 python 脚本整段重写；新文件一次写完整。
+4. 谓词单测只用几组简短的构造输入，不要把整份样例响应复制进命令；`task-deps/fix.diff` 等大文件不要读入会话。
+
 ## Verification
 
 对应门禁 `check_generated`，提交前自查：
