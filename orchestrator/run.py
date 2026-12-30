@@ -85,10 +85,21 @@ def _collect_inputs(args: argparse.Namespace, config) -> list[Path]:
     return files
 
 
+def _apply_cli_overrides(config, args: argparse.Namespace) -> None:
+    """把 CLI 开关写回配置（``--docker-mode`` 覆盖 ``docker.mode``）。
+
+    ``main()`` 与 ``_run()`` 都会从 ``--config`` 重新加载配置，两处都要应用同一份覆盖，
+    否则 ``_run()`` 重新加载后 CLI 覆盖会丢失。
+    """
+    if getattr(args, "docker_mode", None):
+        config.data.setdefault("docker", {})["mode"] = args.docker_mode
+
+
 async def _run(args: argparse.Namespace) -> int:
     from .async_orchestrator import AsyncOrchestrator
 
     config = load_config(args.config)
+    _apply_cli_overrides(config, args)
     inputs = _collect_inputs(args, config)
     phase = "phase1" if args.phase1 else ("phase2" if args.phase2 else "full")
     gate_runner = None
@@ -106,6 +117,11 @@ async def _run(args: argparse.Namespace) -> int:
             worker_factory = demo_worker_factory()
     elif args.real_gates:
         raise SystemExit("--real-gates 必须与 --fake-workers 搭配使用")
+    elif not args.gates_only:
+        # 真实模型：每个 (agent, task_dir) 一个 pi 会话子进程。--gates-only 不启动 worker，保持 dry-run 语义
+        from .pi_runner import PiWorkerFactory
+
+        worker_factory = PiWorkerFactory(config)
     orch = AsyncOrchestrator(
         config,
         gate_runner=gate_runner,
@@ -156,8 +172,7 @@ def main(argv: list[str] | None = None) -> int:
                 pass
     args = build_parser().parse_args(argv)
     config = load_config(args.config)
-    if args.docker_mode:
-        config.data.setdefault("docker", {})["mode"] = args.docker_mode
+    _apply_cli_overrides(config, args)
     setup_logging(config, verbose=args.verbose)
     if config.docker_mode == "dind" and not os.environ.get(DIND_FORWARD_ENV):
         # dind：整条流水线（含 --list）在 dev-env 容器内运行——在容器内重新启动自身，转发参数与退出码
