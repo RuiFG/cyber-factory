@@ -68,7 +68,8 @@
 | 运行门禁并发 | `agents.limits.builder + validator` | 需要容器的门禁子进程并发槽位（混合形态下这些子进程是宿主侧的 `docker compose exec` 客户端，门禁本身在 dev-env 容器内运行） |
 | 超时 | `agents.timeouts.<agent>` | `PiWorker.prompt` 到时发送 `abort`（runner 中止本轮并输出 `aborted=true` 的 `settled`），等待 `orchestrator.abort_grace_sec`（默认 10 秒）后仍无 `settled` 则 `kill`；记为一次失败 |
 | 危险命令 | — | worker 报告 `guard_terminate`（`factory_guard` 规则 4）时本轮作废，记为一次失败并提示 agent 重新继续 |
-| 重试 | `orchestrator.max_retries` | 失败（门禁未过 / agent 自己返回的 error / 超时）计一次；超过上限 → `failed(stage, reason)` |
+| 重试 | `orchestrator.max_retries` | 失败（门禁未过 / agent 自己返回的 error / 超时 / `stalled`）计一次；超过上限 → `failed(stage, reason)` |
+| 无进展超时 | `runner.stall_timeout_sec`（缺省 300 秒，`<= 0` 关闭） | runner 在每轮 `prompt` 中超过该时长未收到模型进展事件（`text_delta` / `thinking` / `tool_call` / `tool_result` / `usage`）即中止本轮并输出 `settled.status="stalled"`（`aborted=true`，`error="no progress for N s"`；工具执行期间不触发）。编排器识别为可重试基础设施错误：计入该 agent 的 `retries`，**不运行门禁、不计入门禁失败、`protocol_errors` 不变**；反馈消息使用 `stall_retry_prompt`（“上一轮因模型无响应而中断，工作目录中的已完成产物仍然有效，请从中断处继续”）。`agents.timeouts.<agent>` 会话总时长兜底不变。宿主与混合形态（`worker-config.dind.json`）均生效 |
 | 协议格式错误 | `orchestrator.max_protocol_errors`（缺省 2） | 回复结尾没有合规的 `<result>` 块（缺失 / 未闭合 / 状态无法识别 / pause 缺 `target_file` / 缺 `message`）时**不计入** `max_retries`，只发送 `protocol_retry_prompt` 要求重发结果块（不重做工作）；每个 agent 超过上限 → `failed(stage, "<agent> protocol error: …")`。状态词写成"暂停 / 继续 / 错误"等同义词由 runner 映射，不算格式错误。计数写在 `state.json` 的 `protocol_errors` |
 | 反馈深度 | `orchestrator.max_feedback_depth` | `pause` 路由次数；超过 → `failed(stage, feedback depth exceeded)` |
 
@@ -228,6 +229,7 @@ python -m orchestrator.run --cve CVE-2025-3248 --down-dev-env              # 混
 | `runner.python` | `sys.executable` | 门禁子进程使用的解释器 |
 | `runner.web_search_url` | — | 透传给 worker 的 `web_search_url`（analyzer 的检索提供方模板） |
 | `runner.bash_default_timeout_sec` | `900`（runner 侧缺省） | agent 的 bash 工具未指定 `timeout` 时注入的缺省超时（秒）。pi 的 bash 工具本身没有缺省超时，一条落入交互 REPL 或等待 stdin 的命令会占满整个 `agents.timeouts.<agent>` 并消耗一次重试；配置为正数时写入 `worker-config.json` 的 `bash_default_timeout_sec`，`<= 0` 表示不注入。模型显式给出的 `timeout` 不受影响 |
+| `runner.stall_timeout_sec` | `300` | runner 无进展超时（秒），写入 `worker-config.json` / `worker-config.dind.json` 的 `stall_timeout_sec`；`<= 0` 关闭。语义与 `stalled` 重试规则见 §3 |
 | `models.api_key` | 环境变量 `CYBER_FACTORY_API_KEY` | 以环境变量 `CYBER_FACTORY_API_KEY` 传给 worker 子进程（DinD 容器内没有 `auth.json` 时使用）；绝不写入 `task_dir` 下的任何文件 |
 | `docker.dind.*` | 见下 | 混合形态的 dev-env 封装层（§6.4），只在 `docker.mode` 为 `hybrid-dind` / `dind` 时使用 |
 | `docker.cleanup_images` | `true` | 题目进入终止态（done / failed / unsuitable / skipped）后是否按 compose 项目标签删除本题镜像（§6.5）；`false` 时只做 `compose down` |

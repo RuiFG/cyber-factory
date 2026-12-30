@@ -291,6 +291,8 @@ export async function createPiSession(ctx: SessionContext, deps: PiSessionDeps =
         case "message_update":
           if (ev.assistantMessageEvent.type === "text_delta") {
             dispatch({ type: "text_delta", delta: ev.assistantMessageEvent.delta });
+          } else if (ev.assistantMessageEvent.type === "thinking_delta") {
+            dispatch({ type: "thinking", delta: ev.assistantMessageEvent.delta });
           }
           return;
         case "message_end": {

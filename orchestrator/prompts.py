@@ -210,5 +210,14 @@ def error_retry_prompt(agent: AgentType, message: str) -> str:
     )
 
 
-__all__ = ["stage_prompt", "rung_prompt", "retry_prompt", "error_retry_prompt", "RESULT_INSTRUCTIONS",
+def stall_retry_prompt(agent: AgentType, reason: str) -> str:
+    """runner 无进展超时（status=stalled）后的重试提示：说明是模型无响应而非任务/门禁失败，引导接着已有产物继续。"""
+    return (
+        f"上一轮因模型无响应而中断，工作目录中的已完成产物仍然有效，请从中断处继续（{reason}）。"
+        f"请先检查工作目录里已有产物的进度，不要推倒重做；完成后在回复最后以 <result> 块收尾"
+        f"（不要自己写 {agent.value}-res.xml）。"
+    )
+
+
+__all__ = ["stage_prompt", "rung_prompt", "retry_prompt", "error_retry_prompt", "stall_retry_prompt", "RESULT_INSTRUCTIONS",
            "leftover_entries", "leftover_files_text", "CONTRACT_ROOT_ENTRIES", "LEFTOVER_HINT_TITLE"]

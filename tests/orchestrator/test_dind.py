@@ -597,6 +597,110 @@ async def test_executor_image_cleanup_runs_inside_container_without_mapping_rmi_
 
 
 @pytest.mark.asyncio
+async def test_hybrid_worker_config_and_stalled_settled_passthrough_and_retry(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """混合形态：stall_timeout_sec 写进容器内 worker 配置；容器内 worker 输出的 stalled 经 exec -T 透传并被编排器按可重试处理。"""
+    cfg = hybrid_config(tmp_path)
+    runner = FakeDockerRunner(ps_states=[healthy()])
+    dev = DevEnv(cfg, runner=runner)
+    task = cfg.work_dir / "CVE-2025-3248"
+
+    # 1) 容器内配置文件（worker-config.dind.json）带缺省 300 与自定义值；宿主 agent 配置同样带
+    dind_worker = PiWorker(cfg, AgentType.BUILDER, task, dev_env=dev, command=["python3", "{script}"])
+    dind_cfg = json.loads(dind_worker.write_worker_config().read_text(encoding="utf-8"))
+    assert dind_worker.worker_config_path.name == "worker-config.dind.json"
+    assert dind_cfg["stall_timeout_sec"] == 300.0 and dind_cfg["prompts_dir"] == "/factory/agents"
+    cfg.data["runner"]["stall_timeout_sec"] = 0
+    dind_worker.write_worker_config()
+    assert json.loads(dind_worker.worker_config_path.read_text(encoding="utf-8"))["stall_timeout_sec"] == 0.0
+    cfg.data["runner"]["stall_timeout_sec"] = 120
+
+    # 2) 容器内 worker 通过 stdout 返回 status=stalled → PiWorker 解析为 stalled 而不是 timeout / error
+    cfg.data["models"]["api_key"] = SECRET
+    monkeypatch.setattr(dev, "ensure_runner", lambda: _async_none())
+
+    class Proc:
+        def __init__(self):
+            self.returncode = None
+            self.in_q: asyncio.Queue[bytes] = asyncio.Queue()
+            self.out_q: asyncio.Queue[bytes] = asyncio.Queue()
+            self.stdin = _Writer(self.in_q)
+            self.stdout = _Reader(self.out_q, lambda raw: w._dispatch(json.loads(raw)))
+            self.stderr = _Reader(asyncio.Queue(), None)
+            self._task = asyncio.create_task(self._loop())
+
+        async def _loop(self):
+            while True:
+                raw = await self.in_q.get()
+                msg = json.loads(raw)
+                if msg["type"] == "prompt":
+                    await self.out_q.put(json.dumps({
+                        "type": "settled", "status": "stalled", "aborted": True,
+                        "error": "no progress for 120 s", "last_text": "no progress for 120 s",
+                        "res_xml": "/factory/work/CVE-2025-3248/.factory/agents/builder/builder-res.xml",
+                        "turn": 1,
+                    }).encode() + b"\n")
+                elif msg["type"] == "shutdown":
+                    self.returncode = 0
+                    return
+
+        def kill(self):
+            self.returncode = -9
+
+        async def wait(self):
+            while self.returncode is None:
+                await asyncio.sleep(0.01)
+            return self.returncode
+
+    proc_holder: list[Proc] = []
+
+    async def fake_exec(*cmd, **kw):
+        p = Proc()
+        proc_holder.append(p)
+        return p
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_exec)
+    w = PiWorker(cfg, AgentType.BUILDER, task, dev_env=dev, command=["python3", "{script}"])
+    await w.start()
+    assert json.loads(w.worker_config_path.read_text(encoding="utf-8"))["stall_timeout_sec"] == 120.0
+    s = await w.prompt("do it")
+    assert s.status == "stalled" and s.aborted and not s.timed_out and s.error == "no progress for 120 s"
+    assert w.alive  # 容器内会话进程还在，可继续接下一轮 prompt
+    await w.shutdown()
+
+    # 3) 混合形态编排器（worker 工厂挂 dev_env，门禁与 worker 用 Fake）：Builder 先 stalled 再 continue → done
+    from orchestrator.async_orchestrator import AsyncOrchestrator
+    from orchestrator.demo import demo_worker_factory
+    from orchestrator.gates import FakeGateRunner
+
+    ready_calls: list[int] = []
+
+    async def fake_ensure_ready():
+        ready_calls.append(1)
+
+    monkeypatch.setattr(dev, "ensure_ready", fake_ensure_ready)
+    cfg2 = hybrid_config(tmp_path)
+    cfg2.input_dir.mkdir(parents=True, exist_ok=True)
+    src = cfg2.input_dir / "CVE-2025-3248.md"
+    from tests.orchestrator.conftest import SAMPLE_MD
+
+    src.write_text(SAMPLE_MD, encoding="utf-8")
+    factory = demo_worker_factory()
+    factory.dev_env = dev  # type: ignore[attr-defined]  # _active_dev_env() 据此识别混合形态
+    factory.scripts["builder"] = [
+        {"status": "stalled", "aborted": True, "error": "no progress for 120 s"},
+        "continue",
+    ]
+    gates = FakeGateRunner()
+    orch = AsyncOrchestrator(cfg2, gate_runner=gates, worker_factory=factory, clean_docker=False)
+    assert orch.hybrid
+    (result,) = await orch.run([src])
+    assert result.ok and orch.results[0].state.state.value == "done"
+    assert result.state.retries_for("builder") == 1
+    assert gates.calls_for("check_env_ready") == 1
+    assert ready_calls  # 混合形态在进入 Builder 前确保了 dev-env 就绪
+
+
+@pytest.mark.asyncio
 async def test_orchestrator_down_dev_env_flag(tmp_path: Path):
     from orchestrator.async_orchestrator import AsyncOrchestrator
     from orchestrator.gates import FakeGateRunner

@@ -5,7 +5,7 @@
  * Worker ──▶ {"type":"event","kind":...} | {"type":"settled",...} | {"type":"ready",...} | {"type":"log",...}
  */
 
-export type SettledStatus = "continue" | "pause" | "error";
+export type SettledStatus = "continue" | "pause" | "error" | "stalled";
 
 export interface PromptMessage {
   type: "prompt";
@@ -64,6 +64,8 @@ export interface SettledMessage {
   turn: number;
   /** 本轮是否因 abort 而结束。 */
   aborted: boolean;
+  /** 非正常结束原因（例如 status="stalled" 时的 "no progress for N s"）。 */
+  error?: string;
   /** pause 时的目标文件（便于编排器不解析 XML 也能路由）。 */
   target_file?: string;
   /** 结果块的协议格式错误说明（缺失 / 未闭合 / 状态无法识别 / pause 缺 target_file / 缺 message）；status 同时为 error。 */
@@ -72,7 +74,7 @@ export interface SettledMessage {
   status_source?: "literal" | "synonym";
 }
 
-export type EventKind = "tool_call" | "tool_result" | "text_delta" | "agent_settled" | "usage" | "guard_block" | "guard_terminate";
+export type EventKind = "tool_call" | "tool_result" | "text_delta" | "thinking" | "agent_settled" | "usage" | "guard_block" | "guard_terminate";
 
 export interface OutboundEvent {
   type: "event";

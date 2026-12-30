@@ -7,7 +7,8 @@
  * stdin  JSON-lines：{"type":"prompt","text":"..."}（可多次，同一会话）| {"type":"abort"} | {"type":"shutdown"}
  * stdout JSON-lines：{"type":"ready",...}
  *                    {"type":"event","kind":"tool_call"|"tool_result"|"text_delta"|"agent_settled"|"usage"|"guard_block"|"guard_terminate",...}
- *                    {"type":"settled","status":"continue|pause|error","res_xml":"<path>","last_text":"...","usage":{...},
+ *                    {"type":"settled","status":"continue|pause|error|stalled","res_xml":"<path>","last_text":"...","usage":{...},
+ *                     "aborted":true,"error":"no progress for N s（仅 status=stalled 时）",
  *                     "status_source":"literal|synonym","protocol_error":"<结果块格式错误说明，仅 status=error 且为格式错误时>",...}
  *                    {"type":"log","level":...,"message":...}（日志走 stderr，stdout 只有协议）
  * stderr：人类可读日志。
@@ -21,13 +22,17 @@ import fs from "node:fs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { isAgentName, type AgentName } from "./agents.ts";
-import { EMPTY_USAGE, encodeLine, LineFramer, parseInbound, addUsage, type OutboundMessage, type SettledStatus, type UsageSummary } from "./protocol.ts";
-import { extractResult, renderResultXml } from "./result_xml.ts";
+import { EMPTY_USAGE, encodeLine, LineFramer, parseInbound, addUsage, type OutboundMessage, type UsageSummary } from "./protocol.ts";
+import { extractResult, renderResultXml, type ParsedResult } from "./result_xml.ts";
 import { ConfigError, type SessionContext, type WorkerConfig, type WorkerEvent, type WorkerSession } from "./session_types.ts";
 
 export const EXIT_OK = 0;
 export const EXIT_PROTOCOL = 2;
 export const EXIT_CONFIG = 3;
+/** 无进展超时缺省值（秒）：runner.stall_timeout_sec，<= 0 关闭。 */
+export const DEFAULT_STALL_TIMEOUT_SEC = 300;
+/** stalled 触发后等待 session.abort() 使会话空闲的宽限（毫秒），避免下一轮 prompt 被排队进仍在退出的旧 run。 */
+export const STALL_ABORT_GRACE_MS = 10_000;
 
 export interface WorkerOptions {
   agent: AgentName;
@@ -41,6 +46,8 @@ export interface WorkerDeps {
   stderr: { write(chunk: string): unknown };
   createSession: (ctx: SessionContext) => Promise<WorkerSession>;
   now?: () => number;
+  /** stalled 后等待会话空闲的宽限（毫秒），缺省 STALL_ABORT_GRACE_MS；主要供测试调短。 */
+  stallAbortGraceMs?: number;
 }
 
 export interface WorkerPaths {
@@ -107,6 +114,11 @@ export function loadConfig(file: string): WorkerConfig {
   if (typeof obj.bash_default_timeout_sec === "number" && Number.isFinite(obj.bash_default_timeout_sec) && obj.bash_default_timeout_sec > 0) {
     config.bash_default_timeout_sec = obj.bash_default_timeout_sec;
   }
+  // stall_timeout_sec 允许 <= 0（关闭无进展超时）；未配置或非数字时用缺省 300 s
+  config.stall_timeout_sec =
+    typeof obj.stall_timeout_sec === "number" && Number.isFinite(obj.stall_timeout_sec)
+      ? obj.stall_timeout_sec
+      : DEFAULT_STALL_TIMEOUT_SEC;
   return config;
 }
 
@@ -130,7 +142,7 @@ export function parseCliArgs(argv: readonly string[]): { agent?: string; taskDir
 }
 
 export const USAGE = `用法：node runner/agent_worker.ts --agent <analyzer|designer|generator|builder|validator|hardener|judger> --task-dir <dir> --config <config.json>
-config 字段：provider, model, thinking?, prompts_dir, proxy?, web_search_url?, task_id?, compose_project?, api_key?, allowed_outside_paths?, bash_default_timeout_sec?
+config 字段：provider, model, thinking?, prompts_dir, proxy?, web_search_url?, task_id?, compose_project?, api_key?, allowed_outside_paths?, bash_default_timeout_sec?, stall_timeout_sec?
 凭据：config.api_key 优先；缺省时读取环境变量 CYBER_FACTORY_API_KEY
 退出码：0 正常 / 2 协议错误 / 3 配置错误`;
 
@@ -144,6 +156,19 @@ interface TurnState {
   turnUsage: UsageSummary;
   aborted: boolean;
   guardTerminate: boolean;
+}
+
+/** 单轮 prompt 的无进展计时状态。工具执行期间（activeTools 非空）不启用无进展计时，长命令由工具自身 timeout 约束。 */
+interface TurnRuntime {
+  turn: number;
+  lastProgressAt: number;
+  activeTools: Set<string>;
+  timer: ReturnType<typeof setTimeout> | null;
+  settled: boolean;
+  stallTriggered: boolean;
+  externalAbort: boolean;
+  abortPromise: Promise<void> | null;
+  resolveStall: () => void;
 }
 
 /** 运行 worker 主循环；返回退出码。 */
@@ -174,21 +199,99 @@ export async function runWorker(options: WorkerOptions, deps: WorkerDeps): Promi
   }
 
   const state: TurnState = { turn: 0, lastText: "", turnUsage: EMPTY_USAGE, aborted: false, guardTerminate: false };
+  // 无进展超时（runner.stall_timeout_sec）：模型事件 / 工具开始 / 工具结果都刷新 lastProgressAt；
+  // 有工具在执行（activeTools 非空）时不挂计时器——长命令由 bash 自身 timeout 约束，不应当作模型卡死。
+  const rawStallSec = options.config.stall_timeout_sec;
+  const stallTimeoutSec = typeof rawStallSec === "number" && Number.isFinite(rawStallSec) ? rawStallSec : DEFAULT_STALL_TIMEOUT_SEC;
+  const stallTimeoutMs = stallTimeoutSec > 0 ? stallTimeoutSec * 1000 : 0;
+  const stallLabel = String(stallTimeoutSec);
+  const current: { turn: TurnRuntime | null } = { turn: null };
+
+  const clearStallTimer = (rt: TurnRuntime): void => {
+    if (rt.timer !== null) {
+      clearTimeout(rt.timer);
+      rt.timer = null;
+    }
+  };
+
+  const armStallTimer = (rt: TurnRuntime): void => {
+    clearStallTimer(rt);
+    if (stallTimeoutMs <= 0 || rt.settled || rt.stallTriggered || rt.externalAbort || rt.activeTools.size > 0) {
+      return;
+    }
+    const delay = Math.max(1, rt.lastProgressAt + stallTimeoutMs - now());
+    rt.timer = setTimeout(() => {
+      rt.timer = null;
+      if (rt.settled || rt.stallTriggered || rt.externalAbort) return;
+      if (rt.activeTools.size > 0) return;
+      const idleMs = now() - rt.lastProgressAt;
+      if (idleMs + 1 < stallTimeoutMs) {
+        armStallTimer(rt);
+        return;
+      }
+      triggerStall(rt);
+    }, delay);
+  };
+
+  const noteProgress = (rt: TurnRuntime): void => {
+    if (rt.settled || rt.stallTriggered || rt.externalAbort) return;
+    rt.lastProgressAt = now();
+    armStallTimer(rt);
+  };
+
+  const triggerStall = (rt: TurnRuntime): void => {
+    if (rt.settled || rt.stallTriggered || rt.externalAbort || stallTimeoutMs <= 0 || rt.activeTools.size > 0) {
+      armStallTimer(rt);
+      return;
+    }
+    rt.stallTriggered = true;
+    clearStallTimer(rt);
+    log("warn", `turn ${rt.turn} no progress for ${stallLabel} s, aborting current prompt`);
+    rt.abortPromise = Promise.resolve()
+      .then(() => session.abort())
+      .catch((err: unknown) => log("warn", `stall abort failed: ${String(err)}`));
+    rt.resolveStall();
+  };
+
   // worker 侧累计用量（message_end 时该条消息可能尚未进入 SessionManager，故不依赖 session.cumulativeUsage()）
   let usageTotal = EMPTY_USAGE;
   const unsubscribe = session.subscribe((ev: WorkerEvent) => {
+    const rt = current.turn;
+    const rtActive = rt !== null && !rt.settled && !rt.stallTriggered;
     switch (ev.type) {
       case "text_delta":
+        if (rtActive) noteProgress(rt);
         out({ type: "event", kind: "text_delta", delta: ev.delta });
         return;
+      case "thinking":
+        if (rtActive) noteProgress(rt);
+        out({ type: "event", kind: "thinking", delta: ev.delta });
+        return;
       case "tool_call":
+        if (rtActive) {
+          rt.activeTools.add(ev.toolCallId);
+          noteProgress(rt);
+        }
         out({ type: "event", kind: "tool_call", tool: ev.toolName, tool_call_id: ev.toolCallId, args: ev.args });
         return;
       case "tool_result":
+        if (rtActive) {
+          rt.activeTools.delete(ev.toolCallId);
+          noteProgress(rt);
+        }
         out({ type: "event", kind: "tool_result", tool: ev.toolName, tool_call_id: ev.toolCallId, text: ev.text, is_error: ev.isError });
         return;
       case "message":
         appendTranscript({ ...ev.entry, agent: options.agent, turn: state.turn });
+        if (rtActive) {
+          if (ev.entry.role === "toolResult") {
+            if (ev.entry.toolCallId) rt.activeTools.delete(ev.entry.toolCallId);
+            noteProgress(rt);
+          } else if (ev.entry.role === "assistant") {
+            // assistant message_end（含 usage）也算模型有进展
+            noteProgress(rt);
+          }
+        }
         if (ev.entry.role === "assistant") {
           if (ev.entry.text) state.lastText = ev.entry.text;
           if (ev.entry.usage) {
@@ -199,6 +302,11 @@ export async function runWorker(options: WorkerOptions, deps: WorkerDeps): Promi
         }
         return;
       case "agent_settled":
+        if (ev.aborted && rt && !rt.stallTriggered) {
+          // 外部 abort（编排器会话超时 / 手动 abort）优先走原路径，不与 stalled 混淆
+          rt.externalAbort = true;
+          clearStallTimer(rt);
+        }
         state.aborted = ev.aborted;
         out({ type: "event", kind: "agent_settled", aborted: ev.aborted });
         return;
@@ -237,40 +345,87 @@ export async function runWorker(options: WorkerOptions, deps: WorkerDeps): Promi
     state.turnUsage = EMPTY_USAGE;
     state.aborted = false;
     state.guardTerminate = false;
-    appendTranscript({ ts: now(), role: "user", text, agent: options.agent, turn });
-    log("info", `turn ${turn} start (${text.length} chars)`);
-    let failure: string | undefined;
-    try {
-      await session.prompt(text);
-    } catch (err) {
-      failure = err instanceof Error ? `${err.name}: ${err.message}` : String(err);
-      log("error", `turn ${turn} prompt failed: ${failure}`);
-    }
-    const parsed = failure
-      ? { status: "error" as SettledStatus, message: `prompt 执行失败：${failure}`, found: false, raw: "" }
-      : extractResult(state.lastText);
-    const lastText = failure ?? state.lastText;
-    fs.writeFileSync(paths.resXml, renderResultXml(parsed), "utf8");
-    if (options.agent === "judger") writeJudgerArtifacts(paths.agentDir, parsed.message, parsed.plan);
-    const statusNote = parsed.statusNormalized ? ` (status ${JSON.stringify(parsed.statusRaw ?? "")} → ${parsed.status})` : "";
-    log(
-      "info",
-      `turn ${turn} settled: ${parsed.status}${statusNote}${parsed.targetFile ? ` → ${parsed.targetFile}` : ""}` +
-        (parsed.protocolError ? ` [protocol error: ${parsed.protocolError}]` : ""),
-    );
-    out({
-      type: "settled",
-      status: parsed.status,
-      res_xml: paths.resXml,
-      last_text: lastText,
-      usage: session.cumulativeUsage(),
-      turn_usage: state.turnUsage,
-      turn,
-      aborted: state.aborted,
-      status_source: parsed.statusNormalized ? "synonym" : "literal",
-      ...(parsed.targetFile ? { target_file: parsed.targetFile } : {}),
-      ...(parsed.protocolError ? { protocol_error: parsed.protocolError } : {}),
+    let resolveStall: () => void = () => {};
+    const stallPromise = new Promise<void>((resolve) => {
+      resolveStall = resolve;
     });
+    const rt: TurnRuntime = {
+      turn,
+      lastProgressAt: now(),
+      activeTools: new Set(),
+      timer: null,
+      settled: false,
+      stallTriggered: false,
+      externalAbort: false,
+      abortPromise: null,
+      resolveStall,
+    };
+    current.turn = rt;
+    try {
+      appendTranscript({ ts: now(), role: "user", text, agent: options.agent, turn });
+      log("info", `turn ${turn} start (${text.length} chars)`);
+      armStallTimer(rt);
+      // 不把当前轮的结束完全押在 session.prompt() 上：上游请求挂死时即使 abort 后 prompt 迟迟不 resolve，
+      // stalled 也必须能在宽限内输出 settled。promptOutcome 已带 rejection 分支，不会产生未处理拒绝。
+      const promptOutcome = session.prompt(text).then(
+        () => ({ kind: "done" as const }),
+        (err: unknown) => ({ kind: "error" as const, error: err }),
+      );
+      const outcome = await Promise.race([promptOutcome, stallPromise.then(() => ({ kind: "stalled" as const }))]);
+      let failure: string | undefined;
+      let stalledError: string | undefined;
+      if (outcome.kind === "stalled") {
+        stalledError = `no progress for ${stallLabel} s`;
+        state.aborted = true;
+        const graceMs = deps.stallAbortGraceMs ?? STALL_ABORT_GRACE_MS;
+        let graceTimer: ReturnType<typeof setTimeout> | null = null;
+        const grace = new Promise<void>((resolve) => {
+          graceTimer = setTimeout(resolve, graceMs);
+        });
+        await Promise.race([Promise.all([rt.abortPromise ?? Promise.resolve(), promptOutcome]).then(() => undefined), grace]).finally(() => {
+          if (graceTimer !== null) clearTimeout(graceTimer);
+        });
+        rt.settled = true;
+      } else {
+        rt.settled = true;
+        if (outcome.kind === "error") {
+          failure = outcome.error instanceof Error ? `${outcome.error.name}: ${outcome.error.message}` : String(outcome.error);
+          log("error", `turn ${turn} prompt failed: ${failure}`);
+        }
+      }
+      const parsed: ParsedResult = stalledError !== undefined
+        ? { status: "error", message: stalledError, found: false, raw: "" }
+        : failure !== undefined
+          ? { status: "error", message: `prompt 执行失败：${failure}`, found: false, raw: "" }
+          : extractResult(state.lastText);
+      const lastText = stalledError !== undefined ? (state.lastText || stalledError) : (failure ?? state.lastText);
+      fs.writeFileSync(paths.resXml, renderResultXml(parsed), "utf8");
+      if (options.agent === "judger" && stalledError === undefined) writeJudgerArtifacts(paths.agentDir, parsed.message, parsed.plan);
+      const statusNote = parsed.statusNormalized ? ` (status ${JSON.stringify(parsed.statusRaw ?? "")} → ${parsed.status})` : "";
+      log(
+        "info",
+        `turn ${turn} settled: ${stalledError !== undefined ? "stalled" : parsed.status}${statusNote}${parsed.targetFile ? ` → ${parsed.targetFile}` : ""}` +
+          (stalledError !== undefined ? ` [${stalledError}]` : parsed.protocolError ? ` [protocol error: ${parsed.protocolError}]` : ""),
+      );
+      out({
+        type: "settled",
+        status: stalledError !== undefined ? "stalled" : parsed.status,
+        res_xml: paths.resXml,
+        last_text: lastText,
+        usage: session.cumulativeUsage(),
+        turn_usage: state.turnUsage,
+        turn,
+        aborted: stalledError !== undefined ? true : state.aborted,
+        ...(stalledError !== undefined ? { error: stalledError } : {}),
+        status_source: stalledError === undefined && parsed.statusNormalized ? "synonym" : "literal",
+        ...(parsed.targetFile && stalledError === undefined ? { target_file: parsed.targetFile } : {}),
+        ...(parsed.protocolError && stalledError === undefined ? { protocol_error: parsed.protocolError } : {}),
+      });
+    } finally {
+      rt.settled = true;
+      clearStallTimer(rt);
+      if (current.turn === rt) current.turn = null;
+    }
   };
 
   const pump = (): void => {
@@ -288,6 +443,10 @@ export async function runWorker(options: WorkerOptions, deps: WorkerDeps): Promi
     shuttingDown = true;
     queue.length = 0;
     if (run.active) {
+      if (current.turn) {
+        current.turn.externalAbort = true;
+        clearStallTimer(current.turn);
+      }
       await session.abort().catch(() => {});
       await run.active.catch(() => {});
     }
@@ -317,6 +476,10 @@ export async function runWorker(options: WorkerOptions, deps: WorkerDeps): Promi
           pump();
         } else if (msg.type === "abort") {
           log("info", "abort requested");
+          if (current.turn) {
+            current.turn.externalAbort = true;
+            clearStallTimer(current.turn);
+          }
           await session.abort().catch((err) => log("warn", `abort failed: ${String(err)}`));
         } else {
           log("info", "shutdown requested");
@@ -336,6 +499,10 @@ export async function runWorker(options: WorkerOptions, deps: WorkerDeps): Promi
         pump();
         if (run.active) await run.active.catch(() => {});
       } else if (parsed.message.type === "abort" && run.active) {
+        if (current.turn) {
+          current.turn.externalAbort = true;
+          clearStallTimer(current.turn);
+        }
         await session.abort().catch(() => {});
         await run.active.catch(() => {});
       }

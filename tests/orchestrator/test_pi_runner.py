@@ -74,7 +74,8 @@ async def test_prompt_returns_settled_and_accumulates_usage(config: Config, tmp_
     assert w.worker_config_path.exists()
     cfg = json.loads(w.worker_config_path.read_text(encoding="utf-8"))
     # 字段与 runner/agent_worker.ts loadConfig() 一致；不含任何机密
-    assert set(cfg) == {"provider", "model", "thinking", "prompts_dir", "task_id", "compose_project", "allowed_outside_paths"}
+    assert set(cfg) == {"provider", "model", "thinking", "prompts_dir", "task_id", "compose_project", "allowed_outside_paths", "stall_timeout_sec"}
+    assert cfg["stall_timeout_sec"] == 300.0  # 缺省无进展超时
     assert cfg["compose_project"] == "cf-task"  # docker_project_name("cf-", "task")：guard 严格比对用
     assert cfg["allowed_outside_paths"] == []  # 临时仓库无 templates/
     assert cfg["provider"] == "magpie" and cfg["model"] == "glm-5.4" and cfg["thinking"] == "medium"
@@ -199,6 +200,55 @@ async def test_api_key_never_written_under_task_dir_but_passed_via_env(config: C
     # 未配置密钥时不下发
     config.data["models"]["api_key"] = None
     assert "CYBER_FACTORY_API_KEY" not in PiWorker(config, AgentType.ANALYZER, task_dir, command=[sys.executable, str(script), str(dump)]).worker_env() or not PiWorker(config, AgentType.ANALYZER, task_dir, command=[sys.executable, str(script), str(dump)]).api_key()
+
+
+STALLED_THEN_CONTINUE_WORKER = textwrap.dedent(
+    """
+    import json, sys
+    n = 0
+    for line in sys.stdin:
+        if not line.strip():
+            continue
+        msg = json.loads(line)
+        if msg.get("type") == "prompt":
+            n += 1
+            if n == 1:
+                print(json.dumps({"type": "settled", "status": "stalled", "aborted": True,
+                                  "error": "no progress for 300 s", "last_text": "no progress for 300 s",
+                                  "turn": n, "turn_usage": {"input": 10, "output": 2, "total": 12, "cost": 0.002}}), flush=True)
+            else:
+                print(json.dumps({"type": "settled", "status": "continue", "aborted": False, "last_text": "ok",
+                                  "turn": n, "turn_usage": {"input": 5, "output": 1, "total": 6, "cost": 0.001}}), flush=True)
+        elif msg.get("type") in ("shutdown", "abort"):
+            if msg.get("type") == "shutdown":
+                break
+    """
+)
+
+
+@pytest.mark.asyncio
+async def test_pi_worker_parses_stalled_settled_and_keeps_session_for_retry(config: Config, tmp_path: Path):
+    """worker 自行报告 status=stalled（非 Python 侧整轮超时）时：PiWorker 不覆盖为 timeout、不标 timed_out，进程可继续复用。"""
+    script = tmp_path / "stalled_worker.py"
+    script.write_text(STALLED_THEN_CONTINUE_WORKER, encoding="utf-8")
+    config.data["runner"]["stall_timeout_sec"] = 300
+    w = make_worker(config, tmp_path, script)
+    s = await w.prompt("go")
+    assert s.status == "stalled" and not s.ok
+    assert s.aborted is True and s.timed_out is False
+    assert s.error == "no progress for 300 s" and s.protocol_error is None
+    assert s.usage["input"] == 10 and w.alive
+    s2 = await w.prompt("resume")
+    assert s2.status == "continue" and w.alive
+    await w.shutdown()
+
+
+def test_worker_config_carries_stall_timeout_default_and_disable(config: Config, tmp_path: Path):
+    w = PiWorker(config, AgentType.BUILDER, tmp_path / "task", command=["node", "x"])
+    assert json.loads(w.write_worker_config().read_text(encoding="utf-8"))["stall_timeout_sec"] == 300.0
+    for value in (45, 0, -1):
+        config.data["runner"]["stall_timeout_sec"] = value
+        assert json.loads(w.write_worker_config().read_text(encoding="utf-8"))["stall_timeout_sec"] == float(value)
 
 
 def test_worker_config_carries_bash_default_timeout_only_when_configured(config: Config, tmp_path: Path):

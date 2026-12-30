@@ -861,6 +861,78 @@ async def test_creator_protocol_error_during_pause_routing_is_reasked(config, cv
     assert any("合规的 <result> 块" in p for p in generator.prompts[1:])
 
 
+def _stalled(sec: int = 300) -> dict:
+    return {
+        "status": "stalled",
+        "aborted": True,
+        "error": f"no progress for {sec} s",
+        "last_text": "",
+        "turn_usage": {"input": 5, "output": 1, "total": 6, "cost": 0.001},
+    }
+
+
+async def test_stalled_retries_from_existing_artifacts_without_gate_failure(config, cve_md):
+    """status=stalled 是可重试基础设施中断：计入该 agent 重试、不跑门禁、不记 protocol_error，提示从已有产物继续。"""
+    gates = FakeGateRunner()
+    orch = make_orchestrator(config, scripts={"builder": [_stalled(), "continue"]}, gate_runner=gates)
+    result = await run_one(orch, cve_md)
+    assert result.ok, result.status
+    assert result.state.state is TaskState.DONE
+    assert result.state.retries_for("builder") == 1
+    assert result.state.protocol_errors == {}
+    assert gates.calls_for("check_env_ready") == 1  # stalled 轮没有运行门禁；只有 continue 后那一次
+    rec = result.state.gate_results["check_env_ready"]
+    assert rec.ok and rec.attempts == 1
+    builder = workers_of(orch.worker_factory, "builder")[0]
+    assert len(builder.prompts) == 2
+    assert "上一轮因模型无响应而中断，工作目录中的已完成产物仍然有效，请从中断处继续" in builder.prompts[1]
+    assert "no progress for 300 s" in builder.prompts[1]
+    assert result.state.termination is None
+
+
+async def test_stalled_exhausts_agent_retries_without_recording_gate_failure(config, cve_md):
+    config.data["orchestrator"]["max_retries"] = 2
+    gates = FakeGateRunner()
+    orch = make_orchestrator(config, scripts={"builder": _stalled(120)}, gate_runner=gates)
+    result = await run_one(orch, cve_md)
+    assert not result.ok and result.state.state is TaskState.FAILED
+    assert result.state.retries_for("builder") == 3  # max_retries=2 → 第 3 次 stall 时计数到 3 超限
+    assert len(workers_of(orch.worker_factory, "builder")[0].prompts) == 3  # 初始 1 次 + 2 次重试 prompt；超限后不再发第 4 次
+    assert result.state.termination is not None
+    assert result.state.termination.stage == "built"
+    assert "builder" in result.state.termination.reason and "no progress for 120 s" in result.state.termination.reason
+    assert gates.calls_for("check_env_ready") == 0
+    assert "check_env_ready" not in result.state.gate_results  # 从未产生 check_env_ready 门禁失败记录
+    assert result.state.protocol_errors == {}
+
+
+async def test_stalled_during_creator_feedback_counts_creator_retry_not_builder(config, cve_md):
+    orch = make_orchestrator(config, scripts={
+        "builder": [{"status": "pause", "target_file": ".factory/docker_requirements.md", "reason": "需要补充端口"}, "continue"],
+        "generator": [_stalled(), "continue"],
+    })
+    result = await run_one(orch, cve_md)
+    assert result.ok, result.status
+    assert result.state.retries_for("generator") == 1  # stalled 的是 generator，重试计在 generator 头上
+    assert result.state.retries_for("builder") == 0
+    assert result.state.protocol_errors == {}
+    generator = workers_of(orch.worker_factory, "generator")[0]
+    assert any("上一轮因模型无响应而中断，工作目录中的已完成产物仍然有效，请从中断处继续" in p for p in generator.prompts[1:])
+
+
+async def test_judger_stalled_uses_stall_retry_prompt_and_counts_retry(config, cve_md):
+    from orchestrator.demo import demo_worker_factory
+
+    default_judger = demo_worker_factory().scripts["judger"]
+    orch = make_orchestrator(config, scripts={"judger": [_stalled(60), default_judger]})
+    result = await run_one(orch, cve_md)
+    assert result.ok, result.status
+    assert result.state.retries_for("judger") == 1
+    assert result.state.protocol_errors == {}
+    judger = workers_of(orch.worker_factory, "judger")[0]
+    assert "上一轮因模型无响应而中断，工作目录中的已完成产物仍然有效，请从中断处继续" in judger.prompts[1]
+
+
 async def test_normalize_settled_reads_protocol_error_and_status_source():
     from orchestrator.models import AgentType
     from orchestrator.pi_runner import normalize_settled

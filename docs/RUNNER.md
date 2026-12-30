@@ -36,12 +36,14 @@ Worker ──▶ {"type":"ready","agent":"...","pid":123,"model":"provider/model
 Worker ──▶ {"type":"event","kind":"tool_call","tool":"read","tool_call_id":"...","args":{...}}
 Worker ──▶ {"type":"event","kind":"tool_result","tool":"read","tool_call_id":"...","text":"...","is_error":false}
 Worker ──▶ {"type":"event","kind":"text_delta","delta":"..."}
+Worker ──▶ {"type":"event","kind":"thinking","delta":"..."}
 Worker ──▶ {"type":"event","kind":"usage","usage":{...},"turn_usage":{...},"usage_total":{...}}
 Worker ──▶ {"type":"event","kind":"agent_settled","aborted":false}
 Worker ──▶ {"type":"event","kind":"guard_block"|"guard_terminate","tool":"...","reason":"...","terminate":false}
-Worker ──▶ {"type":"settled","status":"continue|pause|error","res_xml":"<path>","last_text":"...",
+Worker ──▶ {"type":"settled","status":"continue|pause|error|stalled","res_xml":"<path>","last_text":"...",
                      "usage":{...},"turn_usage":{...},"turn":1,"aborted":false,"status_source":"literal|synonym",
-                     "target_file":"(pause 时)", "protocol_error":"(仅结果块格式错误且 status=error 时)"}
+                     "target_file":"(pause 时)", "protocol_error":"(仅结果块格式错误且 status=error 时)",
+                     "error":"no progress for N s（仅 status=stalled 时，此时 aborted=true）"}
 ```
 
 - 一行一个 JSON（UTF-8，`\n` 结尾）；stdout **只有**协议消息，人类可读日志走 stderr。
@@ -49,6 +51,13 @@ Worker ──▶ {"type":"settled","status":"continue|pause|error","res_xml":"<p
 - `status_source`：`literal`（`<status>` 原文就是 `continue|pause|error`）或 `synonym`（由"暂停 / 继续 / 错误"等同义词映射而来，见"每轮结束时的落盘"）。
 - `protocol_error`：回复结尾没有合规的 `<result>` 块（缺失 / 未闭合 / 状态无法识别 / pause 缺 `target_file` / 缺 `message`）时的说明；
   此时 `status` 为 `error`，但编排器把它与 agent 自己返回的 `error` 分开处理（`orchestrator.max_protocol_errors`，不计入门禁重试）。
+- **无进展超时（`worker-config.json` 的 `stall_timeout_sec`，缺省 `300` 秒；`<= 0` 关闭）**：每轮 `prompt` 开始时起计时，
+  收到模型的任何进展（`text_delta`、`thinking`、`tool_call`、`tool_result`、assistant `message` / `usage`）即刷新最近进展时间；
+  **工具执行期间（存在尚未返回 `tool_result` 的工具调用）不启用无进展计时**，长命令由工具自身的 `timeout`（bash 缺省 900s）约束。
+  超过 `stall_timeout_sec` 没有任何进展时，worker 调用 `session.abort()`（并在一个内部宽限内等待会话空闲，避免下一轮 prompt 被排进旧 run），
+  输出 `status: "stalled"`、`aborted: true`、`error: "no progress for N s"` 的 `settled`（不带 `protocol_error`，`res_xml` 写 `<status>error</status>`）。
+  编排器把它识别为可重试的基础设施错误：计入该 agent 的 `retries`（`max_retries` 上限），但不运行门禁、不记为门禁失败。
+  会话总时长超时（`agents.timeouts.<agent>`，由 Python 侧 `PiWorker` 计时并发送 `abort`）保持不变，作为最终兜底。
 - `usage` / `turn_usage` / `usage_total`：`{input, output, cacheRead, cacheWrite, total, cost}`。
 - stdin 关闭（EOF）等价于 `shutdown`：等待进行中的轮次结束后以 0 退出。
 - 退出码：`0` 正常；`2` 协议错误（非法 JSON、未知 `type`、`prompt` 缺少 `text`）；`3` 配置错误（参数、config、提示词文件、模型或凭据）。
