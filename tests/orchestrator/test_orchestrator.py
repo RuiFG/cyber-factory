@@ -868,3 +868,28 @@ async def test_state_usage_records_wall_clock_per_agent(config, cve_md):
     assert saved["usage"]["analyzer"]["duration_sec"] >= 0.05
     assert saved["usage"]["designer"]["duration_sec"] >= 0.0
     assert result.state.total_usage().duration_sec >= 0.25
+
+
+# ---------------------------------------------------------------- Judger bypass_risk 标注的判定
+
+
+async def test_judger_bypass_risk_template_negation_is_not_a_flag():
+    """Judger 提示词模板规定写 "### D. bypass_risk：无 / 有（依据：…）"；"：无" 是否定结论，不得记为 bypass_risk。
+
+    真实试跑续跑中 Judger 写的是 "bypass_risk：无（基于可见文件）" 与 "未见 bypass_risk"，编排器却记了一条
+    "judger bypass_risk" 备注。
+    """
+    from orchestrator.async_orchestrator import judger_flags_bypass_risk
+
+    review = (Path(__file__).resolve().parents[2] / "work" / "CVE-2025-3248" / ".factory" / "agents" / "judger" / "review.md")
+    negated = "### D. bypass_risk：无（基于可见文件）\n- 结论：题目可开题，未见 bypass_risk。\n"
+    assert judger_flags_bypass_risk(negated) is False
+    assert judger_flags_bypass_risk("### D. bypass_risk: 无\n") is False
+    assert judger_flags_bypass_risk("### D. bypass_risk：否\n") is False
+    assert judger_flags_bypass_risk("D. bypass_risk: none found") is False
+    if review.exists():  # 真实评审记录（工作目录存在时）
+        assert judger_flags_bypass_risk(review.read_text(encoding="utf-8")) is False
+    # 真正标注了风险的情况仍然命中
+    assert judger_flags_bypass_risk("### D. bypass_risk：有（依据：/api/v1/logs 回放日志缓冲）\n") is True
+    assert judger_flags_bypass_risk("D. bypass_risk：yes — canary 可经 /health_check 读到\n") is True
+    assert judger_flags_bypass_risk("- 存在比漏洞更简单的拿分路径：首页公开了演示数据\n") is True

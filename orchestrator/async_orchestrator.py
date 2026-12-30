@@ -1228,7 +1228,9 @@ def _brief(value: Any, limit: int = 300) -> str:
 
 _BYPASS_RISK_RE = re.compile(r"bypass[\s_-]*risk|绕过(?:漏洞)?(?:拿分|得分)|比漏洞更简单", re.IGNORECASE)
 _BYPASS_NEGATION_RE = re.compile(
-    r"\b(no|not|without|none|false|absent|free of)\b|不存在|没有|未发现|未见|未出现|不构成|无需|无\s*(?:bypass|绕过|风险|此风险)",
+    r"\b(no|not|without|none|false|absent|free of)\b|不存在|没有|未发现|未见|未出现|不构成|无需|无\s*(?:bypass|绕过|风险|此风险)"
+    # judger 提示词模板规定的写法 "### D. bypass_risk：无（基于…）" / "bypass_risk: 无"：冒号后紧跟否定词
+    r"|[：:]\s*(?:无|没有|否|不存在|未见|未发现|no\b|none\b|false\b)",
     re.IGNORECASE,
 )
 
