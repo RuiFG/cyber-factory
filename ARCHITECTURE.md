@@ -985,3 +985,11 @@ gates:
 - **4 题回放（动态子项实跑 Docker，未放宽判据）**：Kanboard 通过；Vite 仍被拦住——真泄露 `OPERATIONS.md` 由派生基线探到（owner builder），不再依赖 Generator 的清单；memos 与 WeGIA 与 §13.3 的预期不符，但都是**真实问题**而非误报：memos 的线索笔记（pferrand 的 PUBLIC memo）含 `/canary/32537214.png`——既是 `attack_chain` 第 2 步的线索、又被 `leak_guard.vuln_params` 列为泄露，与 Vite 同类的设计自相矛盾（§13.1 的"全部 memos"是旧 detail 只显示前 6 条造成的误读，现 detail 按位置汇总）；WeGIA 的入口页仍打印上游机构 / 作者 token（`Cefet/RJ`、`nilsonmori`，Designer 新增的非同源 `extra_tokens`，surface 的 remedy 未实现）——品牌替换没生效，与可解性失败同根因，路由到 builder。
 - **可解性回放**：Kanboard 的 CSRF 登录流在补 `source` + `extract csrf_token` + `[200, 302]` 后通过；Vite 的针脚修正后通过；WeGIA 在 cookie / 表单 / `extract` 补齐后**仍失败**并路由到 builder（对照用例守住）。
 - **仍然开放**：声明 / 答案的划分是启发式（`extra_tokens` 与产品名互为子串或形如版本号即视为声明），更稳的做法是显式别名列表（`reskin.product_aliases`，未做）；派生基线不是爬虫，子目录文件仍靠 Generator 列全或 Designer 声明 `served_root`；"题面明说不打印则禁止断言"是提示词规则，结构校验识别不了否定句。
+
+### Kanboard 单题续跑（2026-12-31）：第一道到达 `done` 的校准题
+
+Kanboard 以 `--resume --retry-failed`（只含本题的输入、单题 / 批次上限 $20）单独续跑两次后到达 `done`（两次合计 +$2.40 / 累计 $14.84），交付包 `dist/CAL-2026-12/tasks/cf-639-lantern--base--s51918268/`，包级静态门禁 0 失败。新判据下 `check_zero_leak` 一次通过；`check_instruction_solvable` 在 Designer 修订题面后通过，修法 B 的 cookie / 表单 / `extract` 登录流在真实环境上跑通。续跑中定位并修复的问题与尚未处理的事项见 [`docs/pilot/KANBOARD_RESUME_REPORT.md`](docs/pilot/KANBOARD_RESUME_REPORT.md)：
+
+- **宿主端口**：`HOST_PORT=18268`（seed 派生）落在本机 10000–64999 的动态端口范围，被出站连接占作临时端口后 `listen` 报 WSAEACCES，compose 只报 `ports are not available`；Builder 改为 8268（< 10000）。`agents/builder.md` 对 `HOST_PORT` 的选取尚无指引。
+- **`--retry-failed` 保留 `feedback_depth`**（已修）：上一轮在同一阶段用掉的 pause 路由预算会让恢复后的第一次门禁反馈立刻 `feedback depth exceeded`；现在与 `retries` / `protocol_errors` 一起清零（§10）。
+- **`unknown` 与缺省路由**："环境未能启动"（`EXIT_UNKNOWN`）被当作门禁失败路由给 Builder（这次恰好由 Builder 修好）；Judger 断言了题面提到但页面不打印的字符串时缺省路由给 Designer（约 20 分钟 / $1.5），而让 Judger 放弃该断言更便宜——候选的修法 C 可以在这里发挥作用。
