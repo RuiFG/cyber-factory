@@ -49,13 +49,13 @@
 - **Stage 6 可选**：`orchestrator.rungs` 含 `r2/r3/r4`（`l6` 视为 `r4`）且 `design.rungs` 声明了对应档位时才进入；Hardener `error` 或 `check_rung_delta` 重试耗尽 → 该 rung `not_applicable`，BASE 照常交付。
 - **Stage 7**：Judger 只读评审（`plan.json` + 评审意见）→ `check_instruction_lint` / `check_instruction_solvable` / `check_zero_leak` / `check_hygiene` → Packager（自动清理 §13 残留）→ `check_package_ready` → `done`。
 - **终止态**：`unsuitable(reason)`（仅 Analyzer `error`）、`failed(stage, reason)`（stage 为该阶段的目标状态名，如 `failed(validated, ...)`），人工复核队列即 `state.json` 中 `termination.kind == "failed"` 的题。
-- **跳过（§13）**：`skipped(host_prereq)`，与 `unsuitable` / `failed` 并列但**不计入失败**。Stage 4 的 `check_host_prereq` 返回退出码 2（无法判定）时，记录 `skip_reason`、宿主事实（cgroup 版本、CPU 数、内存、`docker info`）与 task.toml `[host]` 的要求及未满足项；Stage 4–6 依赖 Docker 的门禁（`check_env_ready`、`check_exploit_ready`、`check_fixed_negative`、`check_no_bypass`、`check_evidence_live`、`check_rung_delta`）直接记为 SKIP（`attempts=0`，不重试），不启动 Builder / Validator；题目不进入 `dist/`。批次结束后清单写入 `logs/<batch>/skipped.json`（task_id、CVE、skip_reason、宿主事实、所需前置条件、未满足项），报告 md 中单列。
+- **跳过（§13）**：`skipped(host_prereq)`，与 `unsuitable` / `failed` 并列但**不计入失败**。Stage 4 的 `check_host_prereq` 返回退出码 2（无法判定）时，记录 `skip_reason`、宿主事实（cgroup 版本、CPU 数、内存、`docker info`）与 task.toml `[host]` 的要求及未满足项；Stage 4–6 依赖 Docker 的门禁（`check_env_ready`、`check_exploit_ready`、`check_fixed_negative`、`check_no_bypass`、`check_evidence_live`、`check_rung_delta`）直接记为 SKIP（`attempts=0`，不重试），不启动 Builder / Validator；题目不进入 `dist/`。批次结束后清单写入 `logs/<batch>/skipped.json`（task_id、CVE、skip_reason、宿主事实、所需前置条件、未满足项），报告 md 中单列。另一种跳过原因是 `skipped(cost_limit)`（§3 费用上限：批次费用已超限时，尚未开始的题不启动），同样进 `skipped.json` 与报告，不计入失败。
 - **续跑 `skipped(host_prereq)`**：宿主前置条件满足后执行 `--resume`，编排器清除 SKIP 的门禁记录与 `check_host_prereq` 的旧结果，
   状态恢复为跳过前的阶段（history 中最后一次迁移的 `from`，Stage 4 即 `generated`），重新从 Stage 4 开始：先重跑 `check_host_prereq`——
   通过（exit 0）或宿主明确不满足（exit 1，只记录）都继续 Builder；仍无法判定则再次 `skipped(host_prereq)`。续跑后不再 skipped 的题会从
   `skipped.json` 中移除。不带 `--resume` 的运行由 Intake 重置状态，按全新题目处理；`--gates-only` 不会改变 skipped 状态。
 
-`state.json`（`work/<CVE-ID>/.factory/state.json`）主要字段：`task_id`、`state`、`rung`、`retries`、`protocol_errors`（各 agent 的结果块格式错误次数，与 `retries` 分开）、`feedback_depth`、`history`、`stage_fingerprint`、`gate_results`（每条含 `skipped` / `detail`）、`models`（每个会话的 provider/model）、`usage`（每 agent token、费用与累计墙钟耗时 `duration_sec`——每轮 prompt 的耗时累加，含等待 abort 的时间）、`rungs`、`termination`、`skip`（跳过原因、宿主事实、前置条件）。
+`state.json`（`work/<CVE-ID>/.factory/state.json`）主要字段：`task_id`、`state`、`rung`、`retries`、`protocol_errors`（各 agent 的结果块格式错误次数，与 `retries` 分开）、`feedback_depth`、`history`（每条含 `from` / `to` / `gate` / `at`，可选 `note`；`--retry-failed` 的恢复记录另有 `reason: "retry-failed"` 与 `original_reason`）、`stage_fingerprint`、`gate_results`（每条含 `skipped` / `detail`）、`models`（每个会话的 provider/model）、`usage`（每 agent token、费用与累计墙钟耗时 `duration_sec`——每轮 prompt 的耗时累加，含等待 abort 的时间）、`timing`（`queued_sec` 排队等待秒数 + `stages.<目标状态>.{exec_sec, runs, first_started_at, last_ended_at}` 各阶段实际执行用时，二者分开、跨 `--resume` 累计）、`rungs`、`termination`、`skip`（跳过原因、宿主事实、前置条件）。
 
 > 工作目录按 CVE 编号命名（`work/CVE-YYYY-NNNNN/`）：`task_id` 中的 `task_slug` 在 Stage 2 之后才由 Designer 产出，而会话 `cwd` 不能中途搬迁。`task_id` 记录在 `state.json`，并用作交付包目录名。
 
@@ -73,6 +73,7 @@
 | 基础设施错误恢复（`crashed` / 连接断开） | `orchestrator.crash_backoff_sec`（缺省 3 秒，`<= 0` 关闭） | 覆盖 `settled.status == "crashed"` 或 `settled.error` 含 `Connection lost` / `worker stdout closed` 的情况，并与 `stalled` **共用同一套 `_infra_recovery` 路径**：计入该 agent 的 `retries`（超限判 `failed`，不运行门禁、不记门禁失败、不动 `protocol_errors`），`crashed` 先 `shutdown()` 旧 worker，随后统一退避 `crash_backoff_sec`（`stalled` 也退避，保证相邻两次基础设施错误不同秒连发），再 `start()` 新进程，发送 `crash_retry_prompt`（“上一轮因 worker 进程中断，工作目录中已完成的产物仍然有效，请从中断处继续”）。`_agent_stage`、`_deliver_feedback`（计创建者自身重试）与 Judger 循环一致。`PiWorker` 层另在 `prompt()` 入口检测死进程 / stdout EOF / 断管道并先完整 `shutdown()`（清理 reader/stderr 任务与 pending future）再 `start()`，`start()` 收到 `ready`（`runner.ready_timeout_sec` 上限）后才发送 prompt，stdin 发送遇 `ConnectionResetError` / `BrokenPipeError` 立即返回 `crashed`。混合形态同样生效 |
 | 协议格式错误 | `orchestrator.max_protocol_errors`（缺省 2） | 回复结尾没有合规的 `<result>` 块（缺失 / 未闭合 / 状态无法识别 / pause 缺 `target_file` / 缺 `message`）时**不计入** `max_retries`，只发送 `protocol_retry_prompt` 要求重发结果块（不重做工作）；每个 agent 超过上限 → `failed(stage, "<agent> protocol error: …")`。状态词写成"暂停 / 继续 / 错误"等同义词由 runner 映射，不算格式错误。计数写在 `state.json` 的 `protocol_errors` |
 | 反馈深度 | `orchestrator.max_feedback_depth` | `pause` 路由次数；超过 → `failed(stage, feedback depth exceeded)` |
+| 费用上限 | `orchestrator.max_cost_per_task_usd` / `orchestrator.max_cost_batch_usd`（缺省 `0` = 不限） | 费用取各题 `state.json` 的 `usage` 累计（单题 = 本题各 agent 之和；批次 = 批次内所有题之和，**含此前运行已花的部分**），每轮 `settled` 之后 `usage` 已更新时检查。超限**不启动下一轮**，让该题以正常方式终止：记录 `failed(<阶段>, cost_limit: 本题累计费用 $x ≥ 单题上限 $y)` 或 `… 批次累计费用 $x ≥ 批次上限 $y …`（`reason` 写明累计费用与上限；不计 `retries` / `protocol_errors`，不动门禁记录），随后走 `_run_task_inner` 的既有收尾路径——向 worker 发 `shutdown`（等待 5 秒，否则 kill）、`compose down`、按终止态删除本题镜像。**不以强杀进程实现。** 启动一个题目的阶段之前另查批次上限：已超限则**尚未开始**的题记为 `skipped(cost_limit)`（不启动任何会话，`skip` 记录 `batch_cost` / `limit` / `task_cost`，清单进 `skipped.json`），已开始的题完成当前轮次后按前述方式处理；已 `done` 的题不受影响。反馈轮里创建者的费用超限同样终止整题。报告 md 每题一行含"费用(USD)"，表尾给批次合计 |
 
 发给 builder / validator / hardener 的**每一轮** prompt 都以 `compose 项目名：<project>` 开头，其中 `<project>` = `gates.common.docker_project_name(docker.compose_project_prefix, task_id)`（唯一实现：小写化、非法字符替换为 `-`、首字符为数字时补 `cf-`、≤ 120 字符；task_id 取 `state.json` 当前值：Stage 2 之前为 CVE 编号，如 `cf-cve-2025-3248`，之后为 `cf-89-quill--base--s20260101`——task_id 已以前缀开头时不再重复添加，不会出现 `cf-cf-…`），并提示 `docker compose -p`、`docker run --name <task_id>-*` 的作用域要求——`worker-config.json` 位于 `.factory/agents/` 下，agent 读不到，只能在提示文本中给出。同一个项目名也写进 `worker-config.json` 的 `compose_project`：runner 的 factory_guard 据此要求 builder / validator / hardener 的 `docker compose -p` / `--project-name` / `COMPOSE_PROJECT_NAME=` 与它**完全相等**（`-p "$P"` 按同一条命令里更早的 `P=…` 赋值解析），写成别的名字直接拦截。门禁（`TaskContext.project`）与编排器清理（`ScriptExecutor.compose_down`）使用同一个项目名，因此三者一致。
 
@@ -111,6 +112,7 @@ python -m orchestrator.run --phase2 --cve CVE-2025-3248 --resume    # Stage 4–
 python -m orchestrator.run --gates-only --cve CVE-2025-3248         # 只跑当前阶段的适用门禁
 python -m orchestrator.run --dry-run --batch original_cves_md/      # 不启动 worker：Intake + 静态门禁
 python -m orchestrator.run --cve CVE-2025-3248 --resume              # 从 state.json 恢复
+python -m orchestrator.run --batch original_cves_md/ --resume --retry-failed  # 续跑：failed(stage) 的题恢复到失败阶段重跑（清空 retries / protocol_errors）
 python -m orchestrator.run --cve CVE-2025-3248 --export-transcripts logs/transcripts
 python -m orchestrator.run --cve CVE-2025-3248 --fake-workers        # 本地演示（见 §8）
 python -m orchestrator.run --cve CVE-2025-3248 --fake-workers --real-gates  # 假 agent + 真实门禁子进程（动态门禁需要 Docker）
@@ -119,7 +121,7 @@ python -m orchestrator.run --cve CVE-2025-3248 --down-dev-env              # 混
 ```
 
 其它参数：`--config <yaml>`、`--batch-id <id>`（默认 `orchestrator.batch_id` 或 `CAL-YYYY-MM`）、`--no-docker-cleanup`、`--docker-mode <host|hybrid-dind|dind>`、
-`--down-dev-env`、`--verbose`。
+`--down-dev-env`、`--verbose`、`--retry-failed`（必须与 `--resume` 连用，否则 argparse 报错退出 2）。
 退出码：有题终止于 `failed` / `unsuitable` 时为 1，否则 0。
 
 ### 6.1 断点续跑（M4）
@@ -128,6 +130,7 @@ python -m orchestrator.run --cve CVE-2025-3248 --down-dev-env              # 混
 - `--resume` 从 `state.json` 恢复状态；再次运行某门禁前先算指纹，**文件未变则复用已通过的结果**（不启动子进程），失败 / 无法判定的结果总是重跑。
 - 会话不持久化：重启后按需重新创建（`worker_factory.create`），首条消息会附上"上次未通过的门禁摘要"。
 - **遗留文件提示**：会话没有上一轮的记忆，而工作目录是共享的。首条消息（`stage_prompt` / `rung_prompt`）会列出工作目录根下不属于交付契约的条目（契约只有 `.factory/`、`rungs/`、`task.toml`、`instruction.md`、`environment/`、`solution/`、`tests/`，即 `orchestrator.prompts.CONTRACT_ROOT_ENTRIES`），并要求 agent 使用前先读一遍、不要直接执行或照抄其中的命令，临时脚本写到 `/tmp` 或在 `continue` 前删除。判定条件是工作目录的**实际内容**，因此续跑与不带 `--resume` 的重跑都覆盖；Judger 只能读 4 个契约文件，不给这条提示。背景：真实试跑续跑时，上一轮留在根目录的 `.selfcheck2.sh` 带着旧的 compose 项目名，新会话的 Builder 据此拼命令被 guard 拦了 3 次（`docs/pilot/PILOT_REPORT.md` U5）——guard 不读脚本内容是既定设计，这里只是提示，不放宽任何规则。
+- **续跑 `failed(stage, reason)`（`--resume --retry-failed`）**：不带 `--retry-failed` 时 `failed` 的题保持不续跑（`_drive` 的循环条件是"非终止状态"），避免误操作。带上后 `_resume_failed_for_retry` 按 `termination.stage`（失败阶段的目标状态，如 `built`）找到对应 `StageDef`，把状态恢复为它的 `from_state`（Stage 4 即 `generated`，Stage 5 即 `built`），清空本题的 `retries` 与 `protocol_errors`（否则已达到 `max_retries` 的题恢复后会立刻再次判失败；`feedback_depth` 保留），并在 `history` 追加 `{"from": "failed", "to": <恢复到的状态>, "reason": "retry-failed", "original_reason": "failed(built, …)"}`、在 `notes` 记一行。随后由 `_drive` 从该阶段正常驱动：已完成的前序阶段不会再进入，因此 **Stage 1–3 的门禁与会话不会重跑**（续跑日志里不应出现重新运行 `check_research` / `check_design` / `check_generated`）；当前阶段内已通过且文件指纹未变的门禁仍按上面的指纹机制复用（文件被上一轮改过的会重跑，这是正确行为）。`unsuitable` 是 Analyzer 对 CVE 本身的判定，**不在此列**。对已经可以直接 `--resume` 的非终止题（如停在 `generated`），`--retry-failed` 同样清空 `retries` / `protocol_errors`（只记 `notes`，不产生 `failed → …` 的 history 条目）——校准批次的 WeGIA 停在 `generated` 但 `builder` 重试已到上限，不清零的话 Stage 4 的第一次重试就会判失败。
 
 ### 6.2 跳过清单与报告（M4）
 
@@ -144,7 +147,9 @@ python -m orchestrator.run --cve CVE-2025-3248 --down-dev-env              # 混
 
 ### 6.3 报告与成本（M4）
 
-`logs/orchestrator_<ts>.log`（logging）与同名 `.md`：每题一行（状态、各门禁首次通过时间、重试次数、token in/out/total、耗时、工作目录），另有终止原因、按 agent 的成本统计和 transcript 路径。`--export-transcripts <dir>` 把每题 `.factory/agents/<agent>/transcript.jsonl` 复制为 `<dir>/<task_id>/<agent>.jsonl` 并生成 `index.md`。
+`logs/orchestrator_<ts>.log`（logging）与同名 `.md`：每题一行（状态、各门禁首次通过时间、重试次数、token in/out/total、**费用(USD)**、**排队(s)**、**执行(s)**、工作目录），表尾给出**批次合计**（完成 / 失败 / 跳过题数、token、费用、排队与执行秒数）；另有"阶段用时（分钟，不含排队）"表（每题一行：排队分钟数 + S1…S7 各阶段实际执行分钟数，括号内为进入次数）"终止原因""跳过清单""Docker 资源回收"，以及按 agent 的成本统计（tokens / prompts / 会话耗时 / 费用，带合计行）。配置了费用上限时报告注明上限值。`--export-transcripts <dir>` 把每题 `.factory/agents/<agent>/transcript.jsonl` 复制为 `<dir>/<task_id>/<agent>.jsonl` 并生成 `index.md`。
+
+**排队与执行分开统计**：`queued_sec` 是题目在 `max_concurrent_tasks` 信号量外等待的秒数；各阶段用时（`state.timing.stages.<目标状态>.exec_sec`）从题目**实际进入 `_run_stage`** 开始计，到该阶段返回为止（含门禁与反馈轮），同一阶段多次进入累加（`runs` 记次数）。两者都跨 `--resume` 累计、都写进 `state.json` 的 `timing`。背景：校准批次 `max_concurrent_tasks=2` 下 Vite / WeGIA 排队等了约 185 分钟，外部汇总脚本用"批次起点 → Stage 1 完成"当作 Stage 1 用时，显示成 3 个多小时（`docs/pilot/CALIBRATION_REPORT.md` §1.1）；现在阶段用时由编排器自己记录，不需要也不应该再从 `history` 时间戳减批次起点推导。
 
 ### 6.4 `docker.mode` 与混合形态（§11）
 
@@ -224,6 +229,8 @@ python -m orchestrator.run --cve CVE-2025-3248 --down-dev-env              # 混
 | `orchestrator.batch_id` | `CAL-YYYY-MM` | 批次号，决定 `dist/<batch>/` |
 | `orchestrator.max_protocol_errors` | `2` | 每个 agent 可容忍的结果块（`<result>`）协议格式错误次数，不计入 `max_retries`；超过按 `failed(stage, "<agent> protocol error: …")` 处理 |
 | `orchestrator.crash_backoff_sec` | `3` | `stalled` / `crashed` 基础设施错误重试前的统一退避秒数（`<= 0` 关闭），语义见 §3 基础设施错误恢复 |
+| `orchestrator.max_cost_per_task_usd` | `0` | 单题费用上限（美元；`0` 或负数以外的 `<= 0` 表示不限，负数在加载时报错）。费用 = 本题 `state.json` 各 agent `usage.cost` 之和（跨 `--resume` 累计）。每轮 `settled` 之后检查，超限不启动下一轮，记 `failed(<阶段>, cost_limit: 本题累计费用 $x ≥ 单题上限 $y)`，随后走正常收尾（shutdown worker、`compose down`、删除本题镜像），**不强杀进程**、不计重试。语义见 §3 费用上限 |
+| `orchestrator.max_cost_batch_usd` | `0` | 批次费用上限（美元；`0` 表示不限）。费用 = 批次内所有题 `usage.cost` 之和，**含此前运行已花的部分**（运行前先读入各题 `state.json`）。启动一个题目的阶段之前检查：已超限则尚未开始的题记 `skipped(cost_limit)`（不启动会话，进 `skipped.json`）；已开始的题完成当前轮次后按单题超限同样的方式记 `failed(cost_limit)`（`reason` 写明批次累计费用与上限） |
 | `orchestrator.gate_timeout_sec` | `1800` | 单个门禁子进程超时 |
 | `orchestrator.abort_grace_sec` | `10` | 超时 `abort` 后等待 `settled` 的秒数，之后 `kill` |
 | `runner.command` | `node {node_flags} {script} --agent {agent} --task-dir {task_dir} --config {config}` | worker 启动命令模板。`{node_flags}` 在 Node < 22.18 时展开为两个参数 `--import tsx`，否则被去掉（不会留下空参数）；用户自定义模板若没有 `{node_flags}`，编排器仍会为旧版 Node 在脚本路径前补上 `--import tsx` |
@@ -304,3 +311,5 @@ python -m pytest tests/orchestrator -q
 ```
 
 182 个用例（pytest + pytest-asyncio，strict 模式；`ruff check orchestrator tests/orchestrator` 通过；全仓库测试可在 `python:3.11-slim` 容器内以只读挂载运行，Docker 用例在容器内 skip）。覆盖 Intake 规范化、主路径到 `done`、Stage 5 门禁先行、`pause` 经 ownership 路由并回到暂停者、`owner_hint` 路由、反馈深度超限、重试耗尽 → `failed`、超时计失败、`guard_terminate` 计失败、Analyzer `error` → `unsuitable`、Hardener `error` → rung `not_applicable`、rung 变体构建、每类 agent 并发上限、`--resume` 复用门禁结果、Judger 计划非法重跑、`PiWorker` 协议 / 超时 → abort → kill / worker 配置字段、`SubprocessGateRunner` 退出码映射、`ScriptExecutor` 清理命令委托 gates（`--profile "*"` / `-v` / 项目名同源）、Packager 输出结构（含真实 `shipment.schema.json` 校验）、Intake 复制 templates / schemas、compose 项目名提示、宿主前置条件不足 → `skipped(host_prereq)`（不启动 Validator、不消耗重试、`skipped.json` 与报告）、`skipped(host_prereq)` 续跑后从 Stage 4 重跑 `check_host_prereq` 并继续 Builder / 仍不满足则再次 skipped / `skipped.json` 移除已完成题、`design.sanitized.json` 的生成与刷新、门禁子进程 `--config` / UTF-8 / 交付包单题结果目录 / 同一秒重写结果文件的识别、`runner.command` 模板的 `{node_flags}`、`read_host_prereqs` 解析真实文件名时间戳、报告生成与 CLI 端到端；续跑时的遗留文件提示（根目录非契约条目被点名、Judger 不给、phase1 → 遗留脚本 → phase2 续跑）；题目结束后的镜像清理（`test_image_cleanup.py`，mock 执行器）：四个终止态都按 compose 项目标签删除本题镜像且邻居项目不动、非终止态只 `compose down` 保留给续跑、`docker.cleanup_images=false` / `cleanup_volumes=false` / `--no-docker-cleanup` / `--dry-run` 的开关语义、列出 / 删除 / `compose down` 失败与执行器异常只记告警不改状态、批次收尾只补做终止态且未清理成功的题、报告"Docker 资源回收"一节；混合形态（`test_dind.py`，mock 子进程，不依赖 Docker）：`docker.mode` 校验与容器内 `dind` 等价 `host`、Windows / Linux 路径映射与反向映射、`exec -T` 命令封装（机密只传键名）、容器健康等待 / 复用 / 超时、容器内进程组 kill、门禁与 worker 在容器内执行的命令改写与 `--config` 映射、门禁超时先 kill 容器内进程树、worker 协议透传 / 协作式 abort / kill、凭据不落盘不上命令行、provider 注册表去掉 `apiKey`、清理命令在容器内执行（含镜像命令，`docker rmi -f` 的 ID 不被路径映射）、`--down-dev-env`；`test_dind_docker.py`（标记 `docker`，镜像缺失时 skip）：混合形态一条命令跑到 `done` 并核对每道门禁的 `exec_location`、宿主上无题目容器、worker 协议经真实容器透传与容器内 kill、`dind` 形态的自身转发。
+
+续跑、费用上限与用时统计（`test_resume_retry_failed.py` / `test_cost_limit.py` / `test_timing.py`，另在 `test_report.py` 补 2 个 CLI 用例）：`failed(built)` + `--resume --retry-failed` 恢复到 Stage 4（状态 `generated`）、`retries` / `protocol_errors` 清空、`feedback_depth` 保留、`history` 记 `reason=retry-failed` 与 `original_reason`、Stage 1–3 的门禁与会话不再出现；`failed(validated)` 恢复到 Stage 5 且 Stage 4 不重跑；不带 `--retry-failed` 时 `failed` 原样不动（无会话、无门禁、history 不变）；`unsuitable` 不受影响；非终止题在 `--retry-failed` 下同样清零（不带则原样保留）；`--retry-failed` 不带 `--resume` 时 `run()` 抛 `ValueError`、CLI 退出 2、CLI 把开关透传到 `run()`。单题超限后 `failed(cost_limit)`（`reason` 写明累计费用与上限、`retries` 不动、没有下一轮 prompt、worker 是 `shutdown` 不是 `kill`）、检查发生在 `settled` 之后（上限 $14 时第一轮 $10 不超、第二轮 $23 才超）、超限终态走镜像清理路径（`compose down` + 按 compose 项目标签删除本题镜像，邻居不动）、批次超限后已开始的题 `failed(cost_limit)` 而尚未开始的题 `skipped(cost_limit)`（无会话、`check_research` 记 SKIP、`skipped.json`、`skipped` 不计入失败）、批次费用跨 `--resume` 计入此前运行已花的部分、`0` 表示不限（每轮 $1000 也到 `done`）、`--gates-only` / `--dry-run` 不受影响、反馈轮里创建者超限同样终止整题、报告 md 的"费用(USD) / 排队(s) / 执行(s)"列与批次合计与阶段用时表、负数上限在加载时报错。排队与执行分开：A 题 Analyzer 占住唯一槽位 0.6 秒、B 题排队 ≥ 0.6 秒后 Stage 1 只用几十毫秒（`queued_sec` 与 `timing.stages.researched.exec_sec` 分开，各阶段 `exec_sec` 之和 ≈ 执行总时长，`state.json` 持久化）；对照用例证明"`history` 时间戳减批次起点"会把排队算进去而 `timing.stages` 不会；`timing` 跨 `--resume` 累计且未重跑的阶段 `runs` / `exec_sec` 不变；再次进入同一阶段时 `runs` 与 `exec_sec` 累加；报告的分列表与阶段用时表。

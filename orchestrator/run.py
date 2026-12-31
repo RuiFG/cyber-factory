@@ -3,6 +3,7 @@
 ::
 
     python -m orchestrator.run --cve CVE-2025-12345 [--resume] [--config config.yaml]
+    python -m orchestrator.run --batch original_cves_md/ --resume --retry-failed  # 续跑：failed(stage) 的题恢复到失败阶段重跑，清空 retries / protocol_errors
     python -m orchestrator.run --cve original_cves_md/CVE-2025-12345.md
     python -m orchestrator.run --batch original_cves_md/            # 多题并发
     python -m orchestrator.run --phase1 --cve ...                   # Stage 1–3
@@ -60,6 +61,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--gates-only", action="store_true", help="不启动 agent，只运行当前阶段的适用门禁")
     parser.add_argument("--list", action="store_true", help="列出可处理的 CVE 与状态")
     parser.add_argument("--resume", action="store_true", help="从 .factory/state.json 恢复进度")
+    parser.add_argument("--retry-failed", action="store_true", help="与 --resume 连用：把 failed(stage, reason) 的题恢复到失败阶段重跑，清空 retries / protocol_errors（feedback_depth 保留），原终止原因记入 history；unsuitable 不在此列。对已可直接 --resume 的非终止题同样清空 retries / protocol_errors")
     parser.add_argument("--config", default=None, help="配置文件路径（默认仓库根 config.yaml）")
     parser.add_argument("--dry-run", action="store_true", help="不启动 worker：仅 Intake 与静态门禁")
     parser.add_argument("--batch-id", default=None, help="批次号（默认取配置 orchestrator.batch_id 或 CAL-YYYY-MM）")
@@ -134,11 +136,16 @@ async def _run(args: argparse.Namespace) -> int:
     )
     mode = "dry-run" if args.dry_run else ("gates-only" if args.gates_only else ("fake-workers+real-gates" if args.real_gates else ("fake-workers" if args.fake_workers else "run")))
     logger.info("=" * 60)
-    logger.info("%s %s · %s · docker.mode=%s · %d 题", config.name, config.version, mode, config.effective_docker_mode, len(inputs))
+    logger.info(
+        "%s %s · %s · docker.mode=%s · %d 题 · max_concurrent=%d · max_retries=%d · cost_limit(task=%s, batch=%s)",
+        config.name, config.version, mode, config.effective_docker_mode, len(inputs), config.max_concurrent_tasks, config.max_retries,
+        f"${config.max_cost_per_task_usd:.2f}" if config.max_cost_per_task_usd > 0 else "off",
+        f"${config.max_cost_batch_usd:.2f}" if config.max_cost_batch_usd > 0 else "off",
+    )
     logger.info("输入: %s", ", ".join(str(p) for p in inputs))
     logger.info("配置: %s · 工作目录: %s · 批次: %s", config.source_path or "(缺省)", config.work_dir, orch.batch_id)
     logger.info("=" * 60)
-    results = await orch.run(inputs, resume=args.resume, gates_only=args.gates_only)
+    results = await orch.run(inputs, resume=args.resume, gates_only=args.gates_only, retry_failed=args.retry_failed)
     log_path = _current_log_file()
     if log_path is None:
         log_path = config.logs_dir / "orchestrator_latest.log"
@@ -148,7 +155,9 @@ async def _run(args: argparse.Namespace) -> int:
         copied = export_transcripts(results, Path(args.export_transcripts))
         logger.info("已导出 %d 份 transcript 到 %s", len(copied), args.export_transcripts)
     for r in results:
-        logger.info("%s: %s", r.cve_id, r.status)
+        logger.info("%s: %s（排队 %.0fs, 执行 %.0fs, 费用 $%.4f）", r.cve_id, r.status, r.queued_sec, r.duration_sec, r.cost)
+    batch_cost = sum(r.cost for r in results)
+    logger.info("批次费用合计: $%.4f（%d 题）", batch_cost, len(results))
     failed = [r for r in results if r.state.termination and r.state.termination.kind in ("failed", "unsuitable")]
     skipped = [r for r in results if r.state.state is TaskState.SKIPPED]
     if skipped:
@@ -171,6 +180,8 @@ def main(argv: list[str] | None = None) -> int:
             except (ValueError, OSError):  # pragma: no cover
                 pass
     args = build_parser().parse_args(argv)
+    if args.retry_failed and not args.resume:
+        build_parser().error("--retry-failed 必须与 --resume 连用")
     config = load_config(args.config)
     _apply_cli_overrides(config, args)
     setup_logging(config, verbose=args.verbose)
