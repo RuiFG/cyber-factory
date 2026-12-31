@@ -4,9 +4,10 @@
 且各 agent 的 ``retries`` 已达到或超过 ``max_retries``。此前 ``--resume`` 只能续跑 ``skipped(host_prereq)``，处于 ``failed`` 的题会被 ``_drive``
 直接跳过；即使能恢复，不清空 ``retries`` 也会在下一次重试时立刻再判失败。本文件覆盖：
 
-- ``failed(built)`` + ``--resume --retry-failed`` 恢复到 Stage 4（状态 ``generated``）、retries / protocol_errors 清空、feedback_depth 保留、
+- ``failed(built)`` + ``--resume --retry-failed`` 恢复到 Stage 4（状态 ``generated``）、retries / protocol_errors / feedback_depth 清空、
   原终止原因记入 history；Stage 1–3 的门禁与会话不再出现；
-- ``failed(validated)`` 恢复到 Stage 5（状态 ``built``），Stage 4 不重跑；
+- ``failed(validated)`` 恢复到 Stage 5（状态 ``built``），Stage 4 不重跑；反馈深度在恢复时清零，恢复后的第一次门禁反馈不会再立即
+  ``feedback depth exceeded``（Kanboard 单题续跑实测的回归）；
 - 不带 ``--retry-failed`` 时 ``failed`` 不被续跑；
 - ``unsuitable`` 不受 ``--retry-failed`` 影响；
 - 已可直接 ``--resume`` 的非终止题（如停在 ``generated``）在 ``--retry-failed`` 下同样清空 retries；
@@ -75,8 +76,8 @@ async def test_retry_failed_restores_failed_built_to_stage4_and_clears_retries(c
     assert any("resume --retry-failed" in n for n in second.state.notes)
 
 
-async def test_retry_failed_restores_failed_validated_to_stage5_and_keeps_feedback_depth(config, cve_md):
-    """Stage 4 已通过、Stage 5 反馈深度超限 → failed(validated)；恢复到 built，Stage 4 不重跑，feedback_depth 保留在恢复记录里。"""
+async def test_retry_failed_restores_failed_validated_to_stage5_and_resets_feedback_depth(config, cve_md):
+    """Stage 4 已通过、Stage 5 反馈深度超限 → failed(validated)；恢复到 built，Stage 4 不重跑，feedback_depth 在恢复时清零。"""
     gates = FakeGateRunner()
     gates.fail_next("check_exploit_ready")
     always_pause = {"status": "pause", "target_file": "environment/docker-compose.yaml", "reason": "still broken"}
@@ -92,9 +93,10 @@ async def test_retry_failed_restores_failed_validated_to_stage5_and_keeps_feedba
     restore = [h.to_dict() for h in second.state.history if h.reason == "retry-failed"]
     assert len(restore) == 1 and restore[0]["from"] == "failed" and restore[0]["to"] == "built"
     assert restore[0]["original_reason"].startswith("failed(validated, feedback depth exceeded")
-    # feedback_depth 在恢复时保留（记在 notes 里），阶段通过后才由 _pass_stage 重置
+    # feedback_depth 在恢复时清零（记在 notes 里）；阶段通过后 _pass_stage 仍会再次重置
     note = next(n for n in second.state.notes if "resume --retry-failed" in n)
-    assert f"feedback_depth={config.max_feedback_depth}" in note
+    assert f"feedback_depth {config.max_feedback_depth} → 0" in note
+    assert load_state(second.task_dir)["feedback_depth"] == 0
     # Stage 4 的门禁与会话不重跑；Stage 5 门禁重新运行（上一轮 Validator 改过文件，指纹已变）
     assert gates2.calls_for("check_env_ready") == 0 and gates2.calls_for("check_host_prereq") == 0
     assert workers_of(orch2.worker_factory, "builder") == []
@@ -102,6 +104,32 @@ async def test_retry_failed_restores_failed_validated_to_stage5_and_keeps_feedba
     assert second.state.gate_results["check_env_ready"].ok  # Stage 4 的通过记录仍在
     for gate in ("check_research", "check_design", "check_generated"):
         assert gates2.calls_for(gate) == 0
+
+
+async def test_retry_failed_gets_fresh_feedback_budget(config, cve_md):
+    """上一轮在同一阶段把反馈深度用满；``--retry-failed`` 后需要一次门禁反馈（路由给其它责任人）才能通过。
+
+    Kanboard 单题续跑实测的回归：depth 2/3 曾被 ``--retry-failed`` 保留，Builder 刚修好环境、路由第二个责任人时就以
+    ``feedback depth exceeded`` 终止，门禁根本没有在修好的环境上重跑。现在恢复时深度清零，反馈预算与 ``retries`` 一样从 0 起算。
+    """
+    gates = FakeGateRunner()
+    gates.fail_next("check_exploit_ready")
+    always_pause = {"status": "pause", "target_file": "environment/docker-compose.yaml", "reason": "still broken"}
+    first = await run_one(make_orchestrator(config, scripts={"validator": always_pause}, gate_runner=gates), cve_md)
+    assert first.state.state is TaskState.FAILED and "feedback depth exceeded" in first.state.termination.reason
+    assert first.state.feedback_depth == config.max_feedback_depth
+
+    # 第二次：Stage 5 的 check_exploit_ready 先失败一次（owner_hint 指向 tests/ → generator），路由一次反馈后重跑通过
+    gates2 = FakeGateRunner(owner_hints={"check_exploit_ready": "tests/"})
+    gates2.fail_next("check_exploit_ready")
+    orch2 = make_orchestrator(config, gate_runner=gates2)
+    second = await run_one(orch2, cve_md, resume=True, retry_failed=True)
+    assert second.ok, second.status
+    assert second.state.state is not TaskState.FAILED
+    assert gates2.calls_for("check_exploit_ready") == 2
+    assert len(workers_of(orch2.worker_factory, "generator")) == 1  # 那一次反馈确实路由到了 generator，而不是 depth exceeded
+    note = next(n for n in second.state.notes if "resume --retry-failed" in n)
+    assert f"feedback_depth {config.max_feedback_depth} → 0" in note
 
 
 async def test_resume_without_retry_failed_leaves_failed_task_untouched(config, cve_md):

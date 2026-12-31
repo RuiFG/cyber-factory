@@ -611,7 +611,10 @@ class AsyncOrchestrator:
         - ``termination.stage`` 是失败阶段的目标状态（如 ``built`` 对应 Stage 4），找到该 ``StageDef`` 后把状态恢复为它的 ``from_state``
           （Stage 4 即 ``generated``），随后由 ``_drive`` 从该阶段重新驱动；已通过且文件指纹未变的门禁结果仍按既有机制复用，
           已完成的前序阶段（Stage 1–3）不会再进入，因此不会重跑 ``check_research`` / ``check_design`` / ``check_generated``；
-        - 清空本题的 ``retries`` 与 ``protocol_errors``（否则已达到 ``max_retries`` 的题恢复后会立刻再次判失败），``feedback_depth`` 保留；
+        - 清空本题的 ``retries`` 与 ``protocol_errors``（否则已达到 ``max_retries`` 的题恢复后会立刻再次判失败），``feedback_depth`` 同样清零
+          （``FeedbackTracker`` 的深度本是"当前阶段内"的 pause 路由次数；``--retry-failed`` 是对失败阶段的一次新尝试，与 ``retries`` 同理，
+          否则上一轮在同一阶段用掉的预算会让恢复后的第一次门禁反馈立刻 ``feedback depth exceeded``——Kanboard 单题续跑实测：depth 2/3 被保留，
+          Builder 刚修好环境、路由第二个责任人时就超限）；``FeedbackTracker.counts``（报告用的推诿统计）保留；
         - 原终止原因记入 ``history``：``{"from": "failed", "to": <恢复到的状态>, "reason": "retry-failed", "original_reason": …}``；
         - ``unsuitable`` 是 Analyzer 对 CVE 本身的判定，不在此列；
         - 不带 ``--retry-failed`` 时 ``failed`` 保持不续跑（避免误操作）。
@@ -633,26 +636,37 @@ class AsyncOrchestrator:
                 return False
             original = term.describe()
             previous = stage.from_state
+            depth_before = ctx.tracker.depth
             state.retries = {}
             state.protocol_errors = {}
             state.termination = None
             state.completed_at = None
             state.state = previous
             state.updated_at = utc_now_iso()
+            ctx.tracker.reset()
             state.history.append(HistoryEntry("failed", previous.value, reason="retry-failed", original_reason=original))
-            state.notes.append(f"{utc_now_iso()} resume --retry-failed: {original} → {previous.value}，从 {stage.label} 重新驱动；retries / protocol_errors 已清零，feedback_depth={state.feedback_depth}")
+            state.notes.append(
+                f"{utc_now_iso()} resume --retry-failed: {original} → {previous.value}，从 {stage.label} 重新驱动；"
+                f"retries / protocol_errors 已清零，feedback_depth {depth_before} → 0"
+            )
             ctx.save()
-            ctx.log.info("续跑 --retry-failed：%s → 恢复为 %s，从 %s 重新驱动；retries / protocol_errors 已清零", original, previous.value, stage.label)
+            ctx.log.info(
+                "续跑 --retry-failed：%s → 恢复为 %s，从 %s 重新驱动；retries / protocol_errors 已清零，feedback_depth %d → 0",
+                original, previous.value, stage.label, depth_before,
+            )
             return True
-        if ctx.retry_failed and not state.state.is_terminal and (state.retries or state.protocol_errors):
+        if ctx.retry_failed and not state.state.is_terminal and (state.retries or state.protocol_errors or ctx.tracker.depth):
+            depth_before = ctx.tracker.depth
             state.notes.append(
                 f"{utc_now_iso()} resume --retry-failed: 非终止题 {state.state.value} 的重试 / 协议错误计数清零（retries={json.dumps(state.retries)}, protocol_errors={json.dumps(state.protocol_errors)}）"
+                + (f"，feedback_depth {depth_before} → 0" if depth_before else "")
             )
             state.retries = {}
             state.protocol_errors = {}
             state.updated_at = utc_now_iso()
+            ctx.tracker.reset()
             ctx.save()
-            ctx.log.info("续跑 --retry-failed：题目处于 %s，retries / protocol_errors 已清零", state.state.value)
+            ctx.log.info("续跑 --retry-failed：题目处于 %s，retries / protocol_errors 已清零%s", state.state.value, f"，feedback_depth {depth_before} → 0" if depth_before else "")
         return False
 
     # ================================================================== 费用上限（orchestrator.max_cost_*_usd）
