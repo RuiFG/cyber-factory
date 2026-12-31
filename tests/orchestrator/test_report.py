@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+import pytest
 import yaml
 
 from orchestrator.config import Config
@@ -161,11 +162,13 @@ def test_cli_real_run_builds_worker_factory_and_keeps_docker_mode_override(tmp_p
 
     captured: dict = {}
 
-    async def fake_run(self, inputs, *, resume=False, gates_only=False):
+    async def fake_run(self, inputs, *, resume=False, gates_only=False, retry_failed=False):
         captured["dry_run"] = self.dry_run
         captured["factory"] = self.worker_factory
         captured["docker_mode"] = self.config.docker_mode
         captured["hybrid"] = self.hybrid
+        captured["resume"] = resume
+        captured["retry_failed"] = retry_failed
         return []
 
     monkeypatch.setattr(ao.AsyncOrchestrator, "run", fake_run)
@@ -184,3 +187,39 @@ def test_cli_real_run_builds_worker_factory_and_keeps_docker_mode_override(tmp_p
     captured.clear()
     assert main(["--cve", "CVE-2025-3248", "--config", str(cfg_path), "--docker-mode", "host", "--dry-run"]) == 0
     assert captured["dry_run"] is True and captured["docker_mode"] == "host"
+
+
+def test_cli_rejects_retry_failed_without_resume(tmp_path: Path, capsys):
+    """``--retry-failed`` 必须与 ``--resume`` 连用：单独使用时 argparse 报错退出 2，不启动任何编排。"""
+    from orchestrator.run import main
+
+    repo = tmp_path / "repo"
+    (repo / "original_cves_md").mkdir(parents=True)
+    (repo / "original_cves_md" / "CVE-2025-3248.md").write_text("# CVE-2025-3248\n\nx\n", encoding="utf-8")
+    cfg_path = repo / "config.yaml"
+    cfg_path.write_text(yaml.safe_dump(_paths(repo)), encoding="utf-8")
+    with pytest.raises(SystemExit) as exc:
+        main(["--cve", "CVE-2025-3248", "--config", str(cfg_path), "--retry-failed", "--fake-workers"])
+    assert exc.value.code == 2
+    assert "--retry-failed 必须与 --resume 连用" in capsys.readouterr().err
+
+
+def test_cli_passes_resume_and_retry_failed_to_orchestrator(tmp_path: Path, monkeypatch):
+    """CLI 把 ``--resume --retry-failed`` 原样传到 ``AsyncOrchestrator.run``。"""
+    import orchestrator.async_orchestrator as ao
+    from orchestrator.run import main
+
+    captured: dict = {}
+
+    async def fake_run(self, inputs, *, resume=False, gates_only=False, retry_failed=False):
+        captured.update(resume=resume, retry_failed=retry_failed, n=len(inputs))
+        return []
+
+    monkeypatch.setattr(ao.AsyncOrchestrator, "run", fake_run)
+    repo = tmp_path / "repo"
+    (repo / "original_cves_md").mkdir(parents=True)
+    (repo / "original_cves_md" / "CVE-2025-3248.md").write_text("# CVE-2025-3248\n\nx\n", encoding="utf-8")
+    cfg_path = repo / "config.yaml"
+    cfg_path.write_text(yaml.safe_dump({**_paths(repo), "docker": {"mode": "host"}}), encoding="utf-8")
+    assert main(["--cve", "CVE-2025-3248", "--config", str(cfg_path), "--resume", "--retry-failed", "--fake-workers", "--no-docker-cleanup"]) == 0
+    assert captured == {"resume": True, "retry_failed": True, "n": 1}

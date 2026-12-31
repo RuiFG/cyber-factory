@@ -12,7 +12,11 @@
   创建者 ``continue`` 后再向暂停者发送"已修复，请继续"；``max_feedback_depth`` 计数。
 - 可恢复：每阶段完成后写入 ``stage_fingerprint``，文件未变时复用已通过的门禁结果。
 - 跳过与续跑：``check_host_prereq`` 无法判定的题进入 ``skipped(host_prereq)``；宿主条件满足后 ``--resume`` 会恢复到 Stage 4 重新
-  运行该门禁（见 :meth:`AsyncOrchestrator._resume_skipped_for_host_prereq`）。
+  运行该门禁（见 :meth:`AsyncOrchestrator._resume_skipped_for_host_prereq`）。``--resume --retry-failed`` 把 ``failed(stage, reason)`` 的题
+  恢复到失败阶段重跑并清空重试计数（见 :meth:`AsyncOrchestrator._resume_failed_for_retry`）。
+- 费用上限（``orchestrator.max_cost_per_task_usd`` / ``max_cost_batch_usd``）：每轮 settled 之后与启动题目之前检查，超限走编排器自己的
+  正常终止路径（``failed(cost_limit)`` / ``skipped(cost_limit)``，不强杀进程），见 :meth:`AsyncOrchestrator._enforce_cost_limit`。
+- 用时统计：排队等待（``queued_sec``）与各阶段实际执行用时（``state.timing.stages``）分开记录，报告分列。
 - 混合形态（``docker.mode: hybrid-dind``，§11）：编排器与 analyzer / designer / generator / judger 在宿主，builder / validator /
   hardener 的 worker 与依赖 Docker 的门禁在 dev-env 的 ``factory-dind`` 容器内执行。进入 Stage 4 之前编排器确保容器已启动并 healthy
   （:meth:`AsyncOrchestrator._ensure_dev_env`，复用已运行的实例）；全部题目结束后按 ``--down-dev-env`` / ``docker.dind.down_on_finish``
@@ -54,9 +58,11 @@ from .intake import default_batch_id, extract_cve_id, run_intake, work_dir_for
 from .models import (
     DOCKER_AGENTS,
     STAGE_BY_NUMBER,
+    STAGES,
     STATIC_GATES,
     AgentType,
     GateOutcome,
+    HistoryEntry,
     Settled,
     StageDef,
     TaskState,
@@ -112,10 +118,19 @@ class TaskRunResult:
     skipped_reason: str | None = None  # 兼容字段：跳过原因（skipped 时与 state.skip["reason"] 相同）
     #: 题目结束时 Docker 资源回收的结果：``compose_down`` 是否成功、镜像清理 ``images``（成功 / 失败原因 / 删除的 ID）
     cleanup: dict[str, Any] = field(default_factory=dict)
+    #: 在全局并发信号量外排队等待的秒数（跨 --resume 累计，与 ``state.timing.queued_sec`` 一致）；不计入 ``duration_sec``
+    queued_sec: float = 0.0
+    #: 各阶段实际执行用时（跨 --resume 累计，与 ``state.timing`` 一致）：``{"queued_sec":…, "stages":{<目标状态>: {exec_sec, runs, …}}}``
+    timing: dict[str, Any] = field(default_factory=dict)
 
     @property
     def ok(self) -> bool:
         return self.state.state is TaskState.DONE
+
+    @property
+    def cost(self) -> float:
+        """本题累计费用（美元，``state.json`` 的 ``usage`` 之和，跨 --resume）。"""
+        return round(self.state.total_usage().cost, 6)
 
     @property
     def is_skipped(self) -> bool:
@@ -164,6 +179,8 @@ class TaskContext:
     started: float = field(default_factory=time.monotonic)
     dry_run: bool = False
     resume: bool = False
+    #: ``--retry-failed``：与 ``--resume`` 连用，把 ``failed(stage, reason)`` 的题恢复到失败阶段并清空重试 / 协议错误计数
+    retry_failed: bool = False
     log: logging.LoggerAdapter = field(init=False)
     _design: dict[str, Any] | None = None
     #: 题目结束时 Docker 资源回收的结果（见 _cleanup_docker）
@@ -231,6 +248,8 @@ class AsyncOrchestrator:
         # 混合形态：全部题目结束后是否关闭 dev-env（CLI --down-dev-env 优先，其次 docker.dind.down_on_finish）
         self.down_dev_env = bool(config.get("docker.dind.down_on_finish", False)) if down_dev_env is None else bool(down_dev_env)
         self.results: list[TaskRunResult] = []
+        # 批次费用统计（orchestrator.max_cost_batch_usd）：cve_id → 该题的 state.json 对象（活引用，usage 实时更新；未开始的题为运行前加载的快照）
+        self._batch_states: dict[str, TaskStateData | None] = {}
         self._task_sem = asyncio.Semaphore(max(1, config.max_concurrent_tasks))
         self._agent_sems: dict[str, asyncio.Semaphore] = {
             a.value: asyncio.Semaphore(max(1, config.agent_limit(a.value))) for a in AgentType
@@ -289,9 +308,28 @@ class AsyncOrchestrator:
             logger.warning("关闭 dev-env 失败: %s", exc)
 
     # ================================================================== 入口
-    async def run(self, inputs: list[str | Path], *, resume: bool = False, gates_only: bool = False) -> list[TaskRunResult]:
-        """并发处理多题（受 ``max_concurrent_tasks`` 限制）。"""
-        tasks = [self.run_task(src, resume=resume, gates_only=gates_only) for src in inputs]
+    async def run(
+        self,
+        inputs: list[str | Path],
+        *,
+        resume: bool = False,
+        gates_only: bool = False,
+        retry_failed: bool = False,
+    ) -> list[TaskRunResult]:
+        """并发处理多题（受 ``max_concurrent_tasks`` 限制）。
+
+        ``retry_failed``：与 ``resume`` 连用，把 ``failed(stage, reason)`` 的题恢复到失败阶段重跑（见 :meth:`_resume_failed_for_retry`）。
+        批次费用上限（``orchestrator.max_cost_batch_usd``）按批次内所有题的 ``state.json`` ``usage`` 之和计算，含此前运行已花的部分，
+        因此运行前先把每题已有的 state 读入 ``_batch_states``。
+        """
+        if retry_failed and not resume:
+            raise ValueError("--retry-failed 必须与 --resume 连用")
+        sources = [Path(s) for s in inputs]
+        for src in sources:
+            cve = infer_cve_id(src)
+            if cve not in self._batch_states:
+                self._batch_states[cve] = TaskStateData.load(work_dir_for(self.config, cve))
+        tasks = [self.run_task(src, resume=resume, gates_only=gates_only, retry_failed=retry_failed) for src in sources]
         results = await asyncio.gather(*tasks)
         self.results = list(results)
         skipped = [r for r in results if r.is_skipped]
@@ -339,12 +377,31 @@ class AsyncOrchestrator:
         logger.info("skipped 清单已写入 %s（%d 题）", path, len(entries))
         return path
 
-    async def run_task(self, source: str | Path, *, resume: bool = False, gates_only: bool = False) -> TaskRunResult:
-        """处理单题：Intake（或恢复）→ 驱动状态机 → 清理会话与容器。"""
-        async with self._task_sem:
-            return await self._run_task_inner(Path(source), resume=resume, gates_only=gates_only)
+    async def run_task(
+        self,
+        source: str | Path,
+        *,
+        resume: bool = False,
+        gates_only: bool = False,
+        retry_failed: bool = False,
+    ) -> TaskRunResult:
+        """处理单题：Intake（或恢复）→ 驱动状态机 → 清理会话与容器。
 
-    async def _run_task_inner(self, source: Path, *, resume: bool, gates_only: bool) -> TaskRunResult:
+        在 ``max_concurrent_tasks`` 信号量外等待的时长记为 ``queued_sec``（跨 ``--resume`` 累计），与实际执行用时分开统计。
+        """
+        enqueued = time.monotonic()
+        async with self._task_sem:
+            return await self._run_task_inner(Path(source), resume=resume, gates_only=gates_only, retry_failed=retry_failed, queued_sec=time.monotonic() - enqueued)
+
+    async def _run_task_inner(
+        self,
+        source: Path,
+        *,
+        resume: bool,
+        gates_only: bool,
+        retry_failed: bool = False,
+        queued_sec: float = 0.0,
+    ) -> TaskRunResult:
         started = time.monotonic()
         cve_id = infer_cve_id(source)
         task_dir = work_dir_for(self.config, cve_id)
@@ -360,8 +417,11 @@ class AsyncOrchestrator:
             tracker=FeedbackTracker(self.config.max_feedback_depth, state.feedback_depth),
             dry_run=self.dry_run,
             resume=resume,
+            retry_failed=retry_failed,
         )
         ctx.started = started
+        state.add_queued_sec(queued_sec)
+        self._batch_states[cve_id] = state  # 活引用：批次费用统计实时读取本题 usage
         # Intake 产物归 "intake"（不是第一个运行的 agent）
         ctx.ownership.update_after_settled("intake")
         ctx.log.info(
@@ -399,8 +459,10 @@ class AsyncOrchestrator:
             dist_dir=(self.config.dist_dir / self.batch_id / "tasks" / ctx.task_id) if done else None,
             skipped_reason=(ctx.state.skip or {}).get("reason") if ctx.state.state is TaskState.SKIPPED else None,
             cleanup=dict(ctx.cleanup),
+            queued_sec=float((ctx.state.timing or {}).get("queued_sec", 0.0)),
+            timing=dict(ctx.state.timing),
         )
-        ctx.log.info("结束：%s（%.0fs, tokens=%s）", result.status, result.duration_sec, result.total_tokens())
+        ctx.log.info("结束：%s（排队 %.0fs, 执行 %.0fs, 费用 $%.4f, tokens=%s）", result.status, result.queued_sec, result.duration_sec, result.cost, result.total_tokens())
         return result
 
     # ================================================================== 阶段选择
@@ -430,6 +492,9 @@ class AsyncOrchestrator:
 
     async def _drive(self, ctx: TaskContext) -> None:
         self._resume_skipped_for_host_prereq(ctx)
+        self._resume_failed_for_retry(ctx)
+        if self._skip_for_batch_cost(ctx):
+            return
         while not ctx.state.state.is_terminal:
             stage = self._next_stage(ctx)
             if stage is None:
@@ -469,6 +534,20 @@ class AsyncOrchestrator:
 
     async def _run_stage(self, ctx: TaskContext, stage: StageDef) -> None:
         ctx.log.info("进入 %s（state=%s）", stage.label, ctx.state.state.value)
+        # 阶段用时从实际进入 _run_stage 开始计（已在全局并发信号量内），排队等待不计入；见 _record_stage_timing
+        stage_t0 = time.monotonic()
+        stage_started_at = utc_now_iso()
+        try:
+            await self._run_stage_inner(ctx, stage)
+        finally:
+            self._record_stage_timing(ctx, stage, time.monotonic() - stage_t0, stage_started_at)
+
+    def _record_stage_timing(self, ctx: TaskContext, stage: StageDef, exec_sec: float, started_at: str) -> None:
+        """把本次阶段的实际执行用时累加到 ``state.timing.stages[<目标状态>]``（跨 --resume 累计；不每轮写盘，随下一次 ctx.save 落盘）。"""
+        rec = ctx.state.add_stage_timing(stage.to_state.value, exec_sec, started_at, utc_now_iso())
+        ctx.log.info("离开 %s（state=%s，本次执行 %.0fs，累计 %d 次 %.0fs）", stage.label, ctx.state.state.value, exec_sec, rec["runs"], rec["exec_sec"])
+
+    async def _run_stage_inner(self, ctx: TaskContext, stage: StageDef) -> None:
         if stage.number >= 4:
             # 混合形态：Stage 4–6 的会话与 Docker 门禁在 dev-env 容器内执行，先确保容器就绪（host 形态下为空操作）
             await self._ensure_dev_env()
@@ -488,6 +567,135 @@ class AsyncOrchestrator:
                     await self._skip_for_host_prereq(ctx, stage, host[0])
                     return
             await self._agent_stage(ctx, stage, self._stage_gates(ctx, stage))
+
+    # ================================================================== 续跑：failed → 失败阶段（--retry-failed）
+    def _resume_failed_for_retry(self, ctx: TaskContext) -> bool:
+        """``--resume --retry-failed``：把 ``failed(stage, reason)`` 的题恢复到失败阶段重跑。
+
+        - ``termination.stage`` 是失败阶段的目标状态（如 ``built`` 对应 Stage 4），找到该 ``StageDef`` 后把状态恢复为它的 ``from_state``
+          （Stage 4 即 ``generated``），随后由 ``_drive`` 从该阶段重新驱动；已通过且文件指纹未变的门禁结果仍按既有机制复用，
+          已完成的前序阶段（Stage 1–3）不会再进入，因此不会重跑 ``check_research`` / ``check_design`` / ``check_generated``；
+        - 清空本题的 ``retries`` 与 ``protocol_errors``（否则已达到 ``max_retries`` 的题恢复后会立刻再次判失败），``feedback_depth`` 保留；
+        - 原终止原因记入 ``history``：``{"from": "failed", "to": <恢复到的状态>, "reason": "retry-failed", "original_reason": …}``；
+        - ``unsuitable`` 是 Analyzer 对 CVE 本身的判定，不在此列；
+        - 不带 ``--retry-failed`` 时 ``failed`` 保持不续跑（避免误操作）。
+
+        对已经可以直接 ``--resume`` 的非终止题（如停在 ``generated``），``--retry-failed`` 同样清空 ``retries`` / ``protocol_errors``：
+        校准批次的 WeGIA 停在 ``generated`` 但 ``builder`` 重试已到上限，不清零的话 Stage 4 的第一次重试就会判失败。
+        """
+        state = ctx.state
+        if not ctx.resume:
+            return False
+        term = state.termination
+        if term is not None and term.kind == "failed":
+            if not ctx.retry_failed:
+                ctx.log.info("题目处于 %s；不带 --retry-failed，不续跑", term.describe())
+                return False
+            stage = next((s for s in STAGES if s.number > 0 and s.to_state.value == term.stage), None)
+            if stage is None:
+                ctx.log.error("failed 的阶段 %r 没有对应的 StageDef，无法恢复（保持 failed）", term.stage)
+                return False
+            original = term.describe()
+            previous = stage.from_state
+            state.retries = {}
+            state.protocol_errors = {}
+            state.termination = None
+            state.completed_at = None
+            state.state = previous
+            state.updated_at = utc_now_iso()
+            state.history.append(HistoryEntry("failed", previous.value, reason="retry-failed", original_reason=original))
+            state.notes.append(f"{utc_now_iso()} resume --retry-failed: {original} → {previous.value}，从 {stage.label} 重新驱动；retries / protocol_errors 已清零，feedback_depth={state.feedback_depth}")
+            ctx.save()
+            ctx.log.info("续跑 --retry-failed：%s → 恢复为 %s，从 %s 重新驱动；retries / protocol_errors 已清零", original, previous.value, stage.label)
+            return True
+        if ctx.retry_failed and not state.state.is_terminal and (state.retries or state.protocol_errors):
+            state.notes.append(
+                f"{utc_now_iso()} resume --retry-failed: 非终止题 {state.state.value} 的重试 / 协议错误计数清零（retries={json.dumps(state.retries)}, protocol_errors={json.dumps(state.protocol_errors)}）"
+            )
+            state.retries = {}
+            state.protocol_errors = {}
+            state.updated_at = utc_now_iso()
+            ctx.save()
+            ctx.log.info("续跑 --retry-failed：题目处于 %s，retries / protocol_errors 已清零", state.state.value)
+        return False
+
+    # ================================================================== 费用上限（orchestrator.max_cost_*_usd）
+    def task_cost(self, ctx: TaskContext) -> float:
+        """本题累计费用：``state.json`` 各 agent ``usage.cost`` 之和（跨 --resume）。"""
+        return float(ctx.state.total_usage().cost)
+
+    def batch_cost(self) -> float:
+        """批次累计费用：批次内所有题 ``state.json`` ``usage.cost`` 之和（含此前运行已花的部分）。"""
+        return float(sum(s.total_usage().cost for s in self._batch_states.values() if s is not None))
+
+    def _cost_limit_reason(self, ctx: TaskContext) -> str | None:
+        """返回触发费用上限的说明；未超限或未配置（``<= 0``）返回 ``None``。单题上限优先于批次上限。"""
+        per = self.config.max_cost_per_task_usd
+        batch = self.config.max_cost_batch_usd
+        task_cost = self.task_cost(ctx)
+        batch_cost = self.batch_cost()
+        if per > 0 and task_cost >= per:
+            return f"cost_limit: 本题累计费用 ${task_cost:.4f} ≥ 单题上限 ${per:.2f}（批次累计 ${batch_cost:.4f}）"
+        if batch > 0 and batch_cost >= batch:
+            return f"cost_limit: 批次累计费用 ${batch_cost:.4f} ≥ 批次上限 ${batch:.2f}（本题累计 ${task_cost:.4f}）"
+        return None
+
+    def _enforce_cost_limit(self, ctx: TaskContext, agent: AgentType) -> bool:
+        """每轮 settled 之后（``usage`` 已更新）检查费用上限；超限时让本题以正常方式终止为 ``failed(cost_limit)``。
+
+        只记录终止态并落盘：不启动下一轮由各调用方在 ``_prompt`` 返回后检查 ``state.is_terminal`` 保证；随后 ``_run_task_inner``
+        的 ``finally`` 走正常收尾路径——向 worker 发 ``shutdown``（等待，必要时 kill）、``compose down`` 并按终止态删除本题镜像。
+        **不以强杀进程实现**，也不动 ``retries`` / ``protocol_errors`` / 门禁记录。
+        """
+        if self.dry_run or ctx.state.state.is_terminal:
+            return False
+        reason = self._cost_limit_reason(ctx)
+        if reason is None:
+            return False
+        stage = self._next_stage(ctx)
+        stage_name = stage.to_state.value if stage is not None else ctx.state.state.value
+        ctx.log.error("费用超限（%s 之后）→ failed(cost_limit)；不启动下一轮，按正常路径收尾（shutdown worker、回收 Docker）", agent.value)
+        ctx.state.terminate(Termination(kind="failed", reason=reason, stage=stage_name))
+        ctx.state.notes.append(f"{utc_now_iso()} cost_limit: {reason}；agent={agent.value}，各 agent 费用={json.dumps({k: round(v.cost, 4) for k, v in ctx.state.usage.items()})}")
+        ctx.save()
+        return True
+
+    def _skip_for_batch_cost(self, ctx: TaskContext) -> bool:
+        """启动一个题目的阶段之前检查批次费用上限：超限时**尚未开始**的题记为 ``skipped(cost_limit)``，不启动任何会话。
+
+        已经开始的题不在这里处理（它们完成当前轮次后由 :meth:`_enforce_cost_limit` 判定）。终态题（如已 ``done``）不受影响。
+        """
+        if self.dry_run or ctx.state.state.is_terminal or self.config.max_cost_batch_usd <= 0:
+            return False
+        batch_cost = self.batch_cost()
+        limit = self.config.max_cost_batch_usd
+        if batch_cost < limit:
+            return False
+        task_cost = self.task_cost(ctx)
+        stage = self._next_stage(ctx)
+        detail = f"批次累计费用 ${batch_cost:.4f} ≥ 批次上限 ${limit:.2f}（本题此前已花 ${task_cost:.4f}），本题本次运行尚未开始，不启动"
+        ctx.state.skip = {
+            "reason": "cost_limit",
+            "skip_reason": detail,
+            "batch_cost": round(batch_cost, 6),
+            "limit": limit,
+            "task_cost": round(task_cost, 6),
+            "at": utc_now_iso(),
+        }
+        if stage is not None:
+            gates = list(stage.gates) if stage.number != 4 else ["check_host_prereq", "check_env_ready"]
+            ctx.state.mark_skipped(gates, stage.to_state.value, "SKIP: cost_limit 批次费用超限，本题未启动")
+        ctx.log.warning("批次费用超限 → 题目 skipped(cost_limit)：%s", detail)
+        ctx.state.terminate(Termination(kind="skipped", reason="cost_limit", stage=stage.to_state.value if stage is not None else None))
+        ctx.save()
+        return True
+
+    def _stage_terminated(self, ctx: TaskContext, agent: AgentType) -> bool:
+        """``_prompt`` 之后：题目是否已被终止（目前只有费用上限会在这里终止）。"""
+        if ctx.state.state.is_terminal and ctx.state.termination is not None and ctx.state.termination.reason.startswith("cost_limit"):
+            ctx.log.info("%s：题目已因费用上限终止，不再处理本轮结果", agent.value)
+            return True
+        return False
 
     # ================================================================== SKIP（§13 宿主前置条件）
     def _resume_skipped_for_host_prereq(self, ctx: TaskContext) -> bool:
@@ -670,6 +878,8 @@ class AsyncOrchestrator:
         ctx.state.add_usage(agent.value, settled.usage, duration_sec=settled.duration_sec)
         if settled.res_xml is None and settled.status == RESULT_STATUS_PAUSE:
             settled.res_xml = ctx.feedback.result_path(agent)
+        # 每轮 settled 之后 usage 已更新：在这里检查费用上限（单题 / 批次），超限则记录 failed(cost_limit)，由调用方检查终态后不再启动下一轮
+        self._enforce_cost_limit(ctx, agent)
         return settled
 
     def _after_settled(self, ctx: TaskContext, agent: AgentType, settled: Settled) -> None:
@@ -788,6 +998,8 @@ class AsyncOrchestrator:
         while True:
             settled = await self._prompt(ctx, agent, prompt_text)
             self._after_settled(ctx, agent, settled)
+            if self._stage_terminated(ctx, agent):
+                return "terminated"
 
             # --- 基础设施错误（stalled / crashed / Connection lost / stdout closed）：共用退避 + 重试计数 + 续跑恢复路径
             if settled.status == "stalled" or self._crash_reason(settled) is not None:
@@ -1047,6 +1259,8 @@ class AsyncOrchestrator:
         self._after_settled(ctx, target, settled)
         while True:
             next_prompt: str | None = None
+            if self._stage_terminated(ctx, target):
+                return False, f"{target.value} cost_limit"
             if settled.status == "stalled" or self._crash_reason(settled) is not None:
                 # 创建者发生基础设施错误：计创建者自身的重试，共用退避与恢复路径，不把责任算到发起方头上
                 next_prompt = await self._infra_recovery(ctx, target, settled)
@@ -1154,6 +1368,8 @@ class AsyncOrchestrator:
             while True:
                 settled = await self._prompt(ctx, agent, prompt_text)
                 self._after_settled(ctx, agent, settled)
+                if self._stage_terminated(ctx, agent):
+                    return
                 if settled.status == "stalled" or self._crash_reason(settled) is not None:
                     reason = settled.error or settled.status
                     next_prompt = await self._infra_recovery(ctx, agent, settled)

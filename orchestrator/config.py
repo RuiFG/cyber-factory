@@ -114,6 +114,8 @@ EXTENSION_DEFAULTS: dict[str, Any] = {
         "gate_timeout_sec": 1800,  # 单个门禁子进程的超时
         "abort_grace_sec": 10,  # 超时 abort 后等待 settled 的秒数，之后 kill
         "crash_backoff_sec": 3,  # stalled / crashed 基础设施错误重试前的退避（秒），<= 0 关闭
+        "max_cost_per_task_usd": 0.0,  # 单题费用上限（美元，按 state.json usage 累计，跨 --resume）；<= 0 不限。超限 → failed(cost_limit)
+        "max_cost_batch_usd": 0.0,  # 批次费用上限（美元，批次内所有题 usage 之和，含此前运行已花的）；<= 0 不限。超限 → 未开始的题 skipped(cost_limit)，已开始的题完成当前轮次后 failed(cost_limit)
     },
     "runner": {
         # 启动命令前缀；占位符由 pi_runner 填充：
@@ -289,6 +291,16 @@ class Config:
         """基础设施错误（stalled / crashed）重试前的退避秒数（``orchestrator.crash_backoff_sec``，缺省 3；<= 0 关闭）。"""
         return float(self.get("orchestrator.crash_backoff_sec", 3))
 
+    @property
+    def max_cost_per_task_usd(self) -> float:
+        """单题费用上限（``orchestrator.max_cost_per_task_usd``，缺省 0 = 不限；单位美元，按 ``state.json`` 的 ``usage`` 累计）。"""
+        return float(self.get("orchestrator.max_cost_per_task_usd", 0) or 0)
+
+    @property
+    def max_cost_batch_usd(self) -> float:
+        """批次费用上限（``orchestrator.max_cost_batch_usd``，缺省 0 = 不限；批次内所有题 ``usage`` 之和，含此前运行已花的部分）。"""
+        return float(self.get("orchestrator.max_cost_batch_usd", 0) or 0)
+
     def agent_prompt_file(self, agent: str) -> str:
         return str(self.get(f"agents.prompts.{agent}", f"{agent}.md"))
 
@@ -419,6 +431,9 @@ def _validate(cfg: Config) -> None:
             raise ValueError(f"agents.limits.{agent} 必须 ≥ 1")
         if cfg.agent_timeout(agent) <= 0:
             raise ValueError(f"agents.timeouts.{agent} 必须 > 0")
+    for key in ("max_cost_per_task_usd", "max_cost_batch_usd"):
+        if float(cfg.get(f"orchestrator.{key}", 0) or 0) < 0:
+            raise ValueError(f"orchestrator.{key} 必须 ≥ 0（0 表示不限）")
     level = str(cfg.get("logging.level", "INFO")).upper()
     if level not in {"DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"}:
         raise ValueError(f"logging.level 非法: {level}")

@@ -12,7 +12,7 @@ from typing import Any
 
 from .config import Config
 from .intake import discover_cve_files, work_dir_for
-from .models import TaskState, TaskStateData
+from .models import TaskState, TaskStateData, Usage
 
 
 def setup_logging(config: Config, *, verbose: bool = False, log_path: Path | None = None) -> Path:
@@ -57,6 +57,44 @@ def _fmt_cleanup(cleanup: dict) -> str:
     return f"{down}；镜像：清理失败，不影响题目状态（{images.get('error') or '未知原因'}）"
 
 
+#: 阶段用时表的列（阶段目标状态 → 表头）
+STAGE_COLUMNS: tuple[tuple[str, str], ...] = (
+    ("researched", "S1"),
+    ("designed", "S2"),
+    ("generated", "S3"),
+    ("built", "S4"),
+    ("validated", "S5"),
+    ("hardened", "S6"),
+    ("packaged", "S7"),
+)
+
+
+def _fmt_minutes(seconds: float | None) -> str:
+    """秒 → 分钟（保留 1 位）；未进入该阶段返回 ``—``。"""
+    if seconds is None:
+        return "—"
+    return f"{seconds / 60:.1f}"
+
+
+def stage_timing_rows(results: list[Any]) -> list[str]:
+    """阶段用时表（分钟，不含排队）：每题一行，各阶段为实际获得执行之后的墙钟用时（跨 --resume 累计，括号内为进入次数）。"""
+    lines = [
+        "| CVE | 排队(min) | " + " | ".join(h for _, h in STAGE_COLUMNS) + " | 执行合计(min) |",
+        "|---|---:|" + "---:|" * len(STAGE_COLUMNS) + "---:|",
+    ]
+    for r in results:
+        timing = getattr(r, "timing", None) or {}
+        stages = timing.get("stages") or {}
+        cells = []
+        for key, _ in STAGE_COLUMNS:
+            rec = stages.get(key)
+            cells.append(f"{_fmt_minutes(rec.get('exec_sec'))}（{int(rec.get('runs', 0))}）" if rec else "—")
+        lines.append(
+            f"| {r.cve_id} | {(getattr(r, 'queued_sec', 0.0) or 0.0) / 60:.1f} | " + " | ".join(cells) + f" | {(getattr(r, 'duration_sec', 0.0) or 0.0) / 60:.1f} |"
+        )
+    return lines
+
+
 def write_report_md(
     results: Iterable[Any],
     log_path: Path,
@@ -79,16 +117,36 @@ def write_report_md(
         "",
         "## 每题一行",
         "",
-        "| CVE | task_id | 状态 | 门禁首次通过 | 重试 | token（in / out / total） | 耗时(s) | 工作目录 |",
-        "|---|---|---|---|---|---|---|---|",
+        "费用为 `state.json` 各 agent `usage.cost` 之和（跨 `--resume` 累计）；排队 = 在 `max_concurrent_tasks` 信号量外等待的秒数，执行 = 实际获得执行之后的秒数，二者分开。",
+        "",
+        "| CVE | task_id | 状态 | 门禁首次通过 | 重试 | token（in / out / total） | 费用(USD) | 排队(s) | 执行(s) | 工作目录 |",
+        "|---|---|---|---|---|---|---:|---:|---:|---|",
     ]
     for r in results:
         u = r.state.total_usage()
         retries = ", ".join(f"{k}:{v}" for k, v in sorted(r.retries.items())) or "0"
         lines.append(
             f"| {r.cve_id} | `{r.task_id}` | {r.status} | {_fmt_gates(r.gate_first_pass)} | {retries} | "
-            f"{u.input_tokens} / {u.output_tokens} / {u.total_tokens} | {r.duration_sec:.0f} | `{r.task_dir}` |"
+            f"{u.input_tokens} / {u.output_tokens} / {u.total_tokens} | {r.cost:.4f} | {r.queued_sec:.0f} | {r.duration_sec:.0f} | `{r.task_dir}` |"
         )
+    total_cost = sum(r.cost for r in results)
+    total_u = Usage()
+    for r in results:
+        total_u.merge(r.state.total_usage())
+    lines.append(
+        f"| **合计（{len(results)} 题）** | — | 完成 {sum(1 for r in results if r.ok)} / 失败 {sum(1 for r in results if r.is_failed)} / 跳过 {sum(1 for r in results if r.is_skipped)} | — | — | "
+        f"{total_u.input_tokens} / {total_u.output_tokens} / {total_u.total_tokens} | **{total_cost:.4f}** | "
+        f"{sum(r.queued_sec for r in results):.0f} | {sum(r.duration_sec for r in results):.0f} | — |"
+    )
+    lines += ["", "## 阶段用时（分钟，不含排队）", "", "各阶段为实际获得执行之后的墙钟用时，跨 `--resume` 累计；括号内为进入该阶段的次数。排队是并发上限造成的等待，不计入任何阶段。", ""]
+    lines += stage_timing_rows(results)
+    limits = []
+    if config is not None and config.max_cost_per_task_usd > 0:
+        limits.append(f"单题 ${config.max_cost_per_task_usd:.2f}")
+    if config is not None and config.max_cost_batch_usd > 0:
+        limits.append(f"批次 ${config.max_cost_batch_usd:.2f}")
+    if limits:
+        lines += ["", f"费用上限：{' / '.join(limits)}（费用取 `state.json` 的 `usage` 累计；超限的单题记 `failed(cost_limit)`，尚未开始的题记 `skipped(cost_limit)`）"]
     lines += ["", "## 终止（failed / unsuitable，计入失败）", ""]
     any_term = False
     for r in results:
@@ -123,19 +181,25 @@ def write_report_md(
         lines.append("- 无记录（``--no-docker-cleanup`` / ``--dry-run``，或没有可清理的 compose 文件与镜像）")
     for r in cleaned:
         lines.append(f"- {r.cve_id}（`{r.task_id}`）：{_fmt_cleanup(r.cleanup)}")
-    lines += ["", "## 成本统计（按 agent）", "", "| agent | tokens in | tokens out | prompts | 会话耗时(s) |", "|---|---|---|---|---|"]
+    lines += ["", "## 成本统计（按 agent）", "", "| agent | tokens in | tokens out | prompts | 会话耗时(s) | 费用(USD) |", "|---|---|---|---|---|---:|"]
     totals: dict[str, dict[str, float]] = {}
     for r in results:
         for agent, u in r.state.usage.items():
-            agg = totals.setdefault(agent, {"in": 0, "out": 0, "prompts": 0, "dur": 0.0})
+            agg = totals.setdefault(agent, {"in": 0, "out": 0, "prompts": 0, "dur": 0.0, "cost": 0.0})
             agg["in"] += u.input_tokens
             agg["out"] += u.output_tokens
             agg["prompts"] += u.prompt_count
             agg["dur"] += u.duration_sec
+            agg["cost"] += u.cost
     for agent, agg in sorted(totals.items()):
-        lines.append(f"| {agent} | {int(agg['in'])} | {int(agg['out'])} | {int(agg['prompts'])} | {agg['dur']:.0f} |")
+        lines.append(f"| {agent} | {int(agg['in'])} | {int(agg['out'])} | {int(agg['prompts'])} | {agg['dur']:.0f} | {agg['cost']:.4f} |")
     if not totals:
-        lines.append("| — | 0 | 0 | 0 | 0 |")
+        lines.append("| — | 0 | 0 | 0 | 0 | 0.0000 |")
+    else:
+        lines.append(
+            f"| **合计** | {int(sum(a['in'] for a in totals.values()))} | {int(sum(a['out'] for a in totals.values()))} | {int(sum(a['prompts'] for a in totals.values()))} | "
+            f"{sum(a['dur'] for a in totals.values()):.0f} | **{sum(a['cost'] for a in totals.values()):.4f}** |"
+        )
     lines += ["", "## 会话记录（transcript）", ""]
     for r in results:
         if not r.transcripts:

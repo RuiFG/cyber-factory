@@ -11,6 +11,7 @@
 """
 from __future__ import annotations
 
+import copy
 import json
 import logging
 from dataclasses import dataclass, field
@@ -430,15 +431,20 @@ class HistoryEntry:
     gate: str | None = None
     at: str = field(default_factory=utc_now_iso)
     note: str = ""
+    #: 非门禁驱动的迁移原因（如 ``--retry-failed`` 把 ``failed`` 恢复到失败阶段时记 ``retry-failed``）；仅在设置时序列化
+    reason: str | None = None
+    #: ``reason`` 对应的原始终止描述（如 ``failed(built, builder 发送 prompt 失败: Connection lost)``），审计用
+    original_reason: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        return {
-            "from": self.from_state,
-            "to": self.to_state,
-            "gate": self.gate,
-            "at": self.at,
-            **({"note": self.note} if self.note else {}),
-        }
+        d: dict[str, Any] = {"from": self.from_state, "to": self.to_state, "gate": self.gate, "at": self.at}
+        if self.note:
+            d["note"] = self.note
+        if self.reason is not None:
+            d["reason"] = self.reason
+        if self.original_reason is not None:
+            d["original_reason"] = self.original_reason
+        return d
 
 @dataclass
 class Termination:
@@ -484,8 +490,27 @@ class TaskStateData:
     completed_at: str | None = None
     updated_at: str = field(default_factory=utc_now_iso)
     notes: list[str] = field(default_factory=list)
+    #: 用时统计（与费用一样跨 ``--resume`` 累计）：``queued_sec`` 为在全局并发信号量外排队等待的秒数；
+    #: ``stages.<目标状态>`` 为该阶段**实际获得执行之后**的墙钟用时（``exec_sec``，多次进入累加；``runs`` 进入次数），
+    #: 不含排队等待——校准批次里并发排队的等待曾被算进 Stage 1 的用时（见 docs/pilot/CALIBRATION_REPORT.md §1.1）
+    timing: dict[str, Any] = field(default_factory=dict)
 
     # ------------------------------------------------------------- 状态操作
+    def add_queued_sec(self, seconds: float) -> float:
+        """累计一次排队等待（``run_task`` 在 ``max_concurrent_tasks`` 信号量外等待的时长）。"""
+        t = self.timing.setdefault("queued_sec", 0.0)
+        self.timing["queued_sec"] = float(t) + float(seconds)
+        return self.timing["queued_sec"]
+
+    def add_stage_timing(self, to_state: str, exec_sec: float, started_at: str, ended_at: str) -> dict[str, Any]:
+        """记录一次阶段的实际执行用时（阶段目标状态 ``to_state`` 为键，多次进入累加）。"""
+        stages = self.timing.setdefault("stages", {})
+        rec = stages.setdefault(to_state, {"exec_sec": 0.0, "runs": 0, "first_started_at": started_at, "last_ended_at": ended_at})
+        rec["exec_sec"] = round(float(rec.get("exec_sec", 0.0)) + float(exec_sec), 3)
+        rec["runs"] = int(rec.get("runs", 0)) + 1
+        rec.setdefault("first_started_at", started_at)
+        rec["last_ended_at"] = ended_at
+        return rec
     def transition(self, to: TaskState, gate: str | None = None, note: str = "") -> None:
         """记录一次状态迁移并写入 history。"""
         self.history.append(HistoryEntry(self.state.value, to.value, gate=gate, note=note))
@@ -587,6 +612,7 @@ class TaskStateData:
             "completed_at": self.completed_at,
             "updated_at": self.updated_at,
             "notes": list(self.notes),
+            "timing": copy.deepcopy(self.timing) if self.timing else {},
         }
 
     @classmethod
@@ -619,6 +645,7 @@ class TaskStateData:
             completed_at=d.get("completed_at"),
             updated_at=str(d.get("updated_at") or utc_now_iso()),
             notes=[str(n) for n in d.get("notes") or []],
+            timing=dict(d["timing"]) if isinstance(d.get("timing"), dict) else {},
         )
 
     def save(self, task_dir: Path) -> Path:
@@ -651,6 +678,8 @@ def _history_from_dict(h: dict[str, Any]) -> HistoryEntry:
         gate=h.get("gate"),
         at=str(h.get("at") or utc_now_iso()),
         note=str(h.get("note") or ""),
+        reason=h.get("reason"),
+        original_reason=h.get("original_reason"),
     )
 
 

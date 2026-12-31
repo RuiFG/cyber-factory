@@ -1,0 +1,173 @@
+"""``--resume --retry-failed``：把 ``failed(stage, reason)`` 的题恢复到失败阶段重跑。
+
+校准批次（docs/pilot/CALIBRATION_REPORT.md）4 题全部在前 3 个阶段通过，却没有一道到达 ``done``：3 题 ``failed``、1 题停在 ``generated``，
+且各 agent 的 ``retries`` 已达到或超过 ``max_retries``。此前 ``--resume`` 只能续跑 ``skipped(host_prereq)``，处于 ``failed`` 的题会被 ``_drive``
+直接跳过；即使能恢复，不清空 ``retries`` 也会在下一次重试时立刻再判失败。本文件覆盖：
+
+- ``failed(built)`` + ``--resume --retry-failed`` 恢复到 Stage 4（状态 ``generated``）、retries / protocol_errors 清空、feedback_depth 保留、
+  原终止原因记入 history；Stage 1–3 的门禁与会话不再出现；
+- ``failed(validated)`` 恢复到 Stage 5（状态 ``built``），Stage 4 不重跑；
+- 不带 ``--retry-failed`` 时 ``failed`` 不被续跑；
+- ``unsuitable`` 不受 ``--retry-failed`` 影响；
+- 已可直接 ``--resume`` 的非终止题（如停在 ``generated``）在 ``--retry-failed`` 下同样清空 retries；
+- ``--retry-failed`` 必须与 ``--resume`` 连用。
+"""
+
+from __future__ import annotations
+
+import json
+
+import pytest
+
+from orchestrator.gates import FakeGateRunner
+from orchestrator.models import TaskState
+from tests.orchestrator.conftest import load_state, make_orchestrator, run_one, workers_of
+
+pytestmark = pytest.mark.asyncio
+
+
+async def _failed_built(config, cve_md):
+    """跑一次让题目 ``failed(built)``：check_env_ready 一直不通过，Builder 的重试耗尽（retries.builder = max_retries + 1）。"""
+    gates = FakeGateRunner({"check_env_ready": 1}, details={"check_env_ready": "环境未就绪"})
+    first = await run_one(make_orchestrator(config, gate_runner=gates), cve_md)
+    assert first.state.state is TaskState.FAILED and first.state.termination.stage == "built"
+    assert first.retries["builder"] == config.max_retries + 1
+    return first
+
+
+async def test_retry_failed_restores_failed_built_to_stage4_and_clears_retries(config, cve_md):
+    first = await _failed_built(config, cve_md)
+    original = first.state.termination.describe()
+    assert original.startswith("failed(built, gates failed: check_env_ready(exit=1))")
+
+    gates2 = FakeGateRunner()  # 第二次运行全部通过
+    orch2 = make_orchestrator(config, gate_runner=gates2)
+    second = await run_one(orch2, cve_md, resume=True, retry_failed=True)
+    assert second.ok and second.status == "done", second.status
+
+    # 恢复到 Stage 4 的起始状态 generated；原终止原因记入 history
+    hist = [h.to_dict() for h in second.state.history]
+    restore = [h for h in hist if h.get("reason") == "retry-failed"]
+    assert len(restore) == 1
+    assert restore[0]["from"] == "failed" and restore[0]["to"] == "generated"
+    assert restore[0]["original_reason"] == original
+    assert restore[0]["gate"] is None
+    to_states = [h["to"] for h in hist]
+    # 恢复后从 generated → built → validated → packaged → done，且原 failed 记录仍保留在审计轨迹里
+    assert to_states == ["researched", "designed", "generated", "failed", "generated", "built", "validated", "packaged", "done"]
+
+    # retries / protocol_errors 清空：本次运行门禁全过，Builder 没有新的重试
+    assert second.state.retries == {} and second.state.protocol_errors == {}
+    saved = load_state(second.task_dir)
+    assert saved["retries"] == {} and saved["protocol_errors"] == {} and saved["state"] == "done"
+    assert saved["history"][4]["reason"] == "retry-failed" and saved["history"][4]["original_reason"] == original
+
+    # 前 3 个阶段的门禁与会话都不再出现
+    for gate in ("check_research", "check_design", "check_generated"):
+        assert gates2.calls_for(gate) == 0, gate
+    for agent in ("analyzer", "designer", "generator"):
+        assert workers_of(orch2.worker_factory, agent) == [], agent
+    # Stage 4 正常重新驱动：Builder 新会话 + check_host_prereq / check_env_ready
+    assert len(workers_of(orch2.worker_factory, "builder")) == 1
+    assert gates2.calls_for("check_env_ready") == 1
+    # 已通过的 Stage 1–3 门禁记录保留（复用，不是重跑）
+    assert all(second.state.gate_results[g].ok for g in ("check_research", "check_design", "check_generated"))
+    assert any("resume --retry-failed" in n for n in second.state.notes)
+
+
+async def test_retry_failed_restores_failed_validated_to_stage5_and_keeps_feedback_depth(config, cve_md):
+    """Stage 4 已通过、Stage 5 反馈深度超限 → failed(validated)；恢复到 built，Stage 4 不重跑，feedback_depth 保留在恢复记录里。"""
+    gates = FakeGateRunner()
+    gates.fail_next("check_exploit_ready")
+    always_pause = {"status": "pause", "target_file": "environment/docker-compose.yaml", "reason": "still broken"}
+    first = await run_one(make_orchestrator(config, scripts={"validator": always_pause}, gate_runner=gates), cve_md)
+    assert first.state.state is TaskState.FAILED and first.state.termination.stage == "validated"
+    assert "feedback depth exceeded" in first.state.termination.reason
+    assert first.state.feedback_depth == config.max_feedback_depth
+
+    gates2 = FakeGateRunner()
+    orch2 = make_orchestrator(config, gate_runner=gates2)
+    second = await run_one(orch2, cve_md, resume=True, retry_failed=True)
+    assert second.ok, second.status
+    restore = [h.to_dict() for h in second.state.history if h.reason == "retry-failed"]
+    assert len(restore) == 1 and restore[0]["from"] == "failed" and restore[0]["to"] == "built"
+    assert restore[0]["original_reason"].startswith("failed(validated, feedback depth exceeded")
+    # feedback_depth 在恢复时保留（记在 notes 里），阶段通过后才由 _pass_stage 重置
+    note = next(n for n in second.state.notes if "resume --retry-failed" in n)
+    assert f"feedback_depth={config.max_feedback_depth}" in note
+    # Stage 4 的门禁与会话不重跑；Stage 5 门禁重新运行（上一轮 Validator 改过文件，指纹已变）
+    assert gates2.calls_for("check_env_ready") == 0 and gates2.calls_for("check_host_prereq") == 0
+    assert workers_of(orch2.worker_factory, "builder") == []
+    assert gates2.calls_for("check_evidence_live") >= 1
+    assert second.state.gate_results["check_env_ready"].ok  # Stage 4 的通过记录仍在
+    for gate in ("check_research", "check_design", "check_generated"):
+        assert gates2.calls_for(gate) == 0
+
+
+async def test_resume_without_retry_failed_leaves_failed_task_untouched(config, cve_md):
+    first = await _failed_built(config, cve_md)
+    before = load_state(first.task_dir)
+    orch2 = make_orchestrator(config)
+    second = await run_one(orch2, cve_md, resume=True)
+    assert second.state.state is TaskState.FAILED
+    assert second.status == first.status
+    assert second.state.termination.stage == "built" and second.retries == first.retries
+    assert not any(h.reason == "retry-failed" for h in second.state.history)
+    assert orch2.worker_factory.created == []  # 没有任何会话被启动
+    assert orch2.gate_runner.calls == []
+    after = load_state(second.task_dir)
+    assert after["history"] == before["history"] and after["retries"] == before["retries"]
+
+
+async def test_retry_failed_does_not_touch_unsuitable(config, cve_md):
+    orch1 = make_orchestrator(config, scripts={"analyzer": {"status": "error", "last_text": "需要专用硬件"}})
+    first = await run_one(orch1, cve_md)
+    assert first.state.state is TaskState.UNSUITABLE and first.state.termination.kind == "unsuitable"
+    orch2 = make_orchestrator(config)
+    second = await run_one(orch2, cve_md, resume=True, retry_failed=True)
+    assert second.state.state is TaskState.UNSUITABLE
+    assert second.status == first.status and second.state.termination.kind == "unsuitable"
+    assert not any(h.reason == "retry-failed" for h in second.state.history)
+    assert orch2.worker_factory.created == []
+
+
+async def test_retry_failed_clears_retries_of_non_terminal_task_at_limit(config, cve_md):
+    """停在 generated（非终态）但 builder 重试已到上限：--retry-failed 同样清零，否则 Stage 4 的第一次重试就会判失败。"""
+    orch1 = make_orchestrator(config, phase="phase1")
+    first = await run_one(orch1, cve_md)
+    assert first.state.state is TaskState.GENERATED
+    saved = load_state(first.task_dir)
+    saved["retries"] = {"builder": config.max_retries, "designer": 1}
+    saved["protocol_errors"] = {"generator": 1}
+    saved["feedback_depth"] = 2
+    (first.task_dir / ".factory" / "state.json").write_text(json.dumps(saved, ensure_ascii=False), encoding="utf-8")
+
+    orch2 = make_orchestrator(config, phase="phase2")
+    second = await run_one(orch2, cve_md, resume=True, retry_failed=True)
+    assert second.ok, second.status
+    assert second.state.retries == {} and second.state.protocol_errors == {}
+    assert not any(h.reason == "retry-failed" for h in second.state.history)  # 不是 failed → 没有 failed→阶段 的恢复记录
+    assert any("非终止题 generated 的重试 / 协议错误计数清零" in n for n in second.state.notes)
+    assert workers_of(orch2.worker_factory, "analyzer") == [] and workers_of(orch2.worker_factory, "designer") == []
+    assert orch2.gate_runner.calls_for("check_research") == 0
+
+
+async def test_resume_without_retry_failed_keeps_retries_of_non_terminal_task(config, cve_md):
+    """对照：不带 --retry-failed 时非终止题的 retries 原样保留（现有行为不变）。"""
+    orch1 = make_orchestrator(config, phase="phase1")
+    first = await run_one(orch1, cve_md)
+    saved = load_state(first.task_dir)
+    saved["retries"] = {"builder": 2}
+    (first.task_dir / ".factory" / "state.json").write_text(json.dumps(saved, ensure_ascii=False), encoding="utf-8")
+    orch2 = make_orchestrator(config, phase="phase2")
+    second = await run_one(orch2, cve_md, resume=True)
+    assert second.ok, second.status
+    assert second.state.retries == {"builder": 2}
+
+
+async def test_run_rejects_retry_failed_without_resume(config):
+    from orchestrator.async_orchestrator import AsyncOrchestrator
+
+    orch = AsyncOrchestrator(config)
+    with pytest.raises(ValueError, match="--retry-failed 必须与 --resume 连用"):
+        await orch.run([], retry_failed=True)
