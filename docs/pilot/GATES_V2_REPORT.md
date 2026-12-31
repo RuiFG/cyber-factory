@@ -165,7 +165,7 @@ All checks passed!
 
 ### 4.4 回放用到的 Docker 资源清理
 
-门禁会话结束时已对 4 题执行 `docker compose -p <项目> -f <compose> --profile "*" down -v --remove-orphans`；回放构建的镜像（`cf-918-sable--base--s32537214`、`cf-639-lantern--base--s51918268`、`cf-284-marble--base--s37887401`、`cf-89-marble--base--s69874482` 各自的 main / target-app / vault / db，按 compose 项目标签计 3 + 2 + 3 + 3，共 11 个在测试结束后按 compose 项目标签删除；demo 的镜像由编排器自行删除（"已按 compose 项目标签删除本题镜像 5 个"）。清理后核对：`docker images` 中无 `cf-918-sable…` / `cf-639-lantern…` / `cf-284-marble…` / `cf-89-marble…` 仓库，`docker ps -a` / `docker volume ls` / `docker network ls` 中无同名容器、卷、网络；测试套件自己的 `cft-cf-89-quill…` 镜像在本次运行前就已存在，未动。
+门禁会话结束时已对 4 题执行 `docker compose -p <项目> -f <compose> --profile "*" down -v --remove-orphans`；回放构建的镜像（`cf-918-sable--base--s32537214`、`cf-639-lantern--base--s51918268`、`cf-284-marble--base--s37887401`、`cf-89-marble--base--s69874482` 各自的 main / target-app / vault / db，按 compose 项目标签计 3 + 2 + 3 + 3，共 11 个在测试结束后按 compose 项目标签删除；demo 的镜像由编排器自行删除（"已按 compose 项目标签删除本题镜像 5 个"）。清理后核对：`docker images` 中无 `cf-918-sable…` / `cf-639-lantern…` / `cf-284-marble…` / `cf-89-marble…` 仓库，`docker ps -a` / `docker volume ls` / `docker network ls` 中无同名容器、卷、网络；测试套件自己的 `cft-cf-89-quill…` 镜像在本次运行前就已存在，未动；`test_hybrid_dind_end_to_end_reaches_done` 拉起的 `cyber-factory-dev-env`（factory-dind 容器，内部已无题目容器 / 镜像 / compose 项目）在结束后 `--profile "*" down -v --remove-orphans`。
 
 ## 5. 新判据下仍然存在的漏网 / 误报风险（诚实列出）
 
