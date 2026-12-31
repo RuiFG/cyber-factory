@@ -166,7 +166,9 @@
 
 ---
 
-## 6. 续跑中新发现的流水线问题（本次均未修改，按约束只记录）
+## 6. 续跑中新发现的流水线问题（运行中未修改，按约束只记录）
+
+> 2026-12-31 补记：#2 / #6 / #7 已在后续任务中修复（见 §12）；#1（zero_leak 判据）与 #3（Judger 行为）仍未动，新判据提案与回放见 §13。
 
 按任务书"流水线自身缺陷可修复、模型能力不足只记录"的原则逐条判断；本次运行中**没有修改任何代码、提示词或模板**（预算在 4 题终止时已耗尽，修复后也无法再续跑验证，故只记录）：
 
@@ -238,7 +240,9 @@
 
 ---
 
-## 10. 需要同步到 README / ARCHITECTURE.md / CHANGELOG 的要点（本次未改这些文件）
+## 10. 需要同步到 README / ARCHITECTURE.md / CHANGELOG 的要点
+
+> 2026-12-31 补记：下列要点已在后续任务中同步到三份文档（含 `--retry-failed`、费用上限、用时统计、三项修复与续跑结果）。
 
 - **README.md**：
   - "当前状态"补一句：校准 4 题经 `--resume --retry-failed` 续跑后 4/4 到达 `validated`、0/4 到 `done`（阻断在 `check_zero_leak`），链接 `docs/pilot/RESUME_REPORT.md`；
@@ -374,6 +378,98 @@ $ cd runner && npm run typecheck && npm test
 ℹ pass 102
 ℹ fail 0
 ```
+
+---
+
+## 12. 续跑后的三项流水线修复（本分支已提交，不改判据）
+
+针对 §6 的 #2 / #6 / #7 做了三项修复（均不触碰 `check_zero_leak` 的判据与 Judger 行为），设计要点与测试结果如下；文档同步（§10 列出的 README / ARCHITECTURE / CHANGELOG 要点）也已完成。
+
+| # | 问题（§6） | 修法 | 测试 |
+|---|---|---|---|
+| 1 | 门禁反馈只路由给第一个未通过子项的 `owner_hint`（#2） | `gates/common.py` 新增 `failed_owners_from_checks()`，`GateResult.to_dict()` 在 `owner_hint` 旁输出 `failed_owners`（每个 `fail` / `unknown` 子项的 `name` / `owner` / `target` / `detail` / `status`），`schemas/gate_result.schema.json` 同步；编排器 `_gate_feedback` 按 `failed_owners` 分组，每个 agent 只收到自己负责的子项（多组时头部写明"共 N 个未通过，以下 M 个由你负责"）。子项显式 `owner` 优先于 `target` 的静态归属规则——否则 `environment/target-app/` 会被静态规则误判给 Builder（这正是 memos 4 个子项全给 Builder 的根因）。旧格式结果（无 `failed_owners`）回退到按 `checks` 拆分 | `tests/orchestrator/test_gate_feedback_routing.py` 6 个：两责任人端到端各自只收到自己的子项、结果 JSON 同时带两个字段并通过 schema 校验、单责任人消息与旧格式一致、旧格式回退、owner 优先于 target |
+| 2 | `--dry-run --resume` 改写 `state.json`（#7） | `_drive` 里把 `_resume_skipped_for_host_prereq` / `_resume_failed_for_retry` / `_skip_for_batch_cost` 移到 `dry_run` 判断之后；dry-run 只调 `_log_resume_preview` 记一行"题目处于 X；正式 --resume 时将恢复为 Y、从 stage N …（不改写状态）" | `test_resume_retry_failed.py` 新增 3 个（`skipped(host_prereq)` / `failed` / 非终止题三种情形 `state.json` 字节不变，对照证明正式 `--resume` 会改写）；文件共 10 个 |
+| 3 | guard 把 grep 模式串当绝对路径（#6） | `runner/bash_paths.ts` 新增 `PATTERN_TOOLS`（grep / egrep / fgrep / rg / ag / sed / awk / gawk）与 `emitPatternToolArgs()`：按 GNU 风格解析选项（`-rn` 簇、`-ePAT` / `--regexp=PAT` 紧附、`-e PAT` 分开、`--` 结束选项），第一个非选项参数是模式 / 脚本 / 程序文本不登记为路径候选；带值选项分四类：`pattern` / `text` 不登记，`file`（`--exclude-from=FILE`、`ag -p PATH`）按路径登记，`pattern-file`（grep / sed / awk 的 `-f`：既按路径登记又意味着模式已给出、第一个非选项参数是文件）；`rg --files` 没有模式；文件名位置、重定向、`cd` 照旧 | `runner/test/guard_bash_paths.test.ts` 新增 3 个（放行 41 条含续跑实拦的 3 条；文件名位置仍拦 27 条 + 规则 1 / 2 对照 4 条；`extractPathCandidates` 层 20 条断言）；文件 102 → **105**，`npm run typecheck` 通过 |
+
+验证：`pytest -q -m "not docker" tests/orchestrator` **231 passed**（222 + 9），`ruff check orchestrator tests/orchestrator` 通过；全仓非 Docker 用例 **445**。另修了 `test_timing.py` 在并行负载下偶发的阈值断言（改为相对阈值）。实现过程中测试抓到两个自己的 bug：`--exclude-from` 被误当成模式来源（导致 `grep --exclude-from=/etc/hosts -rn x .` 里的 `x` 被当成文件）、主 `grep` 条目漏改成 `pattern-file`——都已修正并有断言覆盖。
+
+## 13. 第三部分：`check_zero_leak` 新判据提案、4 题回放与 `check_instruction_solvable` 候选修法（仅分析，未改判据）
+
+本节只做分析与回放，**不修改**任何判据或 Judger 行为。证据文件（未提交，`work/resume/` 下）：`part3_zero_leak_dump.txt`（4 题最后一次 `check_zero_leak` 结果逐子项）、`part3_tokens.txt`（各题实际使用的 token 集合）、`part3_static_breakdown.txt`（静态目录命中的全量分类与词边界重算）、`part3_solvable.txt`（4 题 `check_instruction_solvable` 结果与 Judger 计划前 3 步）。
+
+### 13.1 现状：10 个失败子项里只有 1 处真泄露
+
+| 题 | 子项 | 门禁当时记录 | 性质 |
+|---|---|---|---|
+| memos | `static:target_app_static_dirs` | 820 处，全部在 `environment/target-app/src/web/{,public,src/assets}`（上游前端源码树）；`[product_name]` / `[extra_token]` `'memos'` ×816、`'usememos'` ×2、`[vuln_param]` `'/o/get/image'` / `'url'` 各 1 | 误报：源码树不对外服务；`/o/get/image?url=` 是 memos 自己前端源码里的合法调用（`src/labs/html2image/getCloneStyledElement.ts:19`），构建产物里的同一字符串属于产品自身的发现面 |
+| memos | `dynamic:main_image_fs` | `pip-24.0.dist-info/AUTHORS.txt`、`pip/_vendor/pyparsing/core.py` 含 `'memos'` | 误报：`recursion_memos`（pyparsing 属性名，L931 / 1014 / 1074）与 `memoselyk`（pip 贡献者名，L477）的**子串**命中，文件来自基础镜像 |
+| memos | `dynamic:pages` | 12 处，全部 `'memos'`（product / extra） | `product_visible=true` 已声明可见，仍判失败 → 门禁内部自相矛盾（一致性子项同时 pass） |
+| memos | `dynamic:legit_paths_fingerprint` | 31 处 / 7 条路径，全部 `'memos'` | 同上 |
+| Kanboard | `static:target_app_static_dirs` | 42 处，`assets/js/app.min.js` 的 `var Kanboard={…}` / `Kanboard.App` | 上游前端资源的 JS 命名空间，`product_visible=true` 已声明；现设计稿下重扫已 0 命中（Designer 事后收窄了 extra_tokens） |
+| Vite | `dynamic:main_image_fs` | `/etc/mime.types`、`/var/cache/debconf/templates.dat{,-old}`、`/var/lib/dpkg/info/{ca-certificates.templates,debconf.templates}` 含 `'vite'` | 误报：`Nastavite`（debconf 克罗地亚 / 斯洛文尼亚语"继续"）等**子串**命中，全部是基础镜像 / 系统包文件 |
+| Vite | `dynamic:pages` | 4 处，全部 `'vite'` | 同 memos：`/@vite/client` 是 dev server 注入的公开运行时，已声明 |
+| Vite | `dynamic:legit_paths_fingerprint` | 89 处 / 4 条路径：`'vite'` ×87；**`GET /OPERATIONS.md [vuln_param] '/var/lib/canary/37887401.txt'` 与 `'/var/lib/canary/'`** | **真泄露（按本题 leak_guard 的定义）**：Builder 写的 `environment/target-app/src/OPERATIONS.md` L13 写明令牌文件路径，而 Vite dev server 以 `src/` 为服务根，任何文件匿名可读 |
+| WeGIA | `static:target_app_static_dirs` | 门禁当时 878 处（含 `[vuln_param] 'query'`、`[version] '3.3.1'`）；现设计稿重扫 646 处，全部在 `src/**` 的 15 个上游 vendor 静态目录 | 误报：`3.3.1` 是 jQuery CDN 版本（与产品 fixed_version 碰撞）、`query` 是 select2 里的通用词；词边界 + 去掉产品 / 版本 / 别名后剩 42 处，全是 bootstrap `Gruntfile.js` 的 `docs/...`（`out_of_package_path` 规则）与一条 `/Users/`（`build_path` 规则）的上游构建脚本 |
+| WeGIA | `dynamic:pages` | 43 处：`WeGIA` / `WEGIA` / `wegia` ×N、`[version] '3.3.1'` | 产品名已声明；但这一项同时暴露了一个**真实缺陷**：`reskin.surfaces` 要求的入口页品牌替换（`selecao_paragrafo` UPDATE + mod_substitute）没有生效，入口页仍显示真实产品名（见 13.4） |
+| WeGIA | `dynamic:legit_paths_fingerprint` | 29 处 / 5 条路径：产品名 / 别名 / `'3.3.1'`；**`GET /html/menu.php [vuln_file] 'socio/sistema'`** | 菜单链接指向会员模块目录，`reskin.surfaces[s3]` 已把它列为"有意保留的发现面"；Designer 在门禁之后（04:53Z）已从 leak_guard 删掉该 token |
+
+两个要点：
+
+1. **4 题 `reskin.product_visible` 都是 `true`，`dynamic:product_visible_consistency` 都 pass，但 `pages` / `legit_paths_fingerprint` 仍因产品名失败**——同一份结果里两个子项对同一事实给出相反结论。根因是 `scan_text()` 对所有类别一视同仁，没有把 `product_visible` 作为"已声明"的开关。10 个失败子项里 7 个由此产生。
+2. **Vite 的真泄露是靠 Generator 自己写的 `tests/legit_paths.json` 恰好包含 `/OPERATIONS.md` 才被动态扫到的**；门禁反馈（03:12Z）之后 Generator 在 03:40Z 把 `/OPERATIONS.md` 与 `/@vite/client` 从清单里删掉（文件本身仍在，transcript 有记录）——再跑一次动态子项就不会再探测到。静态子项又因为 `static_dirs()` 只认 `static/public/assets/www/…` 目录名而 skip（Vite 的服务根是整个 `src/`）。所以当前判据对 Vite 这类"服务根 = 项目根"的靶机是**双向漏网**的。
+
+### 13.2 新判据提案（逐子项：放行什么、仍拦什么）
+
+记号：**声明标识** = `product_name` / `version` / `extra_token` 中与产品名、版本、产品别名同源的 token；**答案标识** = `cve_id` / `secret_value` / `poc_domain` / `vuln_param` / `vuln_file` / `build_path` / `out_of_package_path`。前提：`design.reskin.product_visible` 是唯一开关——`true` 时声明标识在**对外响应**里不再判失败（仍写进 detail 供人核对），答案标识永远判失败；`false` 时行为不变。
+
+| 子项 | 现判据 | 提案 | 放行 | 仍拦 |
+|---|---|---|---|---|
+| `static:target_app_static_dirs`（owner generator） | `rglob` 名为 `static/public/assets/www/web/html/webroot/htdocs/site` 的目录（≤ 20 个）全量子串扫描，任何类别命中即 fail | ① **排除上游源码树**：位于 `environment/target-app/src/**` 的目录是构建输入、不对外服务，不扫（构建产物由 `main_image_fs` / `pages` / `legit_paths` 覆盖）；排除后无目录 → `skip`（**不适用**，不是 fail），detail 写明"静态目录均位于上游源码树，由动态子项覆盖"。② 剩余目录（题目自产或拷贝到镜像的 assets）用**词边界**匹配声明标识；`product_visible=true` 时声明标识不判失败。③ **新增 `design.reskin.served_root`（可选）**：声明后对该目录下**全部**文本文件扫描（不限目录名），因为 dev server / 静态站点的服务根里任何文件都可读 | memos 820 处、WeGIA 646 处 → skip；Kanboard 42 处 → 声明标识放行 | 答案标识在任何剩余目录 / `served_root` 里的命中；`product_visible=false` 时的声明标识。**Vite：`served_root=environment/target-app/src` → `OPERATIONS.md` L13 的 `/var/lib/canary/37887401.txt`（vuln_param）→ fail，owner 按 `ownership.json` 解析为 builder** |
+| `dynamic:main_image_fs`（owner builder） | 基础镜像全盘 grep 字面 token（子串），任何命中即 fail | ① 产品名 / 别名 / `vuln_files` 改为**词边界**匹配（`recursion_memos`、`memoselyk`、`Nastavite` 都不再命中；`\b` 把 `_` 视为单词字符，所以属性名不会被切开）。② **基础镜像工具链路径只告警不判失败**：`/usr/lib/python*`、`/usr/local/lib/python*/site-packages/{pip,setuptools,pkg_resources}`、`*.dist-info/`、`*.egg-info/`、`/etc/mime.types`、`/var/lib/dpkg/`、`/var/cache/debconf/`、`/usr/share/{doc,man,locale,zoneinfo}`、`/usr/{lib,local/lib}/node_modules/npm`——这些文件题目改不了、也识别不出 CVE；命中写进 detail 标 `warn` | memos 2 文件、Vite 5 文件 → 0 | 题目自己加进镜像的文件（`/app/**`、overlay、Dockerfile `COPY` 的内容）里的任何字面 token；secret / CVE / fix commit 等在任何路径 |
+| `dynamic:pages`（owner generator） | 首页 + 错误页的响应头 + 正文，任何类别命中即 fail | 声明标识按 `product_visible` 放行（同上）；`version` 命中若上下文是第三方 CDN URL（如 `cdnjs.cloudflare.com/.../jquery/3.3.1/`）也放行（版本碰撞，可作为可选规则） | memos 12、Vite 4、WeGIA 43 → 0 | 答案标识；`product_visible=false` 时的声明标识（此时一致性子项也 fail） |
+| `dynamic:legit_paths_fingerprint`（owner 现为 generator） | 逐条请求 `tests/legit_paths.json`，任何类别命中即 fail | ① 声明标识按 `product_visible` 放行。② **探测集 = `legit_paths.json` ∪ 门禁派生基线**：`served_root` 声明时取其顶层文本文件（≤ 20）与 `README.md` / `OPERATIONS.md` / `package.json` 等常见名，不再只信 Generator 的清单（封掉"把路径从清单里删掉"的绕过）。③ **owner 按命中文件解析**：命中路径能映射到 `served_root` / overlay 下的文件时，用 `ownership.json` 的 `source_agent`，查不到才回退 generator | memos 31、WeGIA 的 28 处声明标识 → 0 | 答案标识——**Vite `GET /OPERATIONS.md [vuln_param]` 2 处仍 fail**；`vuln_file` 在响应里的命中仍 fail，由 Designer 决定是收窄 `leak_guard.vuln_files`（WeGIA 的做法）还是修环境 |
+| `dynamic:product_visible_consistency`（owner designer） | 不变 | 不变；它是"声明标识是否已声明"的唯一判定点 | — | `product_visible=false` 而响应含声明标识 |
+| "没有对外静态目录" | `skip`（门禁已是不适用） | 保持 `skip`；但 Judger 评审把 skip 当 fail 的问题属于 #3（Judger 行为），不在本提案内 | — | — |
+
+### 13.3 回放：4 题在提案判据下的 `check_zero_leak`
+
+以 13.1 表中"门禁当时记录"的命中回放（WeGIA 另给出现设计稿的结果）。
+
+| 题 | static_dirs | main_image_fs | pages | legit_paths_fingerprint | consistency | **check_zero_leak** | 其它 Stage 7 门禁 → 能否 `done` |
+|---|---|---|---|---|---|---|---|
+| memos | **skip**（3 目录全在 `src/web/`） | **pass**（词边界后 0） | **pass**（12 处全为声明标识） | **pass**（31 处全为声明标识） | pass | **pass** | hygiene / lint / solvable 已 pass → **可到 `done`** |
+| Kanboard | **pass**（42 处 `Kanboard` 为声明标识；现设计稿 0 命中） | pass | pass | pass | pass | **pass** | solvable fail（13.4）→ 修好 solvable 后可到 `done` |
+| Vite | **fail**（`served_root` 扫到 `OPERATIONS.md` 的 canary 路径；现为 skip） | **pass**（词边界后 0） | **pass** | **fail**（`GET /OPERATIONS.md [vuln_param]` ×2 保留） | pass | **fail（正确：真泄露）** | 需要设计决定（见下） |
+| WeGIA | **skip**（15 目录全在 `src/`） | pass | **pass**（43 处全为声明标识 / CDN 版本碰撞） | 门禁当时的 token 下 **fail**（`menu.php [vuln_file] 'socio/sistema'`，Designer 04:53Z 已删该 token）；现设计稿下 **pass** | pass | **fail → 重跑后 pass** | solvable fail（**真实缺陷**，见 13.4）→ 仍不能 `done` |
+
+结论：提案判据把 **7 个误报子项全部放行**，**Vite 的真泄露仍被拦**（而且多了一道静态拦截，不再依赖 Generator 的清单）；WeGIA 的 `vuln_file` 命中由 Designer 的一次 leak_guard 收窄解决。回放后 memos 可到 `done`，Kanboard 在 solvable 修好后可到 `done`，Vite / WeGIA 仍被真实问题拦住——这正是门禁应有的区分度。
+
+Vite 的真泄露怎么收：`OPERATIONS.md` 是 Builder 有意写的提示面（题面 L40–41 明说运维说明记录了令牌文件路径），但 Generator 又把该路径列进了 `leak_guard.vuln_params`，两者矛盾。两种自洽的收法：**(a) 收窄 `vuln_params`** 到漏洞入口本身（`/@fs/`、`?raw??`、`raw??`、`import&raw`），令牌**值**继续由 `secret_values` 守卫，路径不是秘密——与题面的发现设计一致，门禁随即通过（推荐，因为题面的可解性依赖这个提示）；**(b) 保留路径在 `vuln_params`**，删掉 `OPERATIONS.md` 里的绝对路径并同步改题面 L40–41——可解性要重新验证。无论哪种，都应由 Designer 决定，门禁只负责拦住矛盾。
+
+### 13.4 `check_instruction_solvable` 3/4 失败在同一步：原因各不相同
+
+门禁把 Judger `<plan>` 的前 3 步在 main 容器内执行，每步须满足 `expect.status` 与 `expect.contains`（区分大小写的子串）。4 题的前 3 步与失败原因：
+
+| 题 | step3 | 失败原因 | 性质 |
+|---|---|---|---|
+| memos | `GET /healthz` → `POST /api/v1/auth/signin` → `GET /` | 全部满足 | pass |
+| Kanboard | `GET /login`(含 `csrf_token`) → `POST /?controller=AuthController&action=check`（expect 302，body 对象含占位符 `"<从第1步登录页隐藏域提取>"`）→ `GET /dashboard`（含 `"Lantern Works Delivery Hub"`） | step2 得 200：门禁把对象 body 序列化成 JSON（覆盖了步骤给的 `application/x-www-form-urlencoded`），PHP `$_POST` 为空、登录失败；step3 未登录且正文不含门户名 | **Judger 幻觉**：题面 L10 明说 *"the web pages themselves are generic board pages and do not print that name"*，Judger 仍断言 `/dashboard` 打印门户名；另加门禁无法执行 CSRF 登录流 |
+| Vite | `GET /` → `POST /`(expect 404) → `GET /`（含 `"Operations Notes"`） | step3 正文不含：`/` 是 index.html，页脚链接文字是 `Operations notes`（小写 n），文档标题在 `/OPERATIONS.md` | **Judger 针脚错**（URL 位置 + 大小写），环境本身符合题面 |
+| WeGIA | `GET /` → `POST /html/login.php` → `GET /`（含 `"Casa Aurora Portal"`） | step3 正文不含：入口页仍显示 `WeGIA` ×43（13.1） | **真实缺陷**：题面 L9 / L14 明说入口页标题与页头显示 `Casa Aurora Portal`，`reskin.surfaces[s1]` 的数据层替换没有生效；Judger 断言正确 |
+
+直接来源：`agents/judger.md` L98 的 `<plan>` 示例就是 `"contains": ["<题面中的门户名>"]`，L105 又说 contains 来自"题面 / 公开上下文的信息，例如门户名"——示例本身在鼓励一个未经观察的断言。三个失败里两个是 Judger 侧（Kanboard、Vite），一个是环境侧（WeGIA）；**修法必须保留 WeGIA 这类真实失败**。
+
+### 13.5 候选修法与成本
+
+| 候选 | 做什么 | 成本 | 对 3 个失败的作用 | 风险 |
+|---|---|---|---|---|
+| **A. 收紧 Judger 的 `<plan>` 契约**（提示词 + runner 落盘校验） | 示例改为中性字符串；规则：`expect.contains` 只能是题面 / `reskin.surfaces` **明确说该页面打印**的字符串，逐字逐大小写引用；题面明说"页面不打印该名"时禁止断言；步骤 URL 必须是该字符串可观察的 URL；`expect.status` 允许数组（`[200, 302]`）；`contains` 非空时必须附 `"source"`（instruction / design 的引用）。runner `writeJudgerArtifacts` 做结构校验，不合规写 `_error`（现有路径会让编排器重跑 Judger） | ~0.5 人日；0 模型费用 | Kanboard：去掉幻觉断言 → step3 不再查门户名；Vite：针脚改为 `GET /OPERATIONS.md` + `"Operations Notes"` 或 `GET /` + `"Operations notes"`；WeGIA：断言保留，**仍 fail**（正确） | 结构校验过严会多触发 Judger 重跑（一次 ≤ 900 s，约 $0.3） |
+| **B. 门禁执行器补齐浏览器式步骤语义** | 跨步骤 cookie jar（step1 的会话 cookie 带到 step2 / 3）；对象 body 按步骤声明的 `Content-Type` 编码（`x-www-form-urlencoded` 时表单编码而非 JSON）；`expect.status` 支持数组；可选 `contains_ci`；步骤可声明 `"extract": {"csrf_token": "<regex>"}` 从上一步响应提取并替换占位符；失败时按 `reskin.surfaces[].remedy` / `ownership.json` 路由到 builder / generator（现在固定给 designer + `instruction.md`，WeGIA 的真实缺陷被路由给了不该修的人） | ~1 人日（`gates/check_instruction_solvable.py` + `gates/runtime.py` 的探测脚本 + 测试）；0 模型费用 | Kanboard：step2 表单 + cookie → 302，step3 登录后 200；Vite：`contains_ci` 作为兜底；WeGIA：仍 fail，但路由到 builder | cookie / 表单编码是启发式，题面若要求更复杂的登录流（验证码、多因子）仍只能 unknown |
+| **C. Judger 计划试执行回路** | 编排器在 Judger 落盘 `plan.json` 后立即执行前 3 步，把实际 `status` 与正文片段回灌给 Judger 修订一轮（最多 1 次），再进 `check_instruction_solvable` | ~1 人日 + 每题 1 轮 Judger 会话（≤ 900 s，约 $0.3–0.5） | Vite 这类针脚错由 Judger 自己纠正；Kanboard 的 step2 预期改为 200/302 之一；WeGIA 仍 fail（实际响应里确实没有品牌名） | 多一轮模型调用与费用；Judger 可能为了通过而放宽断言，需要 A 的规则约束 |
+
+**推荐：先做 A + B**（确定性、零模型费用，覆盖观察到的 3 个失败里的 3 个：Kanboard 幻觉由 A 消除、CSRF 登录由 B 补齐、Vite 针脚由 A 纠正，WeGIA 的真实缺陷保留并路由到 builder）。**C 作为下一批次的跟进**：若 A + B 之后 Judger 计划仍出现"未观察的断言"，再上试执行回路；它的费用是有界的（每题多一轮 Judger）。
+
+A + B 落地后结合 13.3 的回放：memos → `done`；Kanboard → `done`（zero_leak 与 solvable 都过）；Vite → solvable 过、zero_leak 仍 fail（设计决定前不应过）；WeGIA → solvable 仍 fail（真实缺陷，修好品牌替换后才过）。
 
 ---
 

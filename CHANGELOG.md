@@ -5,8 +5,19 @@
 
 ## [Unreleased]
 
+### Added
+
+- `--resume --retry-failed`：让 `failed` 的题也能续跑——`failed(built)` 回到 Stage 4（状态 `generated`）、`failed(validated)` 回到 Stage 5，`retries` / `protocol_errors` 清零、`feedback_depth` 保留、`history` 记 `reason=retry-failed` 与 `original_reason`，Stage 1–3 的门禁按指纹复用不重跑；不带开关时 `failed` 原样不动；`unsuitable` 不受影响；非终止题在开关下同样清零重试计数。不带 `--resume` 时报错（`run()` 抛 `ValueError`、CLI 退出 2）。
+- 内建费用上限 `orchestrator.max_cost_per_task_usd` / `orchestrator.max_cost_batch_usd`（缺省 `0` 不限，负数报错）：每轮会话 `settled` 后检查，单题超限 `failed(stage, cost_limit)`、批次超限后未开始的题 `skipped(cost_limit)`，走编排器正常终止路径（不强杀进程），批次上限跨 `--resume` 计入此前运行；进行中的轮次可能超出上限。
+- 排队与执行用时分开：`history` 新增 `queued_sec`，`state.json` 新增 `timing.stages.<stage>.{runs, queued_sec, exec_sec}`（跨 `--resume` 累计）；报告每题一行增加"费用(USD) / 排队(s) / 执行(s)"列，新增按阶段的用时表与批次合计。
+- 门禁结果 JSON 新增 `failed_owners`（每个未通过 / 无法判定子项的 `name` / `owner` / `target` / `detail` / `status`；`owner_hint` 保留不变），`gate_result.schema.json` 同步。
+
 ### Fixed
 
+- `--dry-run --resume` 不再改写 `state.json`：续跑钩子（`skipped(host_prereq)` 恢复、`--retry-failed`、批次费用上限跳过）移到 `dry_run` 判断之后，dry-run 只在日志里预览每题会恢复到哪个阶段。
+- 门禁反馈按子项责任人分拆：`check_zero_leak` 这类多子项门禁原先只按第一个未通过子项的 `owner_hint` 整包发给一个 agent（memos 的 4 个子项全给了 Builder）；现在编排器按 `failed_owners` 分组，每个 agent 只收到自己负责的子项。子项显式 `owner` 优先于 `target` 的静态归属规则（否则 `environment/target-app/` 会被误判给 Builder），旧格式结果回退到按 `checks` 拆分。
+- guard 不再把 grep / rg / ag / sed / awk 的模式位置参数当成绝对路径（续跑批次 Builder 的 `grep -rn '/home/' …`、`'/bower_components/'`、`'/tests/'` 曾被规则 3' 拦截）：按 GNU 风格解析选项，第一个非选项参数是模式 / 脚本不当路径，`-f` / `--file` 等模式来源文件与 `--exclude-from` / `ag -p` 等文件选项的值照旧按路径检查，文件名位置（`grep -rn pattern /etc/passwd`、`sed -n 1p /etc/passwd`、`awk '{print}' /etc/passwd`、`rg --files /etc`）、重定向与 `cd` 照旧。
+- `tests/orchestrator/test_timing.py` 的排队 / 执行对照用例在并行负载下偶发失败（断言 `duration_sec < 0.3`）；改为相对阈值（`< SLOW_ANALYZER_SEC`）并把慢分析器时长从 0.6 s 提到 1.0 s。
 - 真实运行路径：CLI 之前没有创建 worker 工厂，真实命令会静默退化为只跑静态门禁；`--docker-mode` 的覆盖在重新加载配置时被冲掉。
 - 提示词不再要求 agent 自己写 `.factory/agents/*/res.xml`（与 guard 的会话目录禁令矛盾）；builder 提示词的 `.env` profile 要求与 `check_env_ready` 对齐。
 - `check_design` 新增 `leak_guard_vuln_params`（Web 类题目必须声明漏洞入口）与 `vuln_params_not_in_draft`；`check_instruction_lint` 开始扫描 `solution/public_context.json`。
@@ -31,6 +42,7 @@
 
 - 4 道 Web 类校准题（WeGIA CVE-2025-46828 SQLi、Kanboard CVE-2024-36399 越权、Vite CVE-2025-30208 路径遍历、memos CVE-2024-29029 SSRF）在 `max_concurrent_tasks=2`、`max_retries=3`、`docker.mode=host`、`magpie/glm-5.4` 下运行：前 3 个阶段（`check_research` / `check_design` / `check_generated`）最终通过率均为 **4/4**，但 **0/4 到达 `done`**（Kanboard 到达 `built` 并在 Stage 5 通过 `check_exploit_ready` / `check_fixed_negative` / `check_no_bypass`，卡在 `check_evidence_live` 的 CANARY 置空环境启动失败与外部强杀）。
 - 账面费用（`state.json`）合计 $29.91，transcript 实时费用 $31.27；Stage 4 是主要瓶颈，批次内另受外部 $10/题看门狗强杀与批次人工终止影响而中断。报告及失败机制核对见 `docs/pilot/CALIBRATION_REPORT.md`，选型计划见 `docs/pilot/CALIBRATION_BATCH_PLAN.md`。累计已跑过 5 道真实 CVE（1 道 RCE 到 `done`）。
+- 续跑（2026-12-31）：同 4 道题以 `--resume --retry-failed`、内建费用上限（单题 $12 / 批次 $45）、`max_concurrent_tasks=1` 续跑 4 h 12 min。**4/4 恢复并到达 `built` → `validated`**（校准时 25% / 0%），仍 **0/4 到达 `done`**：全部在 Stage 7 `check_zero_leak` 上以 `failed(packaged, cost_limit)` 终止（3 题单题超限、WeGIA 批次超限 $45.12），批次新增约 $15.2；基础设施恢复路径 0 次触发、0 次外部强杀。硬阻塞只剩 `check_zero_leak`（10 个未通过子项中仅 Vite `OPERATIONS.md` 暴露金丝雀路径是真实泄露，其余是上游源码树 / 系统包子串 / 短产品名等误报）与 `check_instruction_solvable`（3/4 在 Judger 计划步骤 3 失败）。报告、三项修复纪要与门禁新判据提案 / 回放见 `docs/pilot/RESUME_REPORT.md` §12–13。
 
 ## [0.1.0] - 2026-12-30
 
