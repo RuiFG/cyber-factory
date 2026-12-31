@@ -74,7 +74,10 @@ def _patch_env(monkeypatch: pytest.MonkeyPatch, legits: list[dict[str, Any]] | N
     monkeypatch.setattr("gates.runtime.docker_available", lambda refresh=False: True)
     monkeypatch.setattr(check_zero_leak, "docker_available", lambda refresh=False: True)
     monkeypatch.setattr(check_zero_leak, "start_env", start_env)
-    monkeypatch.setattr(check_zero_leak, "image_leak_scan", lambda ctx, session, service, literals, regexes: (CmdResult([], 0, "", "", 0.1), []))
+    from gates.runtime import ImageLeakScan
+
+    monkeypatch.setattr(check_zero_leak, "image_leak_scan_detail",
+                        lambda ctx, session, service, literals, regexes, words=(): ImageLeakScan(CmdResult([], 0, "", "", 0.1), [], []))
     monkeypatch.setattr(check_zero_leak, "fetch_pages", lambda session, paths: list(pages) if pages is not None else [{"status": 200, "headers": {}, "body": "<html>ok</html>"}])
 
     def in_container(self, service, cmd, timeout, mounts=(), compose_file=None, profile=None, stdin=None, project_suffix="", workdir=None, env=None):
@@ -121,7 +124,7 @@ def test_fingerprint_fails_when_legit_path_response_identifies_product(work_task
     fp = _check(res, check_zero_leak.CHECK_FINGERPRINT)
     assert res.exit_code == EXIT_FAIL and fp.status == "fail"
     assert fp.owner == "generator" and res.owner_hint == "environment/target-app/overlay/"
-    assert "GET /api/v1/version [product_name] 'QuillLedger OSS'" in fp.detail and f"[version] '{VERSION}'" in fp.detail
+    assert "GET /api/v1/version ×" in fp.detail and "[product_name] 'QuillLedger OSS'" in fp.detail and f"[version] '{VERSION}'" in fp.detail
     assert "/api/me" not in fp.detail  # 未命中的路径不列出
     assert "不得修改应用源码" in fp.detail
     # design.json 的 reskin.product_visible=false 与扫描结果矛盾 → 一致性子项失败，归 Designer
@@ -143,8 +146,8 @@ def test_fingerprint_scans_headers_cve_pattern_and_poc_domains(work_task: Path, 
     res = _run(work_task, ctx_for(work_task))
     fp = _check(res, check_zero_leak.CHECK_FINGERPRINT)
     assert fp.status == "fail"
-    assert "GET /api/me [product_name]" in fp.detail and "GET /api/advisory [cve_id] 'CVE-2025-99999'" in fp.detail
-    assert "GET /api/advisory [poc_domain] 'nvd.nist.gov'" in fp.detail
+    assert "GET /api/me ×" in fp.detail and "[product_name]" in fp.detail and "GET /api/advisory ×" in fp.detail and "[cve_id] 'CVE-2025-99999'" in fp.detail
+    assert "[poc_domain] 'nvd.nist.gov'" in fp.detail
     assert "/api/docs" not in fp.detail  # docs/…、manifest.json、/home/<user>/ 不是服务响应的泄露
     assert _check(res, check_zero_leak.CHECK_CONSISTENCY).status == "pass"
 
@@ -202,12 +205,14 @@ def test_fingerprint_fails_when_legit_paths_missing_in_new_contract(work_task: P
 
 
 def test_consistency_passes_when_product_visible_is_true(work_task: Path, ctx_for, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Designer 如实写 product_visible=true：一致性通过（泄露本身仍由 legit_paths_fingerprint 判失败）。"""
+    """Designer 如实写 product_visible=true：一致性通过；版本串是声明标识，按新判据（§13.2）只记录不判失败。"""
     _set_product_visible(work_task, True)
     _patch_env(monkeypatch, [_legit("GET", "/api/v1/version", json.dumps({"version": VERSION}))])
     res = _run(work_task, ctx_for(work_task))
+    fp = _check(res, check_zero_leak.CHECK_FINGERPRINT)
     assert _check(res, check_zero_leak.CHECK_CONSISTENCY).status == "pass"
-    assert _check(res, check_zero_leak.CHECK_FINGERPRINT).status == "fail" and res.exit_code == EXIT_FAIL
+    assert fp.status == "pass" and res.exit_code == EXIT_OK
+    assert "[version] '3.4.1'" in fp.detail and "product_visible=true" in fp.detail  # 仍写进 detail 供人核对
 
 
 # ---------------------------------------------------------------- Docker 不可用 / 静态模式

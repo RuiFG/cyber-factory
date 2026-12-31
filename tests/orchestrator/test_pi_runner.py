@@ -164,6 +164,31 @@ async def test_fake_worker_scripts_and_transcript(tmp_path: Path):
     assert w.transcript_path.exists()
 
 
+@pytest.mark.asyncio
+async def test_fake_worker_judger_plan_follows_contract_a(tmp_path: Path):
+    """FakeWorker 与 runner 的 writeJudgerArtifacts 一致：<plan> 不合约法 A 的契约时 plan.json 带 _error（编排器据此重跑 Judger）。"""
+    (tmp_path / "instruction.md").write_text("# Task\n\nThe dashboard shows `Onboarding Sandbox`.\n", encoding="utf-8")
+    plan_path = tmp_path / ".factory" / "agents" / "judger" / "plan.json"
+    step = {"method": "GET", "url": "/healthz", "headers": {}, "body": None, "expect": {"status": 200, "contains": []}}
+    ok = {"steps": [step, dict(step, url="/"), {**step, "url": "/dashboard", "expect": {"status": 200, "contains": ["Onboarding Sandbox"], "source": "instruction.md L3"}}]}
+    w = FakeWorker(AgentType.JUDGER, tmp_path, [{"status": "continue", "last_text": "ok", "reason": json.dumps(ok)}])
+    await w.prompt("cold read")
+    doc = json.loads(plan_path.read_text(encoding="utf-8"))
+    assert "_error" not in doc and len(doc["steps"]) == 3
+    # contains 没带 source / 占位符 / 题面没有的字符串 / 不是 3 步 → _error + _errors，steps 清空
+    for bad, needle in (
+        ({"steps": [step, dict(step), {**step, "expect": {"status": 200, "contains": ["Onboarding Sandbox"]}}]}, "expect.source"),
+        ({"steps": [{**step, "body": "<从第1步登录页隐藏域提取>"}, step, step]}, "<...>"),
+        ({"steps": [step, step, {**step, "expect": {"status": 200, "contains": ["Onboarding  Sandbox"], "source": "x"}}]}, "没有逐字逐大小写出现"),
+        ({"steps": [step]}, "需要 3 步，实际 1 步"),
+    ):
+        w = FakeWorker(AgentType.JUDGER, tmp_path, [{"status": "continue", "last_text": "ok", "reason": json.dumps(bad)}])
+        await w.prompt("cold read")
+        doc = json.loads(plan_path.read_text(encoding="utf-8"))
+        assert doc["steps"] == [] and needle in doc["_error"], doc
+        assert doc["_errors"] and doc["_errors"][0] == doc["_error"]
+
+
 DUMP_ENV_WORKER = textwrap.dedent(
     """
     import json, os, sys

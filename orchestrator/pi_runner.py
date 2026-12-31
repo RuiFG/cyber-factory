@@ -809,9 +809,16 @@ class FakeWorker:
             self.active -= 1
 
     def _write_judger_artifacts(self, settled: Settled) -> None:
-        """模拟 runner 的 judger 落盘：``review.md`` = <message>，``plan.json`` = <plan>（非法时 steps=[] + _error）。"""
+        """模拟 runner 的 judger 落盘：``review.md`` = <message>，``plan.json`` = <plan>。
+
+        与 ``runner/agent_worker.ts`` 的 ``writeJudgerArtifacts`` 一致：JSON 非法 / 缺 steps 时写 ``steps=[] + _error``；
+        结构不合约法 A 的 ``<plan>`` 契约（``gates.plan_contract``：contains 必须逐字引用题面且带 source、``<...>`` 占位符、
+        ``{{name}}`` 必须有更早步骤的 extract 等）同样写 ``_error``，编排器据此重跑 Judger。
+        """
         if self.agent is not AgentType.JUDGER:
             return
+        from gates.plan_contract import apply_validation, public_texts, validate_plan
+
         agent_dir = self.session_dir
         agent_dir.mkdir(parents=True, exist_ok=True)
         (agent_dir / "review.md").write_text(((settled.last_text or "").strip() + "\n"), encoding="utf-8")
@@ -828,7 +835,7 @@ class FakeWorker:
                 if not isinstance(parsed, dict) or not isinstance(parsed.get("steps"), list):
                     doc = {"steps": [], "_error": "<plan> 缺少 steps 数组"}
                 else:
-                    doc = parsed
+                    doc = apply_validation(parsed, validate_plan(parsed, public_texts=public_texts(self.task_dir)))
         (agent_dir / "plan.json").write_text(json.dumps(doc, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
     def _append_transcript(self, text: str, settled: Settled) -> None:

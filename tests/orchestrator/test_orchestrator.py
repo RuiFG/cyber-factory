@@ -340,7 +340,9 @@ async def test_batch_runs_all_cves_concurrently(config, cve_md):
 async def test_invalid_judger_plan_triggers_rerun_then_succeeds(config, cve_md):
     """plan.json 由 runner 落盘；steps 为空 / 带 _error 时编排器重跑 Judger，而不是自己生成。"""
     bad = {"status": "continue", "last_text": "plan missing"}
-    good = {"status": "continue", "last_text": "review: faithful; bypass_risk: none", "reason": json.dumps({"steps": [{"method": "GET", "url": "/healthz", "headers": {}, "body": None, "expect": {"status": 200, "contains": ["ok"]}}]})}
+    # 修法 A：FakeWorker 与 runner 一样按 <plan> 契约校验（恰好 3 步、contains 非空必须带 source）
+    step = {"method": "GET", "url": "/healthz", "headers": {}, "body": None, "expect": {"status": 200, "contains": []}}
+    good = {"status": "continue", "last_text": "review: faithful; bypass_risk: none", "reason": json.dumps({"steps": [step, dict(step, url="/"), dict(step, url="/quill")]})}
     orch = make_orchestrator(config, scripts={"judger": [bad, bad, good]})
     result = await run_one(orch, cve_md)
     assert result.ok, result.status

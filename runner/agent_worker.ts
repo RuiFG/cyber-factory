@@ -517,8 +517,20 @@ export async function runWorker(options: WorkerOptions, deps: WorkerDeps): Promi
   }
 }
 
-/** judger 没有写工具：plan.json 与 review.md 由 worker 从 <result> 中落盘。 */
-export function writeJudgerArtifacts(agentDir: string, message: string, plan: string | undefined): { plan: string; review: string } {
+/**
+ * judger 没有写工具：plan.json 与 review.md 由 worker 从 <result> 中落盘。
+ *
+ * 落盘前按 <plan> 契约（修法 A，与 gates/plan_contract.py 一致）做结构校验，不合规时写 steps=[] + _error（编排器据 _error 重跑 Judger）：
+ * steps 恰好 3 步；method 合法；url 是以 / 或 http(s):// 开头的非空字符串；expect.status 是整数或非空整数数组；
+ * contains / contains_ci 是字符串数组，非空时必须带 expect.source，且每条必须逐字（contains 区分大小写）出现在 instruction.md / public_context.json；
+ * <...> 占位符拒绝；{{name}} 必须由更早步骤的 extract 声明；extract 的正则必须能编译。
+ */
+export function writeJudgerArtifacts(
+  agentDir: string,
+  message: string,
+  plan: string | undefined,
+  publicTexts?: string[],
+): { plan: string; review: string } {
   const planPath = path.join(agentDir, "plan.json");
   const reviewPath = path.join(agentDir, "review.md");
   fs.writeFileSync(reviewPath, `${message.trim()}\n`, "utf8");
@@ -536,9 +548,179 @@ export function writeJudgerArtifacts(agentDir: string, message: string, plan: st
     doc = { steps: [], _error: "<plan> 必须是 JSON 对象" };
   } else if (!Array.isArray((doc as { steps?: unknown }).steps)) {
     doc = { ...doc, steps: [], _error: "<plan> 缺少 steps 数组" };
+  } else if ((doc as { _error?: unknown })._error === undefined) {
+    // 结构层已合法（JSON 对象、steps 数组）才做契约校验；缺少 <plan> / 非法 JSON 的 _error 原样保留
+    const texts = publicTexts ?? readPublicTexts(path.resolve(agentDir, "..", "..", ".."));
+    doc = applyPlanValidation(doc as Record<string, unknown>, validateJudgerPlan(doc, texts));
   }
   fs.writeFileSync(planPath, `${JSON.stringify(doc, null, 2)}\n`, "utf8");
   return { plan: planPath, review: reviewPath };
+}
+
+const PLAN_METHODS: ReadonlySet<string> = new Set(["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"]);
+const PLAN_MIN_STEPS = 3;
+const PLACEHOLDER_RE = /\{\{\s*([A-Za-z0-9_.-]+)\s*\}\}/g;
+const ANGLE_PLACEHOLDER_RE = /<[^<>\n]{1,120}>/;
+
+export interface PlanIssue {
+  /** 1-based 步骤号；0 表示整份计划 */
+  step: number;
+  field: string;
+  problem: string;
+}
+
+/** Judger 可见的两份公开文件（contains 逐字引用的出处）；缺失时跳过。 */
+export function readPublicTexts(taskDir: string): string[] {
+  const out: string[] = [];
+  for (const rel of ["instruction.md", path.join("solution", "public_context.json")]) {
+    try {
+      out.push(fs.readFileSync(path.join(taskDir, rel), "utf8"));
+    } catch {
+      // 文件不存在：不做逐字校验
+    }
+  }
+  return out;
+}
+
+function isInt(v: unknown): v is number {
+  return typeof v === "number" && Number.isInteger(v);
+}
+
+function walkStrings(value: unknown, out: string[] = []): string[] {
+  if (typeof value === "string") out.push(value);
+  else if (Array.isArray(value)) for (const v of value) walkStrings(v, out);
+  else if (value && typeof value === "object") for (const v of Object.values(value as Record<string, unknown>)) walkStrings(v, out);
+  return out;
+}
+
+function checkExpect(stepNo: number, expect: unknown, publicTexts: string[], issues: PlanIssue[]): void {
+  if (expect === undefined || expect === null) return;
+  if (!expect || typeof expect !== "object" || Array.isArray(expect)) {
+    issues.push({ step: stepNo, field: "expect", problem: "必须是 JSON 对象" });
+    return;
+  }
+  const exp = expect as Record<string, unknown>;
+  const status = exp.status;
+  if (status !== undefined && status !== null) {
+    const ok = isInt(status) || (Array.isArray(status) && status.length > 0 && status.every(isInt));
+    if (!ok) issues.push({ step: stepNo, field: "expect.status", problem: "必须是整数或非空整数数组（如 200 或 [200, 302]）" });
+  }
+  const source = exp.source;
+  for (const [key, ci] of [["contains", false], ["contains_ci", true]] as const) {
+    const needles = exp[key] ?? [];
+    if (!Array.isArray(needles) || !needles.every((n) => typeof n === "string" && n.trim() !== "")) {
+      issues.push({ step: stepNo, field: `expect.${key}`, problem: "必须是非空字符串组成的数组（不断言时给 []）" });
+      continue;
+    }
+    if (needles.length > 0 && !(typeof source === "string" && source.trim() !== "")) {
+      issues.push({ step: stepNo, field: `expect.${key}`, problem: `${key} 非空时必须附 expect.source（题面 / public_context.json 的出处引用）` });
+    }
+    for (const n of needles as string[]) {
+      if (ANGLE_PLACEHOLDER_RE.test(n) || PLACEHOLDER_RE.test(n)) {
+        PLACEHOLDER_RE.lastIndex = 0;
+        issues.push({ step: stepNo, field: `expect.${key}`, problem: `${JSON.stringify(n)} 是占位符，不是可观察的字符串` });
+        continue;
+      }
+      PLACEHOLDER_RE.lastIndex = 0;
+      if (publicTexts.length > 0) {
+        const found = ci ? publicTexts.some((t) => t.toLowerCase().includes(n.toLowerCase())) : publicTexts.some((t) => t.includes(n));
+        if (!found) {
+          issues.push({ step: stepNo, field: `expect.${key}`, problem: `${JSON.stringify(n)} 没有逐字${ci ? "（不区分大小写）" : "逐大小写"}出现在 instruction.md / public_context.json 中` });
+        }
+      }
+    }
+  }
+}
+
+/** 逐步校验 <plan>；与 gates/plan_contract.py::validate_plan_steps 的规则一致。 */
+export function validateJudgerPlanSteps(steps: unknown, publicTexts: string[] = [], minSteps = PLAN_MIN_STEPS): PlanIssue[] {
+  const issues: PlanIssue[] = [];
+  if (!Array.isArray(steps)) return [{ step: 0, field: "steps", problem: "steps 必须是数组" }];
+  if (steps.length < minSteps) issues.push({ step: 0, field: "steps", problem: `需要 ${minSteps} 步，实际 ${steps.length} 步` });
+  const declared = new Set<string>();
+  steps.forEach((step, idx) => {
+    const no = idx + 1;
+    if (!step || typeof step !== "object" || Array.isArray(step)) {
+      issues.push({ step: no, field: "step", problem: "步骤必须是 JSON 对象" });
+      return;
+    }
+    const s = step as Record<string, unknown>;
+    const method = s.method;
+    if (typeof method !== "string" || !PLAN_METHODS.has(method.trim().toUpperCase())) {
+      issues.push({ step: no, field: "method", problem: `必须是 ${[...PLAN_METHODS].join("/")} 之一（实际 ${JSON.stringify(method) ?? "undefined"}）` });
+    }
+    const url = s.url;
+    if (typeof url !== "string" || url.trim() === "") issues.push({ step: no, field: "url", problem: "必须是非空字符串" });
+    else if (!url.trim().startsWith("/") && !url.trim().startsWith("http://") && !url.trim().startsWith("https://")) {
+      issues.push({ step: no, field: "url", problem: "必须以 / 或 http(s):// 开头" });
+    }
+    const headers = s.headers;
+    if (headers !== undefined && headers !== null && (!headers || typeof headers !== "object" || Array.isArray(headers) || !Object.values(headers).every((v) => typeof v === "string"))) {
+      issues.push({ step: no, field: "headers", problem: "必须是字符串到字符串的对象" });
+    }
+    const body = s.body;
+    if (body !== null && body !== undefined && typeof body !== "string" && !(body && typeof body === "object")) {
+      issues.push({ step: no, field: "body", problem: "必须是 null / 字符串 / JSON 对象或数组" });
+    }
+    const extract = s.extract;
+    const ownExtract = new Set<string>();
+    if (extract !== undefined && extract !== null) {
+      if (!extract || typeof extract !== "object" || Array.isArray(extract)) {
+        issues.push({ step: no, field: "extract", problem: "必须是 {name: regex} 对象" });
+      } else {
+        for (const [name, pattern] of Object.entries(extract as Record<string, unknown>)) {
+          if (!/^[A-Za-z0-9_.-]+$/.test(name)) issues.push({ step: no, field: "extract", problem: `名字 ${JSON.stringify(name)} 只能含字母、数字、_ . -` });
+          if (typeof pattern !== "string" || pattern.trim() === "") issues.push({ step: no, field: "extract", problem: `${name} 的正则必须是非空字符串` });
+          else {
+            try {
+              new RegExp(pattern);
+            } catch (err) {
+              issues.push({ step: no, field: "extract", problem: `${name} 的正则非法：${err instanceof Error ? err.message : String(err)}` });
+            }
+          }
+        }
+        for (const name of Object.keys(extract as Record<string, unknown>)) ownExtract.add(name);
+      }
+    }
+    checkExpect(no, s.expect, publicTexts, issues);
+    for (const field of ["url", "headers", "body"]) {
+      for (const text of walkStrings(s[field])) {
+        if (ANGLE_PLACEHOLDER_RE.test(text)) {
+          issues.push({ step: no, field, problem: `${JSON.stringify(text)} 含 <...> 形式的占位符；跨步骤传值请用 extract + {{name}}` });
+          break;
+        }
+        PLACEHOLDER_RE.lastIndex = 0;
+        let m: RegExpExecArray | null;
+        let bad = false;
+        while ((m = PLACEHOLDER_RE.exec(text)) !== null) {
+          if (!declared.has(m[1])) {
+            issues.push({ step: no, field, problem: `占位符 {{${m[1]}}} 没有更早步骤的 extract 声明` });
+            bad = true;
+            break;
+          }
+        }
+        PLACEHOLDER_RE.lastIndex = 0;
+        if (bad) break;
+      }
+    }
+    // 本步的 extract 只对**后续**步骤可见
+    for (const name of ownExtract) declared.add(name);
+  });
+  return issues;
+}
+
+export function validateJudgerPlan(doc: unknown, publicTexts: string[] = []): PlanIssue[] {
+  if (!doc || typeof doc !== "object" || Array.isArray(doc)) return [{ step: 0, field: "plan", problem: "必须是 JSON 对象" }];
+  const steps = (doc as { steps?: unknown }).steps;
+  if (!Array.isArray(steps)) return [{ step: 0, field: "steps", problem: "缺少 steps 数组" }];
+  return validateJudgerPlanSteps(steps, publicTexts);
+}
+
+/** 把校验结果写进文档：任何问题时 steps=[]、_error 取第一条、_errors 列全部。 */
+export function applyPlanValidation(doc: Record<string, unknown>, issues: PlanIssue[]): Record<string, unknown> {
+  if (issues.length === 0) return doc;
+  const errors = issues.map((i) => (i.step ? `step${i.step} ${i.field}：${i.problem}` : `plan：${i.problem}`));
+  return { ...doc, steps: [], _error: errors[0], _errors: errors };
 }
 
 async function main(): Promise<void> {

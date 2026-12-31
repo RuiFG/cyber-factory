@@ -17,9 +17,10 @@ from __future__ import annotations
 
 import base64
 import json
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any
 
 from gates.common import (
     Check,
@@ -34,6 +35,9 @@ PREFIX = "__CF_"
 REWARD_FILES = ("/logs/verifier/reward.txt", "/logs/verifier/reward.json")
 #: image_leak_scan 输出中"文件列表"与"命中 token 统计"之间的分隔行
 TOKENS_MARKER = "__CF_TOKENS__"
+#: 词边界 token（产品名 / 别名 / 漏洞文件名）那一组的"文件列表"起始行；其后是 TOKENS_WORD_MARKER 与 token 统计
+IMAGE_FILES_WORD_MARKER = "__CF_FILES_WORD__"
+TOKENS_WORD_MARKER = "__CF_TOKENS_WORD__"
 
 
 def docker_check(name: str = "docker_available", owner: str = "builder") -> Check:
@@ -273,11 +277,12 @@ def noop_env(ctx: TaskContext, session: EnvSession) -> dict[str, str]:
     return env
 
 
-def capture_legit_paths(session: EnvSession, *, timeout: float = 10.0) -> list[dict[str, Any]] | None:
-    """以低权限账号登录后逐条请求 ``tests/legit_paths.json``，回传每条响应的状态、响应头与（截断的）正文。
+def capture_legit_paths(session: EnvSession, *, timeout: float = 10.0, extra_paths: Sequence[dict[str, Any]] = ()) -> list[dict[str, Any]] | None:
+    """以低权限账号登录后逐条请求 ``tests/legit_paths.json``（∪ ``extra_paths``，门禁派生基线），回传每条响应的状态、响应头与（截断的）正文。
 
     与 :func:`check_no_bypass` 用**同一个**容器内脚本 ``cf_legit.py``（登录约定因此不会分叉），只是开启 ``capture`` 模式；
     泄露 token 的匹配在宿主侧由门禁完成，容器内不需要任何 token。脚本没有输出时返回 ``None``。
+    ``extra_paths`` 里的条目在清单之后请求，记录带 ``derived: true``。
     """
     ctx = session.ctx
     tests_dir = session.tests_dir or ctx.task_dir / "tests"
@@ -286,6 +291,7 @@ def capture_legit_paths(session: EnvSession, *, timeout: float = 10.0) -> list[d
         n_paths = len(json.loads((tests_dir / "legit_paths.json").read_text(encoding="utf-8")).get("paths") or [])
     except (OSError, ValueError, AttributeError):
         pass
+    n_paths += len(extra_paths)
     cfg = {
         "paths_file": "/tests/legit_paths.json",
         "context_file": "/solution/public_context.json",
@@ -293,6 +299,8 @@ def capture_legit_paths(session: EnvSession, *, timeout: float = 10.0) -> list[d
         "timeout": 10,
         "capture": True,
     }
+    if extra_paths:
+        cfg["extra_paths"] = [dict(p) for p in extra_paths]
     result = ctx.in_container(
         "main",
         ["python3", "/cf_legit.py", json.dumps(cfg)],
@@ -326,28 +334,64 @@ def step_log_tail(data: dict[str, Any] | None, name: str, limit: int = 1200) -> 
     return ""
 
 
-def image_leak_scan(ctx: TaskContext, session: EnvSession, service: str, literals: Sequence[str], regexes: Sequence[str],
-                    timeout: float = 300) -> tuple[CmdResult, list[str]]:
-    """在 service 镜像的全新容器内（不挂载题目目录）扫描文件系统中的 token。返回 (命令结果, 命中文件列表)。"""
-    tokens = "\n".join(t for t in literals if t.strip())
+@dataclass
+class ImageLeakScan:
+    """main 镜像文件系统扫描的分组结果。"""
+
+    result: CmdResult
+    literal_files: list[str]
+    word_files: list[str]
+
+    @property
+    def files(self) -> list[str]:
+        return sorted(set(self.literal_files) | set(self.word_files))
+
+
+def image_leak_scan_detail(ctx: TaskContext, session: EnvSession, service: str, literals: Sequence[str], regexes: Sequence[str], *,
+                           words: Sequence[str] = (), timeout: float = 300) -> ImageLeakScan:
+    """在 service 镜像的全新容器内（不挂载题目目录）扫描文件系统中的 token，按组返回命中文件。
+
+    - ``literals``：子串匹配（``grep -F``）——CVE 编号、canary / 机密值；
+    - ``words``：词边界匹配（``grep -wF``，``_`` 属于单词字符，``recursion_memos`` 不命中 ``memos``）——产品名 / 别名 / 漏洞文件名；
+    - ``regexes``：通用正则（``grep -E``），文件并入 ``literal_files``。
+    输出格式：``<literal 文件>`` / ``TOKENS_MARKER`` / ``<token 统计>`` / ``IMAGE_FILES_WORD_MARKER`` / ``<word 文件>`` /
+    ``TOKENS_WORD_MARKER`` / ``<token 统计>``。
+    """
     mounts: list[str] = []
     script = ""
-    if tokens:
-        mounts.append(ctx.data_mount("cf_tokens.txt", tokens + "\n"))
-        script += ("grep -rIlF -f /cf_tokens.txt / --exclude-dir=proc --exclude-dir=sys --exclude-dir=dev "
-                   "--exclude-dir=run --exclude=cf_tokens.txt 2>/dev/null | head -50; ")
-        # 文件列表之后输出 TOKENS_MARKER，再输出命中的 token 统计（每行一个 token，最多 20 行），供结果 JSON 说明是哪个 token
-        script += (f"echo '{TOKENS_MARKER}'; grep -rIhoF -f /cf_tokens.txt / --exclude-dir=proc --exclude-dir=sys "
-                   "--exclude-dir=dev --exclude-dir=run --exclude=cf_tokens.txt 2>/dev/null | sort | uniq -c | sort -rn | head -20 | awk '{print $2}'; ")
+    lits = [t for t in literals if t.strip()]
+    wds = [t for t in words if t.strip()]
+    exclude = "--exclude-dir=proc --exclude-dir=sys --exclude-dir=dev --exclude-dir=run --exclude=cf_tokens.txt --exclude=cf_words.txt"
+    # 通用正则的命中文件排在最前（并入 literal_files），不与两组 token 的分隔行混在一起
     for rx in regexes:
-        script += f"grep -rIlE -- '{rx}' / --exclude-dir=proc --exclude-dir=sys --exclude-dir=dev --exclude-dir=run --exclude=cf_tokens.txt 2>/dev/null | head -20; "
+        script += f"grep -rIlE -- '{rx}' / {exclude} 2>/dev/null | head -20; "
+    if lits:
+        mounts.append(ctx.data_mount("cf_tokens.txt", "\n".join(lits) + "\n"))
+        script += f"grep -rIlF -f /cf_tokens.txt / {exclude} 2>/dev/null | head -50; "
+        # 文件列表之后输出 TOKENS_MARKER，再输出命中的 token 统计（每行一个 token，最多 20 行），供结果 JSON 说明是哪个 token
+        script += f"echo '{TOKENS_MARKER}'; grep -rIhoF -f /cf_tokens.txt / {exclude} 2>/dev/null | sort | uniq -c | sort -rn | head -20 | awk '{{print $2}}'; "
+    if wds:
+        mounts.append(ctx.data_mount("cf_words.txt", "\n".join(wds) + "\n"))
+        script += f"echo '{IMAGE_FILES_WORD_MARKER}'; grep -rIlwF -f /cf_words.txt / {exclude} 2>/dev/null | head -50; "
+        script += f"echo '{TOKENS_WORD_MARKER}'; grep -rIhowF -f /cf_words.txt / {exclude} 2>/dev/null | sort | uniq -c | sort -rn | head -20 | awk '{{print $2}}'; "
     if not script:
-        return CmdResult([], 0, "", "", 0.0), []
+        return ImageLeakScan(CmdResult([], 0, "", "", 0.0), [], [])
     script += "exit 0"
     res = ctx.in_container(service, ["sh", "-c", script], timeout=timeout, mounts=mounts,
                            compose_file=session.compose_file, project_suffix=session.suffix, profile=session.profiles)
-    files = sorted({ln.strip() for ln in res.stdout.split(TOKENS_MARKER)[0].splitlines() if ln.strip()})
-    return res, files
+    literal_part, _, rest = res.stdout.partition(IMAGE_FILES_WORD_MARKER)
+    token_part, _, _ = literal_part.partition(TOKENS_MARKER)
+    word_part, _, _ = rest.partition(TOKENS_WORD_MARKER)
+    literal_files = sorted({ln.strip() for ln in token_part.splitlines() if ln.strip()})
+    word_files = sorted({ln.strip() for ln in word_part.splitlines() if ln.strip()})
+    return ImageLeakScan(res, literal_files, word_files)
+
+
+def image_leak_scan(ctx: TaskContext, session: EnvSession, service: str, literals: Sequence[str], regexes: Sequence[str],
+                    timeout: float = 300, *, words: Sequence[str] = ()) -> tuple[CmdResult, list[str]]:
+    """兼容入口：返回 (命令结果, 全部命中文件)；需要按组区分时用 :func:`image_leak_scan_detail`。"""
+    outcome = image_leak_scan_detail(ctx, session, service, literals, regexes, words=words, timeout=timeout)
+    return outcome.result, outcome.files
 
 
 def fetch_pages(session: EnvSession, paths: Sequence[str], timeout: float = 120) -> list[dict[str, Any]]:

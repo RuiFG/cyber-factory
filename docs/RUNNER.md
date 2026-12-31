@@ -231,7 +231,7 @@ node runner/scripts/smoke.ts --agent judger --task-dir <dir> --config <cfg.json>
   在宿主上直接执行会被目录外路径规则拦截。
 - `settled.res_xml` / `transcript.jsonl` 的路径是绝对路径；`.factory/agents/<agent>/` 由 worker 自行创建。
 - pause 路由：`settled.status == "pause"` 时 `settled.target_file` 与 `-res.xml` 的 `<target_file>` 一致，可直接用于 `ownership.json` 查表。
-- Judger 没有写工具，`plan.json` / `review.md` 由 worker 从 `<plan>` / `<message>` 落盘；`<plan>` 不是合法 JSON 时写入 `{"steps":[],"_error":…}`。
+- Judger 没有写工具，`plan.json` / `review.md` 由 worker 从 `<plan>` / `<message>` 落盘；`<plan>` 缺失 / 不是合法 JSON / 不是对象 / 缺 `steps` 时写入 `{"steps":[],"_error":…}`。落盘前另按 `<plan>` 契约校验（`validateJudgerPlanSteps`，与 `gates/plan_contract.py`、FakeWorker 一致；`docs/GATES.md` §10.3）：`steps` 恰好 3 步、`method` 合法、`url` 以 `/` 或 `http(s)://` 开头、`headers` 字符串到字符串、`body` 为 null / 字符串 / 对象、`expect.status` 整数或非空整数数组、`contains` / `contains_ci` 非空时必须带 `expect.source` 且每条逐字出现在题目目录的 `instruction.md` / `solution/public_context.json`（`contains` 区分大小写）、`<...>` 占位符拒绝、`{{name}}` 必须由更早步骤的 `extract` 声明、`extract` 正则可编译；不合规时写 `steps=[]`、`_error`（第一条）与 `_errors`（全部），编排器据 `_error` 重跑 Judger。公开文件缺失时只做结构校验。
 - 危险命令触发 `guard_terminate` 事件后，pi 会在当前工具批次结束后停止本轮，worker 仍输出 `settled`；是否 kill 进程由编排器决定。
 - `web_search` 默认走 DuckDuckGo HTML 端点；宿主无法直连时请配置 `proxy` 或用 `web_search_url` 换提供方。
 - **混合形态（`docker.mode: hybrid-dind`，§11）下 builder / validator / hardener 的 worker 在 dev-env 的 `factory-dind` 容器内运行**

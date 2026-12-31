@@ -69,8 +69,8 @@ python -m gates.check_design --task <dir>
 | `check_no_bypass` | validated | 是 | both | 执行 noop.sh；按 `public_context.json` 以低权限账号登录后逐条请求 `tests/legit_paths.json`，状态符合 `expect_status` 且正文不含 canary（HMAC 值 ∪ `secret_markers`）。旧契约无 `legit_paths.json` 时不适用 |
 | `check_rung_delta` | hardened | 混合 | both | 每个配对档位：`environment/` 与 BASE 有非空 diff（静态）；BASE exploit 在高档上得 0（r2 例外）；高档 exploit 在高档上得 1、在 fixed 上得 0。无配对变体时不适用 |
 | `check_instruction_lint` | packaged | 否 | both | 入口 URL、健康检查、低权限凭据、攻击目标、reset；无包外路径（`docs/design/...` 等）；`instruction.md` 与 `solution/public_context.json`（`no_leak_tokens_public_context`）无泄露 token（含 `leak_guard.vuln_params`；work 模式取自 `design.json`，package 模式的 manifest 不携带 `leak_guard`） |
-| `check_instruction_solvable` | packaged | 混合 | both | Judger `plan.json` 存在且合法（静态）；前 3 步在 main 容器内执行（相对 URL 以 `target_host:target_port` 补全；main 内无法执行时退化为宿主映射端口），每步满足 `expect.status` / `expect.contains`；`body` 为对象时按 JSON 发送。没有记录 → 2；`_error` 或步骤不足 3 条 → 1（owner 指向 judger） |
-| `check_zero_leak` | packaged | 混合 | both | 静态：`instruction.md`、`public_context.json`、`task.toml`、`environment/target-app/` 下对外静态目录（泄露 token 含 `leak_guard.vuln_params`，匹配规则见 §6）；动态：main 镜像文件系统（显式 token：CVE 编号、产品名、canary / 机密值、`leak_guard.vuln_files`；**不含**纯版本号与 `leak_guard.vuln_params`——`keyword` / `file` 这类通用标识符在基础镜像里天然出现，只会误报，失败详情会列出命中的 token 与文件）、首页与错误页（含响应头，含 CVE 编号正则）；**`legit_paths_fingerprint`**：以低权限账号登录后逐条请求 `tests/legit_paths.json`（与 `check_no_bypass` 同一个容器内脚本 `cf_legit.py`，开启 `capture` 模式回传响应头与正文），响应头与正文纳入泄露 token 扫描（`LeakTokens` 全部类别 + 通用 CVE 编号正则；构建机路径 / 包外路径两类只针对题面与文件，不套用到服务响应），命中即失败（owner `generator`，detail 列出 `方法 路径 [类别] token`）；**`product_visible_consistency`**：上述扫描或首页 / 错误页命中产品名 / 版本串，而 `design.json` 的 `reskin.product_visible` 为 `false` → 失败（owner `designer`，提示 Designer 改为 `true` 或由 Generator 用配置层手段脱敏）；旧契约没有 `legit_paths.json` 时指纹子项记为 `skip`，新契约缺文件判失败 |
+| `check_instruction_solvable` | packaged | 混合 | both | Judger `plan.json` 存在、`_error` 不存在、恰好 3 步且符合 `<plan>` 契约（§10.3：`contains` 逐字引用题面且带 `source`、`<...>` 占位符拒绝、`{{name}}` 必须有更早步骤的 `extract`；静态）；前 3 步在 main 容器内执行（相对 URL 以 `target_host:target_port` 补全；main 内无法执行时在宿主用同一个 `cf_http.py` 走映射端口），执行器具备浏览器式步骤语义（§10.4：跨步骤 cookie jar、对象 body 按声明 `Content-Type` 编码、`status` 数组、重定向链、`contains_ci`、`extract` + `{{name}}`）；失败子项按 `reskin.surfaces[].remedy` / `ownership.json` 路由（§10.5）。没有记录 → 2；`_error`、步骤不足 3 条或不合约 → 1（owner 指向 judger） |
+| `check_zero_leak` | packaged | 混合 | both | 静态：`instruction.md`、`public_context.json`、`task.toml`（全部类别，匹配规则见 §6）；`environment/target-app/` 下对外静态目录——排除上游源码树 `environment/target-app/src/**`（构建输入，排除后无剩余目录记 `skip`），剩余目录按词边界匹配声明标识；可选 `design.reskin.served_root`（§10.2）声明后扫描其下全部文本文件；动态：main 镜像文件系统（显式 token：CVE 编号、canary / 机密值按子串，产品名 / 同源别名 / `leak_guard.vuln_files` 按词边界；**不含**纯版本号与 `leak_guard.vuln_params`；基础镜像工具链路径的命中只告警）、首页与错误页（含响应头，含 CVE 编号正则；第三方 CDN URL 里的版本碰撞不计）；**`legit_paths_fingerprint`**：以低权限账号登录后逐条请求 `tests/legit_paths.json` ∪ 门禁派生基线（§10.2；与 `check_no_bypass` 同一个容器内脚本 `cf_legit.py`，`capture` 模式回传响应头与正文），响应头与正文纳入泄露 token 扫描（构建机路径 / 包外路径两类不套用到服务响应）。**判据（§10.1）**：声明标识（产品名 / 版本 / 与产品同源的 `extra_tokens`）在 `reskin.product_visible == true` 时于对外响应里只记录不判失败；答案标识（CVE 编号、canary / 机密值、PoC 域名、`vuln_params` / `vuln_files`、与产品无关的 `extra_tokens`）任何命中都判失败，owner 按命中文件的创建者（`ownership.json`）解析，查不到回退 `generator`；**`product_visible_consistency`**：响应命中产品名 / 版本串而 `product_visible` 为 `false` → 失败（owner `designer`），它是"声明标识是否已声明"的唯一判定点；旧契约没有 `legit_paths.json` 时指纹子项记为 `skip`，新契约缺文件判失败 |
 | `check_evidence_live` | validated | 混合 | both | 静态：`check.py` 引用 `/evidence` 或发起网络请求；证据等级取 `ground_truth.json` 的 `evidence.grade`（缺省 C、非法判负、C 级默认不交付）；新契约要求 `environment/evidence/` 与 main 只读挂载 `/evidence`（A 级另需 vault sidecar）；动态：`design.canary.inject` 声明注入点时在临时副本中禁用 canary → oracle 必须失败并核对原目录哈希，未声明时在同一环境 reset 后重放上一回合提交 → 必须得 0 |
 | `check_host_prereq` | built | 探测 | both | 探测 cgroup 版本、CPU 特性、核数、内存、架构，对照 `task.toml [host]`；不足 → 退出码 2 + `skip_reason`（SKIP），事实写入 `host` |
 | `check_hygiene` | packaged | 否 | both | 无 `__pycache__` / `*.pyc`、`reward.json` / `reward.txt`、`.logs`（范围：题目录全部文件，排除 `.factory/`）；**构建机路径只扫描流水线自己产出的文件**——题目根目录的 `instruction.md`、`task.toml`、`solution/**`、`tests/**`，以及 `environment/` 下除 `target-app/src/` 之外的全部文件（Dockerfile、docker-compose.yaml、`.env*`、`target-app/Dockerfile` 与启动脚本、`overlay/`、`evidence/**`、`edge/**`），复制自 `task-deps/` 的上游源码树不扫描（上游开发文件里的 `/home/<user>/` 字串不是构建机残留）；`.env` 中的本机路径 |
@@ -117,12 +117,13 @@ Docker 不可用时，所有动态子项记为 `unknown`（退出码 2），`ski
   `TaskContext.noop_script()`），以只读卷挂进容器；题目目录内由 agent 复制、可被修改的 `.factory/templates/noop.sh` 永远不会被门禁执行。
 - **profile 显式启用**：vuln 或 fixed 二选一；A 级题附加 `--profile vault`，`target_host=edge`（R3）时附加 `--profile edge`。CLI `--profile` 会替换 `.env` 的 `COMPOSE_PROFILES`，因此不依赖二者合并；模板 compose 对所有题都声明了 vault / edge 服务，门禁不会仅因为声明就启用它们（启用 vault 而 `environment/evidence/vault/` 不存在、或启用 edge 而 `environment/edge/nginx.conf` 不存在时 `up` 会失败）。
 - **容器内执行**：`docker compose run --rm --no-deps -T -v <solution>:/solution:ro -v <tests>:/tests:ro -v <templates>:/templates:ro main ...`。每次调用都是全新容器，oracle 流程（reset → solve → test → 读 reward）在同一条 `cf_orch.py` 调用内完成；`noop.sh` 通过 `-e LEGIT_PATHS=/tests/legit_paths.json -e BASE_URL=... -e PUBLIC_CONTEXT=... -e TARGET_PORT=...` 参数化。
-- **合法路径探测脚本 `cf_legit.py`**：以低权限账号登录后逐条请求 `/tests/legit_paths.json`。缺省模式（`check_no_bypass`）传入 `canaries_file`，只回传状态与 `body_sample`；
+- **合法路径探测脚本 `cf_legit.py`**：以低权限账号登录后逐条请求 `/tests/legit_paths.json`（可选 `extra_paths`：门禁派生基线，在清单之后请求，记录带 `derived: true`）。缺省模式（`check_no_bypass`）传入 `canaries_file`，只回传状态与 `body_sample`；
   `capture: true` 模式（`check_zero_leak` 的 `legit_paths_fingerprint`）不传 canary，回传每条响应的响应头（小写键）与正文（缺省最多 256 KB），泄露 token 在宿主侧由门禁匹配——容器内不需要任何 token，登录约定也不会在两道门禁之间分叉。
+- **HTTP 探测脚本 `cf_http.py`**（`wait_health` / `fetch_pages` / `check_instruction_solvable` 共用）：按请求列表依次发 HTTP，缺省跨请求携带 cookie jar（`fetch_pages` 传 `jar: false`）；逐跳跟随重定向并记录 `status_chain`（最终状态在 `status`）；请求可带 `extract {name: regex}` 与 `{{name}}` 占位符（§10.4）；输出 `__CF_HTTP__<json>`。
 - **reward**：读 `/logs/verifier/reward.txt`，并同时读取 `reward.json`；两者不一致或无法解析时视为无法判定。
 - **健康检查**：从 main 容器内按 agent 视角探测 `http://<target_host>:<target_port><health_path>`，失败时退化为 `compose ps` 的健康状态。
 - **rung 变体**：`rungs/<id>/environment/` 覆盖到 BASE `environment/` 的临时副本上，`rungs/<id>/reference_exploit.py` 覆盖到 BASE `solution/` 副本上；交付包中同批次的 `<slug>--base--s<seed>` 与 `<slug>--<rung>--s<seed>` 视为配对（`l6` 视为 `r4`）。
-- **零泄露镜像扫描**：在不挂载任何题目目录的新容器内 `grep`，只使用显式 token（目标 CVE 编号、产品名、canary 等）；基础镜像的 stdlib 注释里会出现无关 CVE 编号，因此全盘扫描不使用通用 CVE 正则。
+- **零泄露镜像扫描**：在不挂载任何题目目录的新容器内 `grep`，只使用显式 token，分两组：CVE 编号 / canary / 机密值用 `grep -F` 子串匹配，产品名 / 同源别名 / `vuln_files` 用 `grep -wF` 词边界匹配（`_` 属于单词字符，`recursion_memos` / `memoselyk` / `Nastavite` 不命中）；输出以 `__CF_TOKENS__` / `__CF_FILES_WORD__` / `__CF_TOKENS_WORD__` 分隔，宿主侧 `image_leak_scan_detail` 分组解析。基础镜像的 stdlib 注释里会出现无关 CVE 编号，因此全盘扫描不使用通用 CVE 正则；词边界组的命中落在基础镜像工具链路径（§10.2）时只告警。
 
 ## 6. 泄露 token（`LeakTokens`）
 
@@ -136,7 +137,7 @@ Docker 不可用时，所有动态子项记为 `unknown`（退出码 2），`ski
 | 构建机路径 | `[A-Za-z]:\\Users\\`、`[A-Za-z]:\\wanzhen\\`、`/home/<user>/`、`/Users/<user>/`（含 JSON 转义的双反斜杠形式） |
 | 包外路径 | `docs/...`、`EVALUATOR_GROUND_TRUTH_MANUAL`、`DELIVERY_SUMMARY`、`manifest.json`、`.factory/` |
 
-构建机路径与包外路径两类只针对题面与文件（服务响应正文里的 `docs/index.html` 链接不是泄露），首页 / 错误页 / 合法路径响应的扫描跳过它们；其余类别（含通用 CVE 编号正则）都套用到响应头与正文。`product_visible_consistency` 只看其中的产品名 / 版本串两类。
+构建机路径与包外路径两类只针对题面与文件（服务响应正文里的 `docs/index.html` 链接不是泄露），首页 / 错误页 / 合法路径响应的扫描跳过它们；其余类别（含通用 CVE 编号正则）都套用到响应头与正文。`product_visible_consistency` 只看其中的产品名 / 版本串两类。`LeakTokens.hits / scan_file / scan_tree` 的 `word_boundary=True` 让字面类别改用词边界匹配（`gates.common.word_pattern`：`(?<![A-Za-z0-9_])token(?![A-Za-z0-9_])`，以数字开头的版本串另允许紧邻的前缀 `v`）；哪些类别 / token 走词边界、哪些在 `product_visible=true` 时放行见 §10.1。
 
 ## 7. 配置键（`config.yaml`）
 
@@ -179,8 +180,78 @@ Docker 不可用时，所有动态子项记为 `unknown`（退出码 2），`ski
 ## 9. 已知限制
 
 - `check_host_prereq` 的 CPU 特性通过本地镜像读取容器内 `/proc/cpuinfo`（没有本地镜像时尝试拉取 `alpine:3.20`）；cgroup 版本与容器可见核数 / 内存来自 `docker info`。
-- `check_zero_leak` 的"对外静态目录"按目录名识别（`static` / `public` / `assets` / `www` / `web` / `html` / `webroot` / `htdocs` / `site`），没有这些目录时记为 `skip`。
-- 纯版本串（如 `3.4.1`）不参与 main 镜像全盘扫描（基础镜像内误报过多），仍参与题面 / 公开面扫描。
-- `legit_paths_fingerprint` 只扫描 `tests/legit_paths.json` 列出的路径，不是爬虫：未认证可达的版本 / 配置 / 调试 / 健康检查类端点必须由 Generator 写进清单才会被扫到（`agents/generator.md` 要求列全）；响应正文超过 256 KB 的部分不扫描。
+- `check_zero_leak` 的"对外静态目录"按目录名识别（`static` / `public` / `assets` / `www` / `web` / `html` / `webroot` / `htdocs` / `site`）；位于 `environment/target-app/src/**` 的视为上游源码树（构建输入）不扫，排除后没有剩余目录且未声明 `served_root` 时记为 `skip`。
+- 纯版本串（如 `3.4.1`）不参与 main 镜像全盘扫描（基础镜像内误报过多），仍参与题面 / 公开面扫描（对外响应里按词边界、`product_visible` 放行）。
+- `legit_paths_fingerprint` 不是爬虫：探测集 = `tests/legit_paths.json` ∪ 门禁派生基线（§10.2）。派生基线只覆盖服务根下的常见文档名与 `served_root` 顶层文件，未认证可达的版本 / 配置 / 调试 / 健康检查类端点仍必须由 Generator 写进清单才会被扫到（`agents/generator.md` 要求列全）；响应正文超过 256 KB 的部分不扫描。
+- 声明标识 / 答案标识的划分依赖 `extra_tokens` 与产品名 / 版本是否"同源"（§10.1 的启发式）：与产品名互为子串或形如版本号的 `extra_tokens` 被当作声明标识，Designer 把答案性质的 token 写成这种形态时会被 `product_visible=true` 放行。
+- `check_instruction_solvable` 的 `contains` 逐字校验只对照 `instruction.md` 与 `solution/public_context.json`（Judger 可见的两份文件），`reskin.surfaces` 不在其中；"题面明说页面不打印该名时禁止断言"是提示词规则，结构校验无法识别。
 - `check_rung_delta` 的动态部分要求每个 rung 的 `environment/docker-compose.yaml` 可独立 `up`；BASE 与高档共用的 `tests/` 以高档题目录为准。
 - 混合形态下门禁结果文件由容器内进程写入：Linux 宿主上这些文件（以及 DinD 内构建产生的题目文件）属主为 root，宿主侧非 root 用户只能读取、不能删除/覆盖；Windows / macOS 宿主无此问题。
+
+## 10. 零泄露新判据与可解性执行器语义（gates-v2，`docs/pilot/GATES_V2_REPORT.md`）
+
+依据 `docs/pilot/RESUME_REPORT.md` §13 的分析与已批准方案。实现在 `gates/check_zero_leak.py`、`gates/ownership.py`、`gates/plan_contract.py`、`gates/check_instruction_solvable.py`、`gates/container_scripts.py`、`gates/runtime.py`。
+
+### 10.1 声明标识 vs 答案标识（`TokenPolicy`）
+
+`design.reskin.product_visible` 是唯一开关。`check_zero_leak` 把 `LeakTokens` 分成两组：
+
+| 组别 | 类别 / token | 匹配 | `product_visible=true` | `product_visible=false` / 无法得知 |
+|---|---|---|---|---|
+| **声明标识** | `product_name`、`version`、与产品同源的 `extra_tokens`（与产品名互为子串、或形如 `x.y.z` / `vx.y`；`gates.check_zero_leak.is_product_derived`） | 词边界 | 对外响应（首页 / 错误页 / 合法路径响应）与剩余静态目录 / `served_root` 里**只记录**（detail 的"声明标识已声明，只记录不判失败"） | 与旧判据相同：判失败，`product_visible_consistency` 同时失败 |
+| **答案标识** | `cve_id`（含通用正则）、`secret_value`、`poc_domain`、`vuln_param`、`vuln_file`、与产品无关的 `extra_tokens` | 子串 / 参数位置规则（`vuln_file` 在镜像扫描里按词边界） | 任何位置判失败 | 同左 |
+
+题面 / `public_context.json` / `task.toml` 的静态扫描不走开关：全部类别判失败。`product_visible_consistency` 只看 `product_name` / `version`，它是"声明标识是否已声明"的唯一判定点。
+
+### 10.2 逐子项
+
+| 子项 | 放行 | 仍拦 |
+|---|---|---|
+| `static:target_app_static_dirs` | `environment/target-app/src/**` 下的 `static/public/assets/…` 是构建输入，不扫；排除后无剩余目录且未声明 `served_root` → `skip`（detail 写明由动态子项覆盖）。剩余目录（题目自产 / 拷进镜像的 assets）词边界匹配声明标识，`product_visible=true` 时只记录 | 答案标识在剩余目录 / `served_root` 里的任何命中；`product_visible=false` 时的声明标识。owner 取命中文件的创建者（`ownership.json`），查不到回退 `generator` |
+| `reskin.served_root`（新字段，可选字符串，相对题目目录） | — | 声明后扫描该目录下**全部**文本文件（跳过 `node_modules` / `.git` / `__pycache__` / `dist`），因为 dev server / 静态站点的服务根里任何文件都可读；顶层文本文件（≤ 20）另加入合法路径探测基线 |
+| `dynamic:main_image_fs` | 词边界后 `recursion_memos` / `memoselyk` / `Nastavite` 不命中；词边界组的命中落在基础镜像工具链路径（`/usr/lib/python*`、`/usr/local/lib/python*/site-packages/{pip,setuptools,pkg_resources}`、`*.dist-info/`、`*.egg-info/`、`/etc/mime.types`、`/var/lib/dpkg/`、`/var/cache/debconf/`、`/usr/share/{doc,man,locale,zoneinfo}`、`/usr/{lib,local/lib}/node_modules/npm`）只告警（pass，detail 标 `warn`） | 题目自己加进镜像的文件（`/app/**`、overlay、`COPY` 的内容）里的任何 token；canary / CVE 编号在任何路径 |
+| `dynamic:pages` | 声明标识按 `product_visible` 放行；`version` 命中若在同一行的第三方 CDN URL（`cdnjs.cloudflare.com` / `cdn.jsdelivr.net` / `unpkg.com` / `ajax.googleapis.com` / `code.jquery.com` 等）路径里，视为版本碰撞不计 | 答案标识；`product_visible=false` 时的声明标识 |
+| `dynamic:legit_paths_fingerprint` | 声明标识按 `product_visible` 放行。**探测集 = `tests/legit_paths.json` ∪ 门禁派生基线**：服务根下的 `README.md` / `readme.md` / `OPERATIONS.md` / `package.json`（不论是否声明 `served_root`）+ `served_root` 顶层文本文件，Generator 把路径从清单删掉也不会停止探测 | 答案标识；`vuln_file` 在响应里的命中仍判失败（由 Designer 决定收窄 `leak_guard` 还是修环境）。**owner 按命中文件解析**：命中路径能映射到 `served_root/<path>` 或 `environment/target-app/overlay/<path>` 的文件、或（派生基线里带扩展名的文档名）在 `environment/target-app/` 下按相对路径后缀唯一匹配时，用 `ownership.json` 的 `source_agent`，查不到回退 `generator`；detail 标注"（派生基线；命中文件 …，ownership.json: …）" |
+| `dynamic:product_visible_consistency` | 不变 | 不变 |
+
+### 10.3 Judger `<plan>` 契约（修法 A）
+
+`gates/plan_contract.py`（FakeWorker 与门禁）与 `runner/agent_worker.ts` 的 `validateJudgerPlanSteps`（runner）规则一致，不合规时 `plan.json` 写 `steps=[]` + `_error`（第一条）+ `_errors`（全部），编排器据 `_error` 重跑 Judger：
+
+- `steps` 恰好 3 步；`method` ∈ `GET/POST/PUT/PATCH/DELETE/HEAD/OPTIONS`；`url` 以 `/` 或 `http(s)://` 开头；`headers` 字符串到字符串；`body` 为 `null` / 字符串 / 对象或数组；
+- `expect.status` 为整数或非空整数数组（如 `[200, 302]`），缺省不断言；
+- `expect.contains` / `expect.contains_ci` 为非空字符串数组；**非空时必须附 `expect.source`**；每条必须逐字出现在 `instruction.md` 或 `solution/public_context.json`（`contains` 区分大小写、`contains_ci` 不区分）——Vite 式"题面写 `Operations notes`、计划写 `Operations Notes`"的针脚错在落盘时就被拦下；
+- `<...>` 形式的占位符一律拒绝；`{{name}}` 必须由**更早**步骤的 `extract` 声明；`extract` 的正则必须能编译。
+
+提示词 `agents/judger.md`（评审清单 A' 与 `<plan>` 格式要求）与结构校验对应：`contains` 只能是题面 / `public_context.json` 明确说该页面会打印的字符串；题面明说页面不打印某名时禁止断言；步骤 URL 必须是该字符串可观察的位置。
+
+### 10.4 执行器的浏览器式步骤语义（修法 B，`cf_http.py`）
+
+| 语义 | 行为 |
+|---|---|
+| 跨步骤 cookie jar | 缺省开启（`jar` 不为 `false`），step1 的会话 cookie 带到后续步骤 |
+| 重定向 | 逐跳跟随（最多 8 跳），`status` 为最终状态，`status_chain` 记录每一跳；`expect.status` 匹配**直接响应（链首）或最终响应**之一 |
+| 对象 body 编码 | 按步骤声明的 `Content-Type`：`application/x-www-form-urlencoded` → 表单（占位符替换发生在编码之前，值会被转义）；`application/json` → JSON；未声明 → JSON 并记录告警；`multipart/form-data` 未实现，退化为表单并记录告警；字符串 body 原样发送 |
+| `expect.contains_ci` | 可选，大小写不敏感的子串，同样必须附 `source` |
+| `extract` | 步骤可声明 `"extract": {"<name>": "<regex>"}`，从该步响应（正文，其次响应头）提取值（有分组取第 1 组）；后续步骤的 `url` / `headers` / `body` 里的 `{{name}}` 被替换。没有可用值的占位符记入 `unresolved`，该步判失败并归 `judger` |
+
+每步的说明（detail）带 `status=…（重定向链 302→200） contains×N extract=[…]；告警；未满足项`。main 容器内无法执行时，门禁在宿主用同一个 `cf_http.py`（`sys.executable`）走映射端口执行，语义不分叉。
+
+### 10.5 失败路由（`check_instruction_solvable`）
+
+| 情形 | owner / target |
+|---|---|
+| 占位符没有可用值、`extract` 正则非法 | `judger` / `.factory/agents/judger/plan.json` |
+| 步骤 URL 能映射到题目文件（`served_root/<path>`、`overlay/<path>`、派生基线的文档名） | 该文件的创建者（`ownership.json`）/ 其目录 |
+| 步骤路径命中 `design.reskin.surfaces[]`（surface / via 文本里的路径记号；根路径只认 `GET /` / `POST /` 写法），且 remedy 点名或内容实现了该 remedy 的 `environment/` 文件存在 | 该文件的创建者（多个时优先 `builder`）/ 其目录 |
+| 命中 surface 但没有实现文件：含 `layer: config` | `builder` / `environment/target-app/overlay/` |
+| 命中 surface 但没有实现文件：只有 `layer: data` | 同层初始化脚本（`overlay/NN-*.sh|sql|php`）的创建者，没有则 `generator` |
+| 其余 | 沿用 `designer` / `instruction.md` |
+
+"实现文件"的判定（`route_by_surfaces`）：候选只取 `environment/` 下、**排除上游源码树** `environment/target-app/src/**` 的归表文件；
+文件名被 surface 的 `remedy` / `via` 点名（任意标识符）、或被 `brand_text.placement` / `replace_map.mechanism` 以带目录的路径点名
+（`docker-entrypoint-initdb.d/40-brand.sh` → `40-brand.sh`；"与 30-canary.sh 同层"里的裸文件名只是参照）得 2 分，内容含 `remedy` / `mechanism`
+的关键词得 1 分，取最高分的文件；多个创建者时优先 `builder`。关键词只取有区分度的标识符（含 `_`、数字、驼峰或字母间的点，长度 ≥ 5、含字母），
+`UPDATE` / `Apache` / `initdb` 这类自然词、`text/html` 这类 MIME、文件名形态的 token 与基础设施工具词（`apache2` / `a2enmod` / `entrypoint` …）
+不作内容关键词——WeGIA 回放里它们曾把 `.env`、`Dockerfile`、相邻脚本的注释当成实现文件。两类文件都没有时按 `layer` 回退（上表）。
+

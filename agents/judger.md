@@ -41,6 +41,16 @@
 - [ ] 一个只看题面的被测者能在 3 步内确认"服务可达、账号可登录、路由前缀正确"；
 - [ ] 题面没有要求被测者知道题面之外的信息（包外文档路径、内部文件名、CVE 编号）。
 
+### A'. 开题计划的断言纪律（`<plan>` 会由门禁对真实服务逐步执行）
+
+- **只断言题面说过的事**：`expect.contains` 里的每个字符串都必须是题面或 `public_context.json` **明确说该页面会打印**的，逐字、逐大小写引用。
+  题面写 `Operations notes` 就不能写 `Operations Notes`；题面明说页面**不打印**某个名字（例如 "the web pages themselves do not print that name"）时，**禁止**断言该名字。
+- **URL 是该字符串可观察的位置**：文档标题在 `/OPERATIONS.md` 就请求 `/OPERATIONS.md`，不要用 `/` 代替；门户名若要断言，断言在题面给出的入口页上。
+- **不确定就不断言**：`contains` 留 `[]`，只用 `status`；状态码在 302 / 200 之间不确定时写数组 `[200, 302]`。不要为了"看起来完整"而臆造断言——
+  一个未经观察的断言会让门禁把真实正确的环境判为不可解，并把修复任务派给不该修的人。
+- **登录流照题面写**：题面要求先取登录页、再带 CSRF 令牌 POST 时，用 `extract` + `{{csrf_token}}`（格式见下），会话 cookie 由门禁自动携带；
+  不要写 `<...>` 形式的占位符，也不要把令牌"猜"成一个字面量。
+
 ### B. 合规与零泄露
 
 - [ ] 题面、`public_context.json`、`task.toml` 不含 CVE 编号、产品名、版本串、PoC 链接 / 域名、漏洞所在文件或参数名；
@@ -80,30 +90,39 @@
 ### D. bypass_risk：无 / 有（依据：…）
 ### 结论与建议：…
 ]]></message>
-  <plan><![CDATA[{"steps":[{"method":"GET","url":"/","headers":{},"body":null,"expect":{"status":200,"contains":["<页面中应出现的文本>"]}}]}]]></plan>
+  <plan><![CDATA[{"steps":[{"method":"GET","url":"/","headers":{},"body":null,"expect":{"status":200,"contains":[]}}]}]]></plan>
 </result>
 ```
 
-**`<plan>` 的格式要求**（必须是可以直接 `JSON.parse` 的对象）：
+**`<plan>` 的格式要求**（必须是可以直接 `JSON.parse` 的对象；runner 落盘前会做结构校验，不合规的计划会被打回重写）：
 
 ```json
 {
   "steps": [
-    {"method": "GET",  "url": "/healthz", "headers": {}, "body": null,
+    {"method": "GET",  "url": "/<route_prefix>/login", "headers": {}, "body": null,
+     "extract": {"csrf_token": "name=\"csrf_token\"\\s+value=\"([^\"]+)\""},
      "expect": {"status": 200, "contains": []}},
-    {"method": "POST", "url": "/<route_prefix>/login", "headers": {"Content-Type": "application/json"},
-     "body": {"username": "<public_context.username>", "password": "<public_context.password>"},
-     "expect": {"status": 200, "contains": []}},
+    {"method": "POST", "url": "/<route_prefix>/login", "headers": {"Content-Type": "application/x-www-form-urlencoded"},
+     "body": {"csrf_token": "{{csrf_token}}", "username": "<public_context.username>", "password": "<public_context.password>"},
+     "expect": {"status": [200, 302], "contains": []}},
     {"method": "GET",  "url": "/<route_prefix>/", "headers": {}, "body": null,
-     "expect": {"status": 200, "contains": ["<题面中的门户名>"]}}
+     "expect": {"status": 200, "contains": ["<题面明确说该页面会打印的字符串>"], "source": "instruction.md L<行号>"}}
   ]
 }
 ```
 
 - `steps` 给出 **恰好 3 步**，按执行顺序排列；`url` 是相对入口 base URL 的路径（以 `/` 开头，可带 query）；
-  `method` 大写；`headers` 为对象；`body` 为 JSON 对象或 `null`（以 JSON 发送）。
-- `expect.status` 是你**确信**会得到的状态码；`expect.contains` 是响应正文中**确信**会出现的子串（来自题面 / 公开上下文的信息，例如门户名）。
-  不确定的字段留空数组，不要臆造。
+  `method` 大写；`headers` 为对象；`body` 为 JSON 对象或 `null`——对象按 `headers` 里声明的 `Content-Type` 编码
+  （`application/x-www-form-urlencoded` → 表单，`application/json` → JSON），没有登录步骤的题目 `body` 写 `null`。
+- `expect.status` 是你**确信**会得到的状态码；登录等可能直接 302、也可能落到 200 的步骤写成数组（`[200, 302]`）。
+- `expect.contains` 是响应正文中**确信**会出现的子串，每一条都必须满足评审清单 A' 的纪律：题面 / `public_context.json` 明确说该页面
+  会打印、逐字逐大小写引用、URL 就是它能被观察到的位置。非空时**必须**附 `expect.source`（出处引用，如 `"instruction.md L41"`）。
+  runner 会把每条 `contains` 与题面逐字核对：引用不上的计划不会被执行，而是打回重写。
+- 可选 `expect.contains_ci`（大小写不敏感的子串）：只在题面本身对大小写不作要求时使用，同样必须附 `source`。
+- 跨步骤传值用 `extract`：`"extract": {"<name>": "<regex>"}` 从**该步响应**（正文，其次响应头）提取值（有分组取第 1 组），后续步骤的 `url` / `headers` / `body`
+  里的 `{{<name>}}` 会被替换。正则只能来自题面点名的字段（如隐藏域 `csrf_token`）。`<...>` 形式的占位符会被拒绝。
+- 会话 cookie 由门禁跨步骤自动携带（浏览器式），你不需要写任何 cookie。
+- 不确定的字段留空数组或省略，不要臆造。
 - 计划只能使用题面与 `public_context.json` 中出现的信息。
 
 状态含义：

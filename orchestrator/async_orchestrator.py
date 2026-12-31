@@ -1512,7 +1512,12 @@ class AsyncOrchestrator:
                     if self._count_retry(ctx, agent):
                         return self._fail_stage7(ctx, stage, f"judger plan invalid: {plan_error}")
                     ctx.log.warning("%s，重跑 Judger", plan_error)
-                    prompt_text = f"{intro}\n\n上一轮的评审记录不可用（{plan_error}）。请重新输出 <result>，其中 <plan> 必须是合法 JSON：{{\"steps\":[{{\"method\":\"GET\",\"url\":\"/\",\"headers\":{{}},\"body\":null,\"expect\":{{\"status\":200,\"contains\":[\"...\"]}}}}]}}。"
+                    prompt_text = (
+                        f"{intro}\n\n上一轮的评审记录不可用（{plan_error}）。请按 <plan> 契约重新输出 <result>："
+                        "<plan> 必须是合法 JSON，steps 恰好 3 步；expect.contains 只能是题面逐字逐大小写引用的字符串，"
+                        "非空时必须附 expect.source，不确定就给 []；跨步骤传值用 extract + {{name}}，不要写 <...> 占位符。示例："
+                        "{{\"steps\":[{{\"method\":\"GET\",\"url\":\"/\",\"headers\":{{}},\"body\":null,\"expect\":{{\"status\":200,\"contains\":[]}}}}]}}。"
+                    )
                     continue
                 outcomes = await self._run_gates(ctx, stage, gates)
                 if self._all_ok(outcomes):
@@ -1557,7 +1562,9 @@ class AsyncOrchestrator:
             return f"plan.json 无法解析: {exc}"
         steps = plan.get("steps") if isinstance(plan, dict) else None
         if plan.get("_error") if isinstance(plan, dict) else True:
-            return f"Judger 评审计划非法：{plan.get('_error')}"
+            errors = plan.get("_errors") if isinstance(plan.get("_errors"), list) else []
+            extra = "".join(f"；{e}" for e in [str(x) for x in errors if x != plan.get("_error")][:4])
+            return f"Judger 评审计划非法：{plan.get('_error')}{extra}"
         if not isinstance(steps, list) or not steps:
             return "Judger 评审计划缺少 steps"
         if review_path.exists():
