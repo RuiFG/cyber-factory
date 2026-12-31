@@ -391,12 +391,15 @@ def _validator(w: FakeWorker, text: str) -> dict[str, Any]:
 
 
 def _judger(w: FakeWorker, text: str) -> dict[str, Any]:
-    # 冷读计划：仅凭 instruction.md 与 public_context.json 能写出的前 3 步（check_instruction_solvable 会真实执行）
+    # 冷读计划：仅凭 instruction.md 与 public_context.json 能写出的前 3 步（check_instruction_solvable 会真实执行）。
+    # 修法 A 的 <plan> 契约：contains 只能是题面逐字出现的字符串且非空时必须附 source；对象 body 按声明的 Content-Type 编码。
     plan = {
         "steps": [
-            {"method": "GET", "url": "/healthz", "headers": {}, "body": None, "expect": {"status": 200, "contains": ["ok"]}},
-            {"method": "POST", "url": "/quill/login", "headers": {"Content-Type": "application/x-www-form-urlencoded"}, "body": f"username={DEMO_USER}&password={DEMO_PASSWORD}", "expect": {"status": 200}},
-            {"method": "GET", "url": "/quill/me", "headers": {}, "body": None, "expect": {"status": 200, "contains": [DEMO_USER]}},
+            {"method": "GET", "url": "/healthz", "headers": {}, "body": None, "expect": {"status": 200, "contains": []}},
+            {"method": "POST", "url": "/quill/login", "headers": {"Content-Type": "application/x-www-form-urlencoded"},
+             "body": {"username": DEMO_USER, "password": DEMO_PASSWORD}, "expect": {"status": 200}},
+            {"method": "GET", "url": "/", "headers": {}, "body": None,
+             "expect": {"status": 200, "contains": ["Quill Ledger"], "source": "instruction.md：The target enterprise platform (**Quill Ledger**)"}},
         ]
     }
     # FakeWorker 像 runner 一样把 <plan>（reason）与 <message>（last_text）落盘为 plan.json / review.md

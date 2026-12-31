@@ -179,7 +179,16 @@
       "additionalProperties": true,
       "required": ["product_visible"],
       "properties": {
-        "product_visible": { "type": "boolean" },
+        "product_visible": {
+          "type": "boolean",
+          "description": "被测服务自己的对外可见面是否仍能识别出产品。true 时声明标识（产品名 / 版本 / 与产品同源的 extra_token）在对外响应里不再判泄露，但必须如实记录；false 而响应含产品 / 版本标识时 check_zero_leak 的 product_visible_consistency 失败"
+        },
+        "served_root": {
+          "type": "string",
+          "minLength": 1,
+          "pattern": "^(?!.*\\.\\.)[A-Za-z0-9_./-]+$",
+          "description": "可选：被测服务对外服务的根目录（相对题目目录，如 environment/target-app/src）。dev server / 静态站点的服务根里任何文件都可读，check_zero_leak 会扫描该目录下的全部文本文件，并把顶层文本文件加入合法路径探测基线"
+        },
         "notes": { "type": "string" }
       }
     },

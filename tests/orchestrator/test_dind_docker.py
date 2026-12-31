@@ -63,6 +63,9 @@ def cve_task():
     """仓库 work/ 下的演示题：用例结束后清理题目目录、交付包与日志，并清掉 DinD 内残留的 compose 项目。"""
     cfg = load_config(None)
     task = cfg.work_dir / "CVE-2025-3248"
+    # 用例前也清一次：仓库 work/ 下若留有同题的 done 状态（例如刚跑过 --fake-workers --real-gates 的端到端演示），
+    # 编排器会 --resume 式复用旧的宿主门禁结果，exec_location 就不是 dind 了
+    shutil.rmtree(task, ignore_errors=True)
     yield task
     shutil.rmtree(task, ignore_errors=True)
     for p in [*(cfg.dist_dir / "CAL-dind-test",), *(cfg.logs_dir / "CAL-dind-test",)]:

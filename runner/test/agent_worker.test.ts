@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { DEFAULT_STALL_TIMEOUT_SEC, loadConfig, runWorker, workerPaths, writeJudgerArtifacts, type WorkerDeps } from "../agent_worker.ts";
+import { DEFAULT_STALL_TIMEOUT_SEC, loadConfig, runWorker, validateJudgerPlanSteps, workerPaths, writeJudgerArtifacts, type WorkerDeps } from "../agent_worker.ts";
 import { EMPTY_USAGE } from "../protocol.ts";
 import { ConfigError, type WorkerEvent, type WorkerSession } from "../session_types.ts";
 import { assistantText, FakeSession, toolExchange } from "./fake_session.ts";
@@ -235,11 +235,31 @@ test("worker：缺少 <result> 的回复 → status=error，原文写入 last_te
   fs.rmSync(promptsDir, { recursive: true, force: true });
 });
 
+const INSTRUCTION = "# Task: Lantern Works Delivery Hub\n\n登录成功后 302 跳转到 `/dashboard`。`Operations notes` 文字。\n";
+const PUBLIC_CONTEXT = JSON.stringify({ login_endpoint: "/login", username: "lead_04", password: "pw" });
+const PUBLIC_TEXTS = [INSTRUCTION, PUBLIC_CONTEXT];
+
+function compliantPlan(): { steps: Array<Record<string, unknown>> } {
+  return {
+    steps: [
+      { method: "GET", url: "/login", headers: {}, body: null, expect: { status: 200, contains: ["/login"], source: "public_context.json login_endpoint" },
+        extract: { csrf_token: "name=\"csrf_token\"\\s+value=\"([^\"]+)\"" } },
+      { method: "POST", url: "/login", headers: { "Content-Type": "application/x-www-form-urlencoded" },
+        body: { csrf_token: "{{csrf_token}}", username: "lead_04", password: "pw" }, expect: { status: [200, 302], contains: [] } },
+      { method: "GET", url: "/", headers: {}, body: null, expect: { status: 200, contains: ["Operations notes"], source: "instruction.md L3" } },
+    ],
+  };
+}
+
 test("worker：judger 额外落盘 plan.json 与 review.md", async () => {
   const taskDir = makeTaskDir();
   const promptsDir = fs.mkdtempSync(path.join(os.tmpdir(), "cf-prompts-"));
   fs.writeFileSync(path.join(promptsDir, "judger.md"), "# Judger");
-  const plan = { steps: [{ method: "GET", url: "/", headers: {}, body: null, expect: { status: 200, contains: ["Login"] } }] };
+  // 契约 A：contains 逐字引用题面且带 source（writeJudgerArtifacts 从题目目录读 instruction.md / public_context.json）
+  fs.writeFileSync(path.join(taskDir, "instruction.md"), INSTRUCTION, "utf8");
+  fs.mkdirSync(path.join(taskDir, "solution"), { recursive: true });
+  fs.writeFileSync(path.join(taskDir, "solution", "public_context.json"), JSON.stringify({ login_endpoint: "/login" }), "utf8");
+  const plan = compliantPlan();
   const session = new FakeSession(async () => [
     assistantText(`<result><status>continue</status><message><![CDATA[可解：入口可达]]></message><plan><![CDATA[${JSON.stringify(plan)}]]></plan></result>`),
   ]);
@@ -255,6 +275,104 @@ test("worker：judger 额外落盘 plan.json 与 review.md", async () => {
   assert.ok(bad._error);
   fs.rmSync(taskDir, { recursive: true, force: true });
   fs.rmSync(promptsDir, { recursive: true, force: true });
+});
+
+// ---------------------------------------------------------------- <plan> 契约（修法 A）
+
+test("validateJudgerPlanSteps：合规计划（表单 body + extract + status 数组 + contains_ci）无问题", () => {
+  assert.deepEqual(validateJudgerPlanSteps(compliantPlan().steps, PUBLIC_TEXTS), []);
+  const p = compliantPlan();
+  p.steps[2].expect = { status: 200, contains_ci: ["OPERATIONS NOTES"], source: "instruction.md L3（大小写不作要求）" };
+  assert.deepEqual(validateJudgerPlanSteps(p.steps, PUBLIC_TEXTS), []);
+});
+
+test("validateJudgerPlanSteps：各类不合规", () => {
+  const base = (): Record<string, unknown>[] => [
+    { method: "GET", url: "/", headers: {}, body: null, expect: { status: 200, contains: [] } },
+    { method: "GET", url: "/", headers: {}, body: null, expect: { status: 200, contains: [] } },
+    { method: "GET", url: "/", headers: {}, body: null, expect: { status: 200, contains: [] } },
+  ];
+  const check = (patch: Record<string, unknown>, field: string, problem: string): void => {
+    const steps = base();
+    Object.assign(steps[0], patch);
+    const issues = validateJudgerPlanSteps(steps, PUBLIC_TEXTS);
+    assert.ok(issues.some((i) => i.field === field && i.problem.includes(problem)), `${field}: ${JSON.stringify(issues)}`);
+  };
+  check({ method: "FETCH" }, "method", "FETCH");
+  check({ method: "G E T" }, "method", "GET");
+  check({ url: "dashboard" }, "url", "/");
+  check({ url: "" }, "url", "非空");
+  check({ headers: { "X-A": 1 } }, "headers", "字符串");
+  check({ body: 42 }, "body", "null / 字符串");
+  check({ extract: { csrf_token: "(" } }, "extract", "正则非法");
+  check({ extract: { "bad name": "x" } }, "extract", "名字");
+  check({ expect: { status: "200" } }, "expect.status", "整数");
+  check({ expect: { status: [] } }, "expect.status", "非空整数数组");
+  check({ expect: { status: [200, "302"] } }, "expect.status", "整数数组");
+  check({ expect: { status: true } }, "expect.status", "整数");
+  check({ expect: { contains: "ok" } }, "expect.contains", "数组");
+  check({ expect: { contains: [""] } }, "expect.contains", "非空字符串");
+  check({ expect: { contains: ["Operations notes"] } }, "expect.contains", "expect.source");
+  check({ expect: { contains: ["Operations notes"], source: "  " } }, "expect.contains", "expect.source");
+  check({ expect: { contains: ["Operations Notes"], source: "instruction.md" } }, "expect.contains", "没有逐字逐大小写出现");
+  check({ expect: { contains_ci: ["Operations Manual"], source: "instruction.md" } }, "expect.contains_ci", "没有逐字");
+  check({ expect: { contains: ["{{csrf_token}}"], source: "x" } }, "expect.contains", "占位符");
+  check({ expect: "nope" }, "expect", "JSON 对象");
+  // <...> 占位符与 {{name}} 必须由更早步骤的 extract 声明
+  const steps = base();
+  steps[1] = { method: "POST", url: "/login", headers: { "Content-Type": "application/x-www-form-urlencoded" }, body: { csrf_token: "<从第1步登录页隐藏域提取>" }, expect: { status: 302 } };
+  assert.ok(validateJudgerPlanSteps(steps).some((i) => i.step === 2 && i.problem.includes("<...>")));
+  (steps[1].body as Record<string, string>).csrf_token = "{{csrf_token}}";
+  assert.ok(validateJudgerPlanSteps(steps).some((i) => i.step === 2 && i.problem.includes("{{csrf_token}}") && i.problem.includes("extract")));
+  steps[0] = { method: "GET", url: "/login", headers: {}, body: null, extract: { csrf_token: "token=([a-z0-9]+)" } };
+  assert.deepEqual(validateJudgerPlanSteps(steps), []);
+  [steps[0], steps[1]] = [steps[1], steps[0]]; // extract 在后面声明不算
+  assert.ok(validateJudgerPlanSteps(steps).some((i) => i.problem.includes("{{csrf_token}}")));
+  // 步骤数：恰好 3 步
+  assert.ok(validateJudgerPlanSteps(base().slice(0, 2)).some((i) => i.step === 0 && i.problem.includes("需要 3 步，实际 2 步")));
+  assert.deepEqual(validateJudgerPlanSteps("nope"), [{ step: 0, field: "steps", problem: "steps 必须是数组" }]);
+});
+
+test("writeJudgerArtifacts：不合约的计划写 _error / _errors 且 steps 为空；合规的原样落盘", () => {
+  const taskDir = makeTaskDir();
+  fs.writeFileSync(path.join(taskDir, "instruction.md"), INSTRUCTION, "utf8");
+  const dir = path.join(taskDir, ".factory", "agents", "judger");
+  fs.mkdirSync(dir, { recursive: true });
+  const read = (): Record<string, unknown> => JSON.parse(fs.readFileSync(path.join(dir, "plan.json"), "utf8")) as Record<string, unknown>;
+  fs.mkdirSync(path.join(taskDir, "solution"), { recursive: true });
+  fs.writeFileSync(path.join(taskDir, "solution", "public_context.json"), PUBLIC_CONTEXT, "utf8");
+  const bad = compliantPlan();
+  bad.steps[2].expect = { status: 200, contains: ["Operations Notes"], source: "instruction.md" };
+  writeJudgerArtifacts(dir, "m", JSON.stringify(bad));
+  let doc = read();
+  assert.deepEqual(doc.steps, []);
+  assert.match(String(doc._error), /step3 expect\.contains：.*没有逐字逐大小写出现/);
+  assert.ok(Array.isArray(doc._errors) && (doc._errors as string[]).length === 1);
+  const noSource = compliantPlan();
+  delete (noSource.steps[2].expect as Record<string, unknown>).source;
+  writeJudgerArtifacts(dir, "m", JSON.stringify(noSource));
+  doc = read();
+  assert.deepEqual(doc.steps, []);
+  assert.match(String(doc._error), /expect\.source/);
+  // 缺少两份公开文件时只做结构校验（不做逐字校验）
+  fs.rmSync(path.join(taskDir, "instruction.md"));
+  fs.rmSync(path.join(taskDir, "solution", "public_context.json"));
+  writeJudgerArtifacts(dir, "m", JSON.stringify(bad));
+  doc = read();
+  assert.equal((doc.steps as unknown[]).length, 3);
+  assert.equal(doc._error, undefined);
+  // 显式传入 publicTexts
+  writeJudgerArtifacts(dir, "m", JSON.stringify(bad), PUBLIC_TEXTS);
+  doc = read();
+  assert.deepEqual(doc.steps, []);
+  // 结构层：非对象 / 缺 steps / 非法 JSON
+  writeJudgerArtifacts(dir, "m", "[1]");
+  assert.match(String(read()._error), /JSON 对象/);
+  writeJudgerArtifacts(dir, "m", JSON.stringify({ nope: 1 }));
+  assert.match(String(read()._error), /缺少 steps 数组/);
+  writeJudgerArtifacts(dir, "m", undefined);
+  assert.match(String(read()._error), /缺少 <plan>/);
+  fs.rmSync(taskDir, { recursive: true, force: true });
 });
 
 test("workerPaths：目录布局符合 §5.2", () => {

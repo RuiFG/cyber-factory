@@ -6,10 +6,19 @@ import json
 from pathlib import Path
 from typing import Any
 
+import fixtures
 import pytest
 
-import fixtures
-from gates import check_env_ready, check_evidence_live, check_exploit_ready, check_fixed_negative, check_instruction_solvable, check_no_bypass, check_rung_delta, check_zero_leak
+from gates import (
+    check_env_ready,
+    check_evidence_live,
+    check_exploit_ready,
+    check_fixed_negative,
+    check_instruction_solvable,
+    check_no_bypass,
+    check_rung_delta,
+    check_zero_leak,
+)
 from gates.common import EXIT_FAIL, EXIT_OK, EXIT_UNKNOWN, CmdResult, TaskContext, validate_schema
 
 DYNAMIC_MODULES = (check_env_ready, check_exploit_ready, check_fixed_negative, check_no_bypass, check_rung_delta, check_instruction_solvable, check_zero_leak, check_evidence_live)
@@ -271,20 +280,25 @@ def test_solvable_invalid_plan_is_failure_for_judger(work_task: Path, ctx_for) -
 
 
 def test_build_request_handles_body_and_relative_url() -> None:
-    from gates.check_instruction_solvable import build_request
+    """build_request 只做归一化：对象 body 与 Content-Type 原样交给 cf_http.py 编码；未声明 Content-Type 的对象 body 补 JSON。"""
+    from gates.check_instruction_solvable import build_request, status_matches
 
     req = build_request({"method": "post", "url": "/api/login", "headers": {"X-A": "1"}, "body": {"username": "u"}}, "http://target-app:8080")
     assert req["url"] == "http://target-app:8080/api/login" and req["method"] == "POST"
-    assert req["headers"] == {"X-A": "1", "Content-Type": "application/json"} and json.loads(req["body"]) == {"username": "u"}
+    assert req["headers"] == {"X-A": "1", "Content-Type": "application/json"} and req["body"] == {"username": "u"} and req["extract"] == {}
     req = build_request({"method": "GET", "url": "http://other/api", "body": None}, "http://target-app:8080")
     assert req["url"] == "http://other/api" and req["body"] is None and "Content-Type" not in req["headers"]
     req = build_request({"method": "GET", "url": "api/me", "body": "raw=text"}, "http://target-app:8080")
     assert req["url"] == "http://target-app:8080/api/me" and req["body"] == "raw=text"
+    form = build_request({"method": "POST", "url": "/login", "headers": {"Content-Type": "application/x-www-form-urlencoded"}, "body": {"a": "1"}}, "http://t")
+    assert form["headers"]["Content-Type"] == "application/x-www-form-urlencoded" and form["body"] == {"a": "1"}
+    assert status_matches(200, 200, [200]) and status_matches([200, 302], 200, [302, 200]) and status_matches(302, 200, [302, 200])
+    assert not status_matches(302, 200, [200]) and not status_matches([404], 500, [500])
 
 
 def test_solvable_pass_and_fail(work_task: Path, ctx_for, monkeypatch: pytest.MonkeyPatch) -> None:
     _patch(monkeypatch, [])
-    good = {"results": [{"status": 200, "body": "{\"ok\": true}"}, {"status": 200, "body": ""}, {"status": 200, "body": "{\"user\": \"operator\"}"}]}
+    good = {"results": [{"status": 200, "body": "{\"ok\": true}"}, {"status": 200, "body": ""}, {"status": 200, "body": "<title>Quill Ledger</title>"}]}
     monkeypatch.setattr("gates.check_instruction_solvable.parse_tagged", lambda out, tag: good)
 
     class _R:
@@ -298,6 +312,9 @@ def test_solvable_pass_and_fail(work_task: Path, ctx_for, monkeypatch: pytest.Mo
     monkeypatch.setattr("gates.check_instruction_solvable.parse_tagged", lambda out, tag: bad)
     res = _run(check_instruction_solvable, work_task, ctx_for(work_task))
     assert res.exit_code == EXIT_FAIL and "plan_steps_execute" in _names(res, "fail")
+    # 没有命中 reskin.surfaces / 题目文件：沿用缺省路由 designer + instruction.md
+    step = next(c for c in res.checks if c.name == "plan_steps_execute")
+    assert step.owner == "designer" and step.target == "instruction.md"
 
 
 # ---------------------------------------------------------------- reward 一致性
@@ -404,6 +421,6 @@ def test_image_leak_scan_separates_files_from_matched_tokens(work_task: Path, ct
     res, files = runtime.image_leak_scan(ctx, FakeSession(ctx), "main", [fixtures.CANARY, "QuillLedger OSS"], [])
     assert files == ["/opt/notes.txt", "/usr/lib/x.py"] and runtime.TOKENS_MARKER not in " ".join(files)
     assert "grep -rIlF -f /cf_tokens.txt" in seen["script"] and f"echo '{runtime.TOKENS_MARKER}'" in seen["script"]
-    from gates.check_zero_leak import _literal_tokens, matched_tokens
+    from gates.check_zero_leak import matched_tokens
 
     assert matched_tokens(ctx, res.stdout) == [fixtures.CANARY, "QuillLedger OSS"]  # 按输出顺序，且只认显式 token

@@ -537,9 +537,11 @@ def make_work_task(root: Path, *, task_id: str = TASK_ID, with_rung: bool = True
     _write(deps / "requirements.txt", "flask==3.0.0\n")
     _write(factory / "docker_requirements.md", "# docker requirements\n\n- python:3.11-slim\n")
     steps = plan if plan is not None else [
-        {"method": "GET", "url": "/healthz", "headers": {}, "body": None, "expect": {"status": 200, "contains": ["ok"]}},
+        # 修法 A 的 <plan> 契约：contains 只能是题面逐字出现的字符串，且非空时必须附 source
+        {"method": "GET", "url": "/healthz", "headers": {}, "body": None, "expect": {"status": 200, "contains": []}},
         {"method": "POST", "url": "/login", "headers": {"Content-Type": "application/x-www-form-urlencoded"}, "body": "username=operator&password=pw_operator", "expect": {"status": 200}},
-        {"method": "GET", "url": "/api/me", "headers": {}, "body": None, "expect": {"status": 200, "contains": ["operator"]}},
+        {"method": "GET", "url": "/", "headers": {}, "body": None,
+         "expect": {"status": 200, "contains": ["Quill Ledger"], "source": "instruction.md：The target enterprise platform (**Quill Ledger**)"}},
     ]
     _write_json(factory / "agents" / "judger" / "plan.json", {"steps": steps})
 

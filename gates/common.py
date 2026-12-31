@@ -9,6 +9,7 @@
 
 from __future__ import annotations
 
+import functools
 import hashlib
 import hmac
 import json
@@ -541,6 +542,22 @@ class GateResult:
 # 泄露 token
 # --------------------------------------------------------------------------------------
 
+#: 词边界匹配的"单词字符"集合：字母、数字、下划线（与 GNU ``grep -w`` / 正则 ``\b`` 一致——``recursion_memos``、
+#: ``memoselyk``、``Nastavite`` 都不会命中 ``memos`` / ``vite``）
+WORD_CHARS = "A-Za-z0-9_"
+
+
+@functools.lru_cache(maxsize=4096)
+def word_pattern(token: str) -> re.Pattern[str]:
+    """字面 token 的词边界正则（大小写不敏感）。
+
+    ``(?<![A-Za-z0-9_])token(?![A-Za-z0-9_])``；以数字开头的版本串另允许紧邻的前缀 ``v``（``v1.2.36`` 仍命中 ``1.2.36``）。
+    """
+    tok = re.escape(token)
+    lead = r"(?:(?<![A-Za-z0-9_])v(?=\d)|(?<![A-Za-z0-9_]))" if token[:1].isdigit() else r"(?<![A-Za-z0-9_])"
+    return re.compile(lead + tok + r"(?![A-Za-z0-9_])", re.IGNORECASE)
+
+
 #: §3.1 中入口为 HTTP 的可行性类别都以 ``web_`` 开头（web_sqli / web_rce / …）；lib_harness 不在此列
 WEB_CLASS_PREFIX = "web_"
 RE_PLAIN_IDENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*\Z")
@@ -658,16 +675,27 @@ class LeakTokens:
             ("poc_domain", {d.strip() for d in self.poc_domains}),
         ]
 
-    def hits(self, text: str, file: str = "") -> list[Hit]:
-        """返回文本中出现的全部 token 命中（按行定位）。"""
+    def hits(self, text: str, file: str = "", word_boundary: bool = False) -> list[Hit]:
+        """返回文本中出现的全部 token 命中（按行定位）。
+
+        ``word_boundary=True`` 时字面类别（产品名 / 版本 / 机密值 / 漏洞文件 / 额外 token / PoC 域名）改用词边界匹配
+        （:func:`word_pattern`），而不是大小写不敏感的子串匹配；``vuln_params`` 的参数位置规则与 CVE / 构建机路径 /
+        包外路径的正则不受影响。
+        """
         found: list[Hit] = []
         lines = text.splitlines()
         for idx, line in enumerate(lines, start=1):
             low = line.lower()
             for cat, tokens in self._literal_groups():
                 for tok in tokens:
-                    if tok and tok.lower() in low:
-                        found.append(Hit(cat, tok, file, idx, line.strip()[:160]))
+                    if not tok:
+                        continue
+                    if word_boundary:
+                        if not word_pattern(tok).search(line):
+                            continue
+                    elif tok.lower() not in low:
+                        continue
+                    found.append(Hit(cat, tok, file, idx, line.strip()[:160]))
             for tok in self.vuln_params:
                 if param_in_line(tok, line):
                     found.append(Hit("vuln_param", tok, file, idx, line.strip()[:160]))
@@ -694,7 +722,7 @@ class LeakTokens:
             uniq.append(h)
         return uniq
 
-    def scan_file(self, path: Path, root: Path | None = None, limit: int = 4_000_000) -> list[Hit]:
+    def scan_file(self, path: Path, root: Path | None = None, limit: int = 4_000_000, word_boundary: bool = False) -> list[Hit]:
         try:
             if path.stat().st_size > 50_000_000:
                 return []
@@ -705,7 +733,7 @@ class LeakTokens:
             return []
         text = data[:limit].decode("utf-8", errors="replace")
         name = rel(path, root) if root else path.as_posix()
-        return self.hits(text, name)
+        return self.hits(text, name, word_boundary=word_boundary)
 
     def scan_tree(
         self,
@@ -713,6 +741,7 @@ class LeakTokens:
         skip_dirs: Iterable[str] = (),
         only_text: bool = True,
         max_files: int = 5000,
+        word_boundary: bool = False,
     ) -> list[Hit]:
         out: list[Hit] = []
         n = 0
@@ -722,7 +751,7 @@ class LeakTokens:
             n += 1
             if n > max_files:
                 break
-            out.extend(self.scan_file(p, root))
+            out.extend(self.scan_file(p, root, word_boundary=word_boundary))
         return out
 
 
