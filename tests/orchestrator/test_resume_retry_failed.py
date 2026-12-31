@@ -171,3 +171,93 @@ async def test_run_rejects_retry_failed_without_resume(config):
     orch = AsyncOrchestrator(config)
     with pytest.raises(ValueError, match="--retry-failed 必须与 --resume 连用"):
         await orch.run([], retry_failed=True)
+
+
+# ---------------------------------------------------------------- --dry-run --resume：只预览，不改写状态（续跑报告 §6 #7）
+
+
+def _snapshot(task_dir) -> dict:
+    return load_state(task_dir)
+
+
+async def test_dry_run_resume_does_not_unskip_skipped_task(config, cve_md, caplog):
+    """--dry-run --resume 不会把 skipped(host_prereq) 的题恢复为 generated：state.json 原样，只在日志里预览；正式 --resume 仍能恢复。"""
+    import logging
+
+    gates = FakeGateRunner()
+    gates.fail_next("check_host_prereq", times=1, exit_code=2)
+    first = await run_one(make_orchestrator(config, gate_runner=gates), cve_md)
+    assert first.is_skipped
+    before = _snapshot(first.task_dir)
+    assert before["state"] == "skipped" and before["termination"]["reason"] == "host_prereq"
+
+    caplog.set_level(logging.INFO, logger="orchestrator.async_orchestrator")
+    gates2 = FakeGateRunner()
+    orch2 = make_orchestrator(config, gate_runner=gates2, dry_run=True, worker_factory=None)
+    second = await run_one(orch2, cve_md, resume=True)
+    assert second.is_skipped and second.status == "skipped(host_prereq)"
+    after = _snapshot(second.task_dir)
+    for key in ("state", "termination", "skip", "history", "retries", "gate_results", "notes"):
+        assert after[key] == before[key], key
+    assert gates2.calls_for("check_host_prereq") == 0  # 连静态门禁也没有跑：题目仍是 skipped
+    assert orch2.worker_factory is None or orch2.worker_factory.created == []
+    preview = [r.getMessage() for r in caplog.records if "dry-run" in r.getMessage()]
+    assert any("skipped(host_prereq)" in m and "将恢复为 generated" in m and "stage4:builder" in m and "不改写状态" in m for m in preview), preview
+
+    # 正式 --resume 仍然能恢复（现有行为不变）
+    third = await run_one(make_orchestrator(config), cve_md, resume=True)
+    assert third.ok and third.status == "done"
+
+
+async def test_dry_run_resume_retry_failed_does_not_restore_failed_task(config, cve_md, caplog):
+    """--dry-run --resume --retry-failed 不会把 failed(built) 的题恢复为 generated、不清空 retries：state.json 原样，只在日志里预览。"""
+    import logging
+
+    first = await _failed_built(config, cve_md)
+    before = _snapshot(first.task_dir)
+    assert before["state"] == "failed" and before["retries"] == {"builder": 4}
+
+    caplog.set_level(logging.INFO, logger="orchestrator.async_orchestrator")
+    gates2 = FakeGateRunner()
+    orch2 = make_orchestrator(config, gate_runner=gates2, dry_run=True, worker_factory=None)
+    second = await run_one(orch2, cve_md, resume=True, retry_failed=True)
+    assert second.state.state is TaskState.FAILED and second.status == first.status
+    after = _snapshot(second.task_dir)
+    for key in ("state", "termination", "history", "retries", "protocol_errors", "feedback_depth", "gate_results", "notes"):
+        assert after[key] == before[key], key
+    assert not any(h.reason == "retry-failed" for h in second.state.history)
+    assert gates2.calls == []  # failed 是终止态：dry-run 也不运行任何门禁
+    preview = [r.getMessage() for r in caplog.records if "dry-run" in r.getMessage()]
+    assert any(
+        "failed(built" in m and "将恢复为 generated" in m and "stage4:builder" in m and "清空 retries" in m and '"builder": 4' in m and "不改写状态" in m
+        for m in preview
+    ), preview
+
+    # 对照：不带 --retry-failed 的 dry-run 只说明"不会续跑"
+    caplog.clear()
+    third = await run_one(make_orchestrator(config, dry_run=True, worker_factory=None), cve_md, resume=True)
+    assert third.state.state is TaskState.FAILED
+    msgs = [r.getMessage() for r in caplog.records if "dry-run" in r.getMessage()]
+    assert any("不带 --retry-failed" in m and "不会续跑" in m for m in msgs), msgs
+    assert _snapshot(third.task_dir)["history"] == before["history"]
+
+
+async def test_dry_run_on_non_terminal_task_keeps_retries_and_still_runs_static_gates(config, cve_md):
+    """对照：非终止题的 --dry-run --resume --retry-failed 不清零 retries（只预览），但照常运行当前阶段的静态门禁（既有行为）。"""
+    orch1 = make_orchestrator(config, phase="phase1")
+    first = await run_one(orch1, cve_md)
+    assert first.state.state is TaskState.GENERATED
+    saved = load_state(first.task_dir)
+    saved["retries"] = {"builder": 3}
+    saved["protocol_errors"] = {"generator": 1}
+    (first.task_dir / ".factory" / "state.json").write_text(json.dumps(saved, ensure_ascii=False), encoding="utf-8")
+    before = _snapshot(first.task_dir)
+
+    gates2 = FakeGateRunner()
+    second = await run_one(make_orchestrator(config, gate_runner=gates2, dry_run=True, worker_factory=None), cve_md, resume=True, retry_failed=True)
+    assert second.state.state is TaskState.GENERATED  # 非终止：dry-run 停在当前阶段
+    after = _snapshot(second.task_dir)
+    assert after["retries"] == {"builder": 3} and after["protocol_errors"] == {"generator": 1}  # 没有清零
+    assert after["history"] == before["history"]
+    assert not any("重试 / 协议错误计数清零" in n for n in second.state.notes)
+    assert gates2.calls_for("check_host_prereq") == 1  # Stage 4 的静态门禁照常运行并记录（dry-run 的既有语义）

@@ -385,6 +385,29 @@ def compute_exit_code(checks: Sequence[Check]) -> int:
     return EXIT_OK
 
 
+def failed_owners_from_checks(checks: Sequence[Check | dict[str, Any]]) -> list[dict[str, Any]]:
+    """每个未通过（``fail`` / ``unknown``）子项的 ``name`` / ``owner`` / ``target`` / ``detail`` / ``status``。
+
+    与 ``owner_hint``（首个失败子项的 ``target`` 或 ``owner``，兼容字段）并列写入结果 JSON 的 ``failed_owners``，
+    让编排器能把各 owner 各自负责的失败项分别反馈给对应的 agent，而不是全部交给第一个 owner。
+    """
+    out: list[dict[str, Any]] = []
+    for c in checks:
+        d = c.to_dict() if isinstance(c, Check) else dict(c)
+        status = str(d.get("status") or ("pass" if d.get("ok") else "fail"))
+        if status in ("fail", "unknown"):
+            out.append(
+                {
+                    "name": str(d.get("name", "")),
+                    "owner": str(d.get("owner", "") or ""),
+                    "target": str(d.get("target", "") or ""),
+                    "detail": str(d.get("detail", "") or ""),
+                    "status": status,
+                }
+            )
+    return out
+
+
 @dataclass
 class GateResult:
     """§6.4 门禁结果。"""
@@ -451,6 +474,10 @@ class GateResult:
                     return c.target or c.owner
         return ""
 
+    def failed_owners(self) -> list[dict[str, Any]]:
+        """全部未通过子项各自的 owner / target（见 :func:`failed_owners_from_checks`）。"""
+        return failed_owners_from_checks(self.checks)
+
     def counts(self) -> dict[str, int]:
         out = {"pass": 0, "fail": 0, "unknown": 0, "skip": 0}
         for c in self.checks:
@@ -466,6 +493,7 @@ class GateResult:
             "applicable": self.applicable,
             "checks": [c.to_dict() for c in self.checks],
             "owner_hint": self.owner_hint,
+            "failed_owners": self.failed_owners(),
             "raw_log": self.raw_log,
         }
         if self.reason:

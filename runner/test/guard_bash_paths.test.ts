@@ -350,3 +350,119 @@ test("规则5 bash：-p \"$P\" 按同一条命令里更早的赋值解析后再�
   blocked(strict(`docker compose -p "$P" ps`), "没有赋值无法解析", /未指定|"\$P"/);
   blocked(strict(`P=${PROJECT}; docker compose -p "$Q" ps`), "另一个变量");
 });
+
+/* ------------------------------------------------------------------ */
+/* 规则3 的误报修正（续跑批次：grep 的模式串 '/home/'、'/bower_components/'、'/tests/' 被当成绝对路径） */
+/* 文本处理命令的模式 / 脚本位置不当路径，文件名位置照旧检查                              */
+/* ------------------------------------------------------------------ */
+
+test("规则3 bash：grep / rg / ag / sed / awk 的模式位置参数不当路径（含续跑实拦的 3 条）", () => {
+  for (const cmd of [
+    // 续跑批次 Builder 实际被拦的命令
+    "grep -rn '/home/' environment/target-app/src",
+    "grep -rn '/bower_components/' .",
+    "grep -rn '/tests/' environment/target-app/src", // builder：模式位置的 tests/ 也不是盲建规则 2 的访问
+    // grep：各种写法
+    "grep '/etc/passwd'", // 只有模式（读 stdin），没有访问 /etc/passwd
+    "grep -rn '/var/lib/canary/' .",
+    "grep -e '/home/' -e '/root/' .",
+    "grep --regexp='/home/' .",
+    "grep -rn --include='*.php' --exclude-dir=/home '/bower_components/' .",
+    "grep -rn -- '/home/' .",
+    "grep -rn '/home/' . > /tmp/grep-out.txt",
+    "grep -rn '/home/' . | sort",
+    "echo x | grep -rn '/home/' .",
+    // rg
+    "rg -n '/var/lib/canary/' .",
+    "rg -t js '/home/' src",
+    "rg --files -g '*.ts' environment",
+    "rg --files .",
+    "rg -e /home -g '!node_modules' .",
+    "rg -A 3 -B 3 '/home/' .",
+    // ag
+    "ag '/home/' src",
+    "ag -l '/home/' .",
+    // sed
+    "sed -n '/^HOME/p' .env",
+    "sed '/home/d' environment/Dockerfile",
+    "sed 's#/home/x#/home/y#' environment/Dockerfile",
+    "sed -E '/home|x/d' .env",
+    "sed -i.bak 's//home//g' environment/Dockerfile",
+    // awk
+    "awk '/home/' .env", // 此前被拦：模式 /home/ 被当成绝对路径
+    "awk -F: '/home/' .env",
+    "awk -F/ '/home/ {print $1}' .env",
+    "awk -v marker=/home/x 'BEGIN { print marker }'",
+    "awk --source=/home/x .env", // --source 是程序文本（gawk），不是文件
+    "awk -v 'x=/home' '{print}' .env",
+  ]) {
+    allowed(bash("builder", cmd), cmd);
+  }
+});
+
+test("规则3 bash：grep / rg / sed / awk 文件名位置的参数照旧检查（绝对路径、../、重定向、cd）", () => {
+  for (const cmd of [
+    "grep -rn 'pattern' /etc/passwd",
+    "grep -rn 'pattern' /home/",
+    "grep -rn '/home/' /etc/passwd", // 模式放行，文件名位置仍拦
+    "grep -f /etc/passwd .", // -f 的值是要读的文件
+    "grep --exclude-from=/etc/hosts -rn x .",
+    "grep -e /home/x /etc/passwd", // 给了 -e 之后第一个非选项参数就是文件
+    "grep -rn -- '/home/' /etc/passwd",
+    "rg -n x /home/user",
+    "rg -f /etc/passwd .",
+    "rg --files /etc", // --files 之后没有模式，第一个非选项参数就是路径
+    "ag -p /etc/ignore x .",
+    "sed -n '1p' /etc/passwd",
+    "sed 's/x/y/' /etc/hosts",
+    "sed -f /etc/sedscript .",
+    "sed --file=/etc/sedscript .",
+    "awk '{print}' /etc/passwd",
+    "awk -f /etc/awkprog .",
+    "awk --file=/etc/awkprog .",
+    "grep -rn 'pattern' /etc/passwd > /tmp/out", // 重定向到 /tmp 放行，但文件名位置仍拦
+    "grep -rn 'pattern' . > /etc/out", // 重定向目标越界
+    `grep -rn '/home/' . > ${OUTSIDE_ABS}/x`,
+    "cd /etc && grep -rn 'x' .",
+    "grep -rn 'pattern' ../other-task",
+    "echo x | grep -rn 'pattern' /etc/passwd",
+    "grep -rn 'pattern' /etc/passwd && echo done",
+  ]) {
+    blocked(bash("builder", cmd), cmd, /路径越界/);
+  }
+  // 规则 1（会话目录）与规则 2（builder 盲建）对文件名位置照旧生效
+  blocked(bash("generator", "grep -rn 'plan' .factory/agents"), "grep 文件名位置是会话目录", /会话目录/);
+  blocked(bash("generator", "grep -rn plan .factory/agents/judger/plan.json"), "grep 文件名位置是会话目录文件", /会话目录/);
+  blocked(bash("builder", "grep -rn x tests/check.py"), "grep 文件名位置是 tests/", /盲建/);
+  blocked(bash("builder", "grep -rn x solution/reference_exploit.py"), "grep 文件名位置是 solution/", /盲建/);
+});
+
+test("extractPathCandidates：文本处理命令只登记文件名位置与 file 类型的选项值", () => {
+  const home = path.resolve("test/fixtures/home");
+  const raws = (cmd: string) => extractPathCandidates(cmd, TASK, { homeDir: home }).filter((c) => c.source === "arg").map((c) => c.raw);
+  assert.deepEqual(raws("grep -rn '/home/' environment/target-app/src"), ["environment/target-app/src"]);
+  assert.deepEqual(raws("grep -rn '/home/' ."), ["."]);
+  assert.deepEqual(raws("grep -e '/home/' -e '/root/' ."), ["."], "两个 -e 的值都是模式");
+  assert.deepEqual(raws("grep --regexp=/home ."), ["."]);
+  assert.deepEqual(raws("grep -rn --include='*.php' '/x/' ."), ["."], "--include 的值是 glob 文本");
+  assert.deepEqual(raws("grep -f /etc/passwd ."), ["/etc/passwd", "."], "-f 的值是文件");
+  assert.deepEqual(raws("grep --exclude-from=/etc/hosts -rn x ."), ["/etc/hosts", "."], "--exclude-from 只是值是文件，不是模式来源：x 仍是模式");
+  assert.deepEqual(raws("grep -f /etc/patterns x ."), ["/etc/patterns", "x", "."], "-f 是模式来源：之后的第一个非选项参数是文件");
+  assert.deepEqual(raws("grep -e /home /etc/passwd"), ["/etc/passwd"], "给了 -e 后第一个非选项参数是文件");
+  assert.deepEqual(raws("grep -rn -- '/home/' /etc/passwd"), ["/etc/passwd"]);
+  assert.deepEqual(raws("grep -rn -- -foo file.txt"), ["file.txt"], "-- 之后第一个非选项参数仍是模式");
+  assert.deepEqual(raws("rg --files /etc"), ["/etc"], "rg --files 没有模式");
+  assert.deepEqual(raws("rg -t js '/home/' src"), ["src"]);
+  assert.deepEqual(raws("sed -n '/^HOME/p' .env"), [".env"]);
+  assert.deepEqual(raws("sed -f /etc/sedscript ."), ["/etc/sedscript", "."]);
+  assert.deepEqual(raws("awk '/home/' .env"), [".env"]);
+  assert.deepEqual(raws("awk -v marker=/home/x '{print}' .env"), [".env"], "-v 的值是文本");
+  assert.deepEqual(raws("awk -f /etc/awkprog ."), ["/etc/awkprog", "."]);
+  assert.deepEqual(raws("awk --source=/home/x .env"), [".env"], "--source 是程序文本");
+  assert.deepEqual(raws("ag -p /etc/ignore x ."), ["/etc/ignore", "."]);
+  // 重定向目标照旧登记（来源 redirect）
+  const redirect = extractPathCandidates("grep -rn '/home/' . > /tmp/out.txt", TASK, { homeDir: home }).find((c) => c.source === "redirect");
+  assert.equal(redirect?.raw, "/tmp/out.txt");
+  // 非 text 处理命令不受影响：cat 的所有参数都是路径
+  assert.deepEqual(raws("cat /home/x"), ["/home/x"]);
+});

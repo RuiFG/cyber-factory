@@ -48,6 +48,7 @@ python -m gates.check_design --task <dir>
 | `skip_reason` | `exit_code=2` 时的原因（Docker 不可用、环境未启动、schema 文件缺失、缺少外部输入……） |
 | `checks[].status` | `pass` / `fail` / `unknown` / `skip`。`fail` → 门禁 1；否则有 `unknown` → 2；`skip` 不影响 |
 | `checks[].owner` / `checks[].target` | 责任 agent 与需要修改的路径，`owner_hint` 取第一个 fail（否则第一个 unknown）的 `target` |
+| `failed_owners` | 全部 fail / unknown 子项各自的 `{name, owner, target, detail, status}`（通过时为空数组）。编排器据此把各 owner 各自负责的失败项**分别**反馈给对应的 agent（优先用子项的 `owner`，没有时才按 `target` 路径解析），`owner_hint` 仍保留给只读单一去向的旧读取方 |
 | `mode` / `contract` | `work` / `package`；`new`（Cyber-Factory 契约）/ `legacy`（现有 48 题的原契约） |
 | `host` | `check_host_prereq` 探测到的宿主事实与 `prereqs`（可直接映射到 manifest 的 `cyber_factory.tasks[].host_prereqs`） |
 | `summary` / `duration_sec` / `timestamp` | 诊断信息 |

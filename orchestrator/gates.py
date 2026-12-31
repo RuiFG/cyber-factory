@@ -27,6 +27,8 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
 
+from gates.common import failed_owners_from_checks
+
 from .config import Config
 from .models import GATE_STAGE, GateOutcome
 
@@ -189,6 +191,7 @@ def write_result(
         "ok": exit_code == EXIT_PASS,
         "checks": checks if checks is not None else ([{"name": gate, "ok": exit_code == EXIT_PASS, "detail": detail}] if exit_code != EXIT_PASS else []),
         "owner_hint": owner_hint,
+        "failed_owners": failed_owners_from_checks(checks if checks is not None else ([{"name": gate, "ok": exit_code == EXIT_PASS, "detail": detail}] if exit_code != EXIT_PASS else [])),
         "raw_log": log_name if raw_log is not None else None,
         "written_by": "orchestrator.fake",
         "timestamp": ts,
@@ -392,12 +395,17 @@ class FakeGateRunner:
         details: dict[str, str] | None = None,
         write_results: bool = True,
         logs_dir: Path | None = None,
+        checks: dict[str, list[dict[str, Any]]] | None = None,
     ):
         self.script: dict[str, GateScript] = dict(script or {})
         self.owner_hints = dict(owner_hints or {})
         self.details = dict(details or {})
         self.write_results = write_results
         self.logs_dir = Path(logs_dir) if logs_dir else None
+        #: 按门禁显式给出的子项列表（每个子项 ``name`` / ``ok`` / ``detail``，可选 ``owner`` / ``target``），或返回该列表的
+        #: ``callable(task_dir, gate)``（用于"首次失败、重跑通过"）：模拟"一个门禁里多个子项分属不同 owner"的真实结果，
+        #: 退出码由子项推导（任一未通过即 exit 1）
+        self.checks: dict[str, list[dict[str, Any]] | Callable[[Path, str], list[dict[str, Any]]]] = {g: v for g, v in (checks or {}).items()}
         self.calls: list[tuple[Path, str]] = []
         self._queue: dict[str, list[int]] = {}
 
@@ -417,34 +425,45 @@ class FakeGateRunner:
     async def run(self, task_dir: Path, gate: str) -> GateOutcome:
         task_dir = Path(task_dir)
         self.calls.append((task_dir, gate))
-        queue = self._queue.get(gate)
-        if queue:
-            exit_code = queue.pop(0)
+        explicit_checks = self.checks.get(gate)
+        if callable(explicit_checks):
+            explicit_checks = explicit_checks(task_dir, gate)
+        if explicit_checks is not None:
+            exit_code = EXIT_PASS if all(c.get("ok") for c in explicit_checks) else EXIT_FAIL
         else:
-            spec = self.script.get(gate)
-            if callable(spec):
-                exit_code = int(spec(task_dir, gate))
-            elif spec is None:
-                exit_code = EXIT_PASS
+            queue = self._queue.get(gate)
+            if queue:
+                exit_code = queue.pop(0)
             else:
-                exit_code = int(spec)
+                spec = self.script.get(gate)
+                if callable(spec):
+                    exit_code = int(spec(task_dir, gate))
+                elif spec is None:
+                    exit_code = EXIT_PASS
+                else:
+                    exit_code = int(spec)
         result_path: Path | None = None
         result: dict[str, Any] | None = None
         if self.write_results:
             # 整包检查的结果写到 logs/<batch>/gates/，不得进入交付包
             result_dir = package_gates_dir(task_dir, self.logs_dir) if gate == "check_package_ready" else None
-            result_path = write_result(
-                task_dir,
-                gate,
-                exit_code,
-                result_dir=result_dir,
-                checks=[
+            check_list = (
+                list(explicit_checks)
+                if explicit_checks is not None
+                else [
                     {
                         "name": f"{gate}_check",
                         "ok": exit_code == EXIT_PASS,
                         "detail": self.details.get(gate, "") if exit_code != EXIT_PASS else "",
                     }
-                ],
+                ]
+            )
+            result_path = write_result(
+                task_dir,
+                gate,
+                exit_code,
+                result_dir=result_dir,
+                checks=check_list,
                 owner_hint=self.owner_hints.get(gate),
                 detail=self.details.get(gate, ""),
             )
