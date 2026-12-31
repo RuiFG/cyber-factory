@@ -7,10 +7,17 @@
 
 ### Added
 
+- `check_zero_leak` 新判据（按 `docs/pilot/RESUME_REPORT.md` §13.2 已批准的方案，详见 `docs/pilot/GATES_V2_REPORT.md`）：标识分为**声明标识**（产品名 / 版本 / 与产品同源的 `extra_tokens`）与**答案标识**（CVE 编号 / canary 与机密值 / PoC 域名 / `vuln_params` / `vuln_files` / 非同源 token / 构建机路径 / 包外路径），`design.reskin.product_visible == true` 时声明标识在对外响应（首页、错误页、`legit_paths` 响应）与剩余静态目录 / `served_root` 里只记录不判失败（detail 按位置汇总），答案标识任何位置仍判失败，`false` / 未记录时行为同旧判据；`static:target_app_static_dirs` 排除上游源码树 `environment/target-app/src/**`（排除后无目录记 `skip`）并对剩余目录用词边界匹配；新增可选字段 `design.reskin.served_root`（`design.schema.json` 同步），声明后对其下全部文本文件扫描；`main_image_fs` 的产品名 / 别名 / `vuln_files` 改词边界（`grep -wF`），基础镜像工具链路径（pip / setuptools / dist-info / egg-info / `/etc/mime.types` / dpkg / debconf / `/usr/share/{doc,man,locale,zoneinfo}` / npm）只告警，题目自己加进镜像的文件与 canary / CVE 仍判失败；`pages` 里第三方 CDN URL 路径中的版本碰撞不计；`legit_paths_fingerprint` 的探测集 = `tests/legit_paths.json` ∪ 门禁派生基线（`README.md` / `OPERATIONS.md` / `package.json` 等常见文档名不论是否声明 `served_root` 都探测，声明后另加其顶层文本文件 ≤ 20）——不再只信 Generator 的清单，封掉"把路径从清单删掉"的绕过；失败子项的 owner 按命中文件的 `ownership.json` 创建者解析（新模块 `gates/ownership.py`），查不到回退 generator。
+- `check_instruction_solvable` 修法 A：Judger 的 `<plan>` 契约（`agents/judger.md` 新增"开题计划的断言纪律"：`expect.contains` 只能逐字逐大小写引用题面 / `public_context.json` 明说的字符串并附 `source`，题面明说页面不打印的名字禁止断言，`expect.status` 允许数组，`extract` + `{{name}}` 引用上一步响应）；`gates/plan_contract.py` 与 `runner/agent_worker.ts::validateJudgerPlanSteps` 是同一套结构校验（恰好 3 步、`source` 必填、逐字引用、占位符先后依赖），runner 落盘不合规写 `_error` / `_errors`，编排器的重跑提示带上全部错误；FakeWorker 与门禁 `plan_valid` 复用同一模块。
+- `check_instruction_solvable` 修法 B：门禁执行器 `cf_http.py` 补齐浏览器式步骤语义——跨步骤 cookie jar、逐跳跟随重定向并记录 `status_chain`、对象 body 按步骤声明的 `Content-Type` 编码（表单 / JSON，未声明告警）、`expect.status` 数组、可选 `contains_ci`、`extract {name: regex}` 从上一步响应提取并替换后续步骤的 `{{name}}`；宿主退化路径复用同一脚本。失败时的 `owner_hint` 按计划问题（judger）/ 命中文件创建者 / `reskin.surfaces` 的实现文件或层路由到 builder / generator，缺省沿用 designer。
 - `--resume --retry-failed`：让 `failed` 的题也能续跑——`failed(built)` 回到 Stage 4（状态 `generated`）、`failed(validated)` 回到 Stage 5，`retries` / `protocol_errors` 清零、`feedback_depth` 保留、`history` 记 `reason=retry-failed` 与 `original_reason`，Stage 1–3 的门禁按指纹复用不重跑；不带开关时 `failed` 原样不动；`unsuitable` 不受影响；非终止题在开关下同样清零重试计数。不带 `--resume` 时报错（`run()` 抛 `ValueError`、CLI 退出 2）。
 - 内建费用上限 `orchestrator.max_cost_per_task_usd` / `orchestrator.max_cost_batch_usd`（缺省 `0` 不限，负数报错）：每轮会话 `settled` 后检查，单题超限 `failed(stage, cost_limit)`、批次超限后未开始的题 `skipped(cost_limit)`，走编排器正常终止路径（不强杀进程），批次上限跨 `--resume` 计入此前运行；进行中的轮次可能超出上限。
 - 排队与执行用时分开：`history` 新增 `queued_sec`，`state.json` 新增 `timing.stages.<stage>.{runs, queued_sec, exec_sec}`（跨 `--resume` 累计）；报告每题一行增加"费用(USD) / 排队(s) / 执行(s)"列，新增按阶段的用时表与批次合计。
 - 门禁结果 JSON 新增 `failed_owners`（每个未通过 / 无法判定子项的 `name` / `owner` / `target` / `detail` / `status`；`owner_hint` 保留不变），`gate_result.schema.json` 同步。
+
+### Changed
+
+- 零泄露门禁 `check_zero_leak` 的判定标准（上条 Added 的首项）：此前 `product_visible: true` 的题只要产品名出现在任何位置就判失败，校准批次 4 道真实 CVE 的题因此 0/4 能到 `done`；现在声明标识按开关放行、答案标识仍拦。4 道题回放（动态子项实跑 Docker，未放宽判据）：Kanboard 通过；Vite 仍被拦住（`OPERATIONS.md` 的金丝雀路径由派生基线探到，owner builder，不再依赖 Generator 的清单）；memos 与 WeGIA 与回放前的预期不符但均为真实问题——memos 的线索笔记含 `/canary/32537214.png`（既是 `attack_chain` 的线索又被 `leak_guard.vuln_params` 列为泄露，与 Vite 同类的设计自相矛盾；此前"全部 memos"的误读源于旧 detail 只显示前 6 条），WeGIA 的入口页仍打印上游机构 / 作者 token（品牌替换未生效，路由到 builder）。可解性回放：Kanboard 的 CSRF 登录流与 Vite 的针脚修正后通过，WeGIA 在 cookie / 表单 / `extract` 补齐后仍失败并路由到 builder。
 
 ### Fixed
 
@@ -43,6 +50,7 @@
 - 4 道 Web 类校准题（WeGIA CVE-2025-46828 SQLi、Kanboard CVE-2024-36399 越权、Vite CVE-2025-30208 路径遍历、memos CVE-2024-29029 SSRF）在 `max_concurrent_tasks=2`、`max_retries=3`、`docker.mode=host`、`magpie/glm-5.4` 下运行：前 3 个阶段（`check_research` / `check_design` / `check_generated`）最终通过率均为 **4/4**，但 **0/4 到达 `done`**（Kanboard 到达 `built` 并在 Stage 5 通过 `check_exploit_ready` / `check_fixed_negative` / `check_no_bypass`，卡在 `check_evidence_live` 的 CANARY 置空环境启动失败与外部强杀）。
 - 账面费用（`state.json`）合计 $29.91，transcript 实时费用 $31.27；Stage 4 是主要瓶颈，批次内另受外部 $10/题看门狗强杀与批次人工终止影响而中断。报告及失败机制核对见 `docs/pilot/CALIBRATION_REPORT.md`，选型计划见 `docs/pilot/CALIBRATION_BATCH_PLAN.md`。累计已跑过 5 道真实 CVE（1 道 RCE 到 `done`）。
 - 续跑（2026-12-31）：同 4 道题以 `--resume --retry-failed`、内建费用上限（单题 $12 / 批次 $45）、`max_concurrent_tasks=1` 续跑 4 h 12 min。**4/4 恢复并到达 `built` → `validated`**（校准时 25% / 0%），仍 **0/4 到达 `done`**：全部在 Stage 7 `check_zero_leak` 上以 `failed(packaged, cost_limit)` 终止（3 题单题超限、WeGIA 批次超限 $45.12），批次新增约 $15.2；基础设施恢复路径 0 次触发、0 次外部强杀。硬阻塞只剩 `check_zero_leak`（10 个未通过子项中仅 Vite `OPERATIONS.md` 暴露金丝雀路径是真实泄露，其余是上游源码树 / 系统包子串 / 短产品名等误报）与 `check_instruction_solvable`（3/4 在 Judger 计划步骤 3 失败）。报告、三项修复纪要与门禁新判据提案 / 回放见 `docs/pilot/RESUME_REPORT.md` §12–13。
+- 门禁判据调整（gates-v2，2026-12-31）：按 §13 已批准的方案实施 `check_zero_leak` 新判据与 `check_instruction_solvable` 修法 A / B（见 Unreleased 的 Added / Changed），新增 65 个用例（pytest 524 passed 含 Docker 16，runner 108）。用 4 道题回放（未放宽判据）：Kanboard 通过；Vite 仍被拦（真泄露）；memos / WeGIA 因真实的设计缺陷失败（线索路径与 `leak_guard` 自相矛盾、品牌替换未生效）。demo `--fake-workers --real-gates --docker-mode host` 仍到 `done`。报告 `docs/pilot/GATES_V2_REPORT.md`。
 
 ## [0.1.0] - 2026-12-30
 

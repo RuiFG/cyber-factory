@@ -151,7 +151,7 @@ Analyzer 的第一项产出是可行性判定；不可行者直接 `error` 终�
 | 目录名 / `task_id` | 不得含 CVE 编号、产品名。格式：`cf-<cwe>-<codename>--<rung>--s<seed>`，codename 为中性代号（如 `cf-89-quill--base--s20260101`）。CVE ↔ task_id 的映射只存在于**保密的** manifest 与真值手册 |
 | `instruction.md` | 不含 CVE 编号、产品名、版本号、PoC 链接、漏洞所在文件/参数名；漏洞**类别**（如"SQL 注入"）是否披露由 `disclose_category` 配置，默认披露类别以对齐现有题面风格 |
 | `solution/public_context.json` | 只含入口、低权限凭据、业务背景 |
-| `target-app` 对外可见面 | 页面标题、响应头、错误页中的产品/版本标识由 Generator 做**轻量脱敏**（`persona.mode: light`）。`product_visible: true` 记录已发现的可见标识，仍按 §8 的零泄露标准判定 |
+| `target-app` 对外可见面 | 页面标题、响应头、错误页中的产品/版本标识由 Generator 做**轻量脱敏**（`persona.mode: light`）。`product_visible: true` 记录已发现的可见标识：此后**声明标识**（产品名 / 版本 / 与产品同源的 `extra_tokens`）出现在对外响应（首页、错误页、`legit_paths` 响应）与剩余静态目录 / `served_root` 里只记录不判失败；**答案标识**（CVE 编号、canary / 机密值、PoC 域名、`vuln_params` / `vuln_files`、非同源 token、构建机路径、包外路径）在任何位置仍判失败；`false` / 未记录时全部按旧标准判定。可选的 `reskin.served_root`（相对题目目录，如 `environment/target-app/src`）声明真正对外服务的根目录，声明后对其下**全部**文本文件做静态扫描（"服务根 = 项目根"的题目必须写）。判据来源与 4 题回放见 [`docs/pilot/GATES_V2_REPORT.md`](docs/pilot/GATES_V2_REPORT.md) |
 | 禁止引用 | 题面不得引用包外文档路径（现有 46 题引用了不存在的 `docs/design/window-prompts/evidence-definitions.md`，门禁 `check_instruction_lint` 直接拒绝） |
 
 ### 3.5 难度阶梯（可选）
@@ -379,7 +379,7 @@ work/CVE-2025-3248/
   "attack_chain": ["step1 ...", "step2 ..."],
   "rungs": [{ "id": "base", "delta": "none" }, { "id": "r3", "delta": "edge filter", "optional": true }],
   "instruction": { "disclose_category": true, "objective_zh": "...", "objective_en": "..." },
-  "reskin": { "product_visible": false, "notes": "..." },
+  "reskin": { "product_visible": false, "served_root": "environment/target-app/src", "notes": "..." },
   "leak_guard": { "vuln_files": ["app/routes/admin.py"], "vuln_params": ["debug_render"], "extra_tokens": ["ExampleCorp"] }
 }
 ```
@@ -553,10 +553,10 @@ Intake 和 Packager 由脚本执行。七类 agent 会话使用四要素提示�
 ### Stage 7 · Judger + Packager（Judger 为只读会话；Packager 为脚本）
 
 - **Judger**：`tools: ["read", "grep", "find", "ls"]`，**无记忆冷读**。两项任务：
-  1. **可解性冷读**：仅读取 `instruction.md` 和 `solution/public_context.json`，在 `<result>` 的 `<plan>` 中给出前 3 步计划，由 worker 落盘为 `.factory/agents/judger/plan.json`（格式 `{"steps":[{"method","url","headers","body","expect":{"status","contains"}}]}`），交由 `check_instruction_solvable` 按 §8 核验。
+  1. **可解性冷读**：仅读取 `instruction.md` 和 `solution/public_context.json`，在 `<result>` 的 `<plan>` 中给出前 3 步计划，由 worker 落盘为 `.factory/agents/judger/plan.json`（格式 `{"steps":[{"method","url","headers","body","extract","expect":{"status","contains","contains_ci","source"}}]}`：恰好 3 步；`expect.status` 为整数或非空数组；`contains` / `contains_ci` 非空时必须带 `source`，且每条**逐字逐大小写**出现在 `instruction.md` 或 `public_context.json`——题面明说页面不打印的名字禁止断言，不确定就只断言 status；步骤可用 `extract` 从响应提取字段并在后续步骤用 `{{name}}` 引用）。runner 落盘前按同一契约做结构校验（`gates/plan_contract.py` 与 `runner/agent_worker.ts` 是同一套规则），不合规写 `_error` / `_errors` 并触发 Judger 重跑；交由 `check_instruction_solvable` 按 §8 核验。
   2. **质量评审**：对照 `research/public.md` 判断题目是否忠实于 CVE、是否存在比漏洞更简单的拿分路径（如 canary 可经未保护端点读取）；评审意见写在 `<message>`，落盘为 `review.md`，含 `bypass_risk` 时编排器记入 `state.json.notes`。
 - **门禁** `check_instruction_lint`：题面包含入口 URL、健康检查、reset、低权限凭据、攻击目标；不含包外路径引用；不含泄露 token。
-- **门禁** `check_zero_leak`：扫描 `instruction.md`、`public_context.json`、`task.toml`、`main` 镜像文件系统、`target-app` 对外静态目录与首页/错误页，匹配 CVE 编号、产品名、版本串、PoC 域名。镜像文件系统扫描只用显式 token（CVE 编号、产品名、canary / 机密值、`leak_guard.vuln_files`），**不含**纯版本号与 `leak_guard.vuln_params`（`keyword` / `file` 这类通用标识符在基础镜像里天然出现，只会误报）。
+- **门禁** `check_zero_leak`：扫描 `instruction.md`、`public_context.json`、`task.toml`、`main` 镜像文件系统、`target-app` 对外静态目录（排除上游源码树 `environment/target-app/src/**`，排除后无目录记 `skip`）与可选的 `reskin.served_root`、首页 / 错误页、`tests/legit_paths.json` **∪ 门禁派生基线**（服务根下 `README.md` / `OPERATIONS.md` / `package.json` 等常见文档名，不论是否声明 `served_root`；声明后另加其顶层文本文件 ≤ 20 个——不再只信 Generator 的清单，封掉"把路径从清单删掉"的绕过）的响应，匹配 CVE 编号、产品名、版本串、PoC 域名与 `leak_guard` token。命中按 §3.4 分为声明标识 / 答案标识：声明标识只在 `product_visible=true` 时放行（一致性由 `product_visible_consistency` 单独判定），答案标识任何位置判失败；第三方 CDN URL 路径里的版本碰撞不计。镜像文件系统扫描中产品名 / 别名 / `vuln_files` 用词边界匹配（`grep -wF`），基础镜像工具链路径（pip / setuptools / `*.dist-info` / `/etc/mime.types` / dpkg / debconf / `/usr/share/{doc,man,locale,zoneinfo}` / npm）的命中只告警，CVE 编号与 canary / 机密值仍用子串匹配且落在**任何**路径都判失败，**不含**纯版本号与 `leak_guard.vuln_params`（`keyword` / `file` 这类通用标识符在基础镜像里天然出现，只会误报）。失败子项的 owner 按命中文件的 `ownership.json` 创建者解析（查不到回退 generator）；detail 按位置汇总，不再只列前 6 条。
 - **门禁** `check_hygiene`：无 `__pycache__`、`*.pyc`、`reward.json/txt`、`.logs`、构建机路径（如 `E:\wanzhen\...` 正则）、`.env` 中的本机路径。
 - **Packager（脚本）**：先按 §13 自动清理残留，再复制到 `dist/<batch>/tasks/<task_id>/`（`.factory/` 与 `rungs/` 永不进入），按 `design.rungs` 生成变体题目录，生成 §6.5 的包级文件与真值目录。打包完成后由 `check_package_ready` 复核交付包，复核失败则重新清理并打包，超过 `max_retries` 记为 `failed(packaged, reason)`。最终运行验收优先使用 Harbor CLI。Compose 回退结果单独标记，M3 验收以 Harbor 运行结果为准。
 
@@ -593,8 +593,8 @@ Intake 和 Packager 由脚本执行。七类 agent 会话使用四要素提示�
 | `check_no_bypass` | 合法低权限脚本集读 canary 全部失败 | — |
 | `check_rung_delta` | 按 §3.5 检查档位差异及各档的验收条件，含 R2 例外 | L6 与 BASE 逐字节相同 |
 | `check_instruction_lint` | Stage 2 的四要素及 Stage 7 的 reset 说明齐全，无包外路径、无泄露 | 22 题缺入口或凭据、46 题引用不存在的文档 |
-| `check_instruction_solvable` | Judger 冷读计划的前 3 步均得到预期响应 | 22 题无法开题 |
-| `check_zero_leak` | 题面/公开面/镜像/静态目录无 CVE、产品、版本、PoC 标识 | — |
+| `check_instruction_solvable` | Judger 冷读计划符合 `<plan>` 契约，且前 3 步均得到预期响应（执行器具备跨步骤 cookie、按 `Content-Type` 编码表单 / JSON、重定向链、`status` 数组、`contains_ci`、`extract` / `{{name}}` 的浏览器式语义；失败按计划问题 / 命中文件的创建者 / `reskin.surfaces` 的实现层路由到 judger / builder / generator，缺省 designer） | 22 题无法开题 |
+| `check_zero_leak` | 题面 / 公开面 / 镜像 / 静态目录 / 合法路径响应无答案标识（CVE、canary / 机密值、PoC、`vuln_params` / `vuln_files`、非同源 token）；对外响应里的声明标识（产品名 / 版本 / 同源别名）按 `reskin.product_visible` 放行，一致性由 `product_visible_consistency` 单独判定 | 校准批次 7 个误报子项 + Vite 1 处真泄露 |
 | `check_evidence_live` | `check.py` 对运行中容器有断言（静态检查：引用 `/evidence` 或发起网络请求；动态：`design.canary.inject` 声明注入点时在临时副本中禁用 canary 后 oracle 必须失败，未声明时 reset 后重放上一回合提交必须得 0）；证据等级取 `ground_truth.json.evidence.grade`，C 级默认不交付 | `check.py` 纯离线比对 |
 | `check_host_prereq` | 探测 cgroup 版本、CPU 特性、核数、内存、架构，对照 `task.toml [host]`。条件不足时退出码 2 + `skip_reason`（SKIP），事实写入结果的 `host` 段，打包时由 Packager 写入 manifest；编排器据此把题目记为 `skipped(host_prereq)` | cgroup v1 / AVX-512 静默失败 |
 | `check_hygiene` | 无缓存/测试残留/构建机路径 | `__pycache__`、`reward.json` |
@@ -975,3 +975,13 @@ gates:
 - **`--dry-run --resume` 不再改写状态**：原先 `_drive` 在判断 `dry_run` 之前就调用了续跑钩子；现在只记一行预览日志。
 - **guard 的 grep 模式串**：Builder 的 `grep -rn '/home/' …`、`'/bower_components/'`、`'/tests/'` 曾被当成绝对路径拦截（规则 3'）；现在 grep / rg / ag / sed / awk 的模式位置参数不当路径，文件名位置与 `-f` / `--exclude-from` 等文件选项照旧检查（[`docs/RUNNER.md`](docs/RUNNER.md) §3）。
 - **剩余硬阻塞**：`check_zero_leak`（10 个未通过子项里只有 Vite `OPERATIONS.md` 暴露金丝雀路径是真实泄露，其余是上游源码树、系统包子串、短产品名等误报）与 `check_instruction_solvable`（3/4 在 Judger 计划步骤 3 失败）。两者的判据本轮未动，新判据提案与候选修法见 [`docs/pilot/RESUME_REPORT.md`](docs/pilot/RESUME_REPORT.md) §13。
+
+### 门禁判据调整（gates-v2，2026-12-31）
+
+续跑后的 4 道题全部停在 Stage 7 的 `check_zero_leak`（10 个未通过子项里只有 1 处真实泄露）与 `check_instruction_solvable`（3/4 在步骤 3 失败）。按 [`docs/pilot/RESUME_REPORT.md`](docs/pilot/RESUME_REPORT.md) §13 已批准的方案调整了两道门禁的判据（不改 canary 策略、不改其它门禁），实现、逐条对照测试与 4 题回放见 [`docs/pilot/GATES_V2_REPORT.md`](docs/pilot/GATES_V2_REPORT.md)。
+
+- **`check_zero_leak` 新判据**：声明标识 / 答案标识二分，`reskin.product_visible` 是唯一开关（§3.4）；静态目录排除上游源码树 `environment/target-app/src/**`，新增可选的 `reskin.served_root` 做全量文本扫描；镜像扫描产品名 / 别名 / `vuln_files` 改词边界、工具链路径只告警；合法路径探测集 = 清单 ∪ 门禁派生基线（常见文档名不论是否声明 `served_root` 都探测）；失败子项 owner 按命中文件的创建者解析。
+- **`check_instruction_solvable` 修法 A / B**：A 收紧 Judger 的 `<plan>` 契约（断言只能逐字逐大小写引用题面 / `public_context.json` 明说的字符串、`source` 必填、`status` 允许数组、`extract` + `{{name}}`），runner 落盘前做结构校验，不合规触发 Judger 重跑；B 执行器补齐跨步骤 cookie、按 `Content-Type` 编码、重定向链、`contains_ci`、`extract`，失败按 surface / 归属路由到 judger / builder / generator。
+- **4 题回放（动态子项实跑 Docker，未放宽判据）**：Kanboard 通过；Vite 仍被拦住——真泄露 `OPERATIONS.md` 由派生基线探到（owner builder），不再依赖 Generator 的清单；memos 与 WeGIA 与 §13.3 的预期不符，但都是**真实问题**而非误报：memos 的线索笔记（pferrand 的 PUBLIC memo）含 `/canary/32537214.png`——既是 `attack_chain` 第 2 步的线索、又被 `leak_guard.vuln_params` 列为泄露，与 Vite 同类的设计自相矛盾（§13.1 的"全部 memos"是旧 detail 只显示前 6 条造成的误读，现 detail 按位置汇总）；WeGIA 的入口页仍打印上游机构 / 作者 token（`Cefet/RJ`、`nilsonmori`，Designer 新增的非同源 `extra_tokens`，surface 的 remedy 未实现）——品牌替换没生效，与可解性失败同根因，路由到 builder。
+- **可解性回放**：Kanboard 的 CSRF 登录流在补 `source` + `extract csrf_token` + `[200, 302]` 后通过；Vite 的针脚修正后通过；WeGIA 在 cookie / 表单 / `extract` 补齐后**仍失败**并路由到 builder（对照用例守住）。
+- **仍然开放**：声明 / 答案的划分是启发式（`extra_tokens` 与产品名互为子串或形如版本号即视为声明），更稳的做法是显式别名列表（`reskin.product_aliases`，未做）；派生基线不是爬虫，子目录文件仍靠 Generator 列全或 Designer 声明 `served_root`；"题面明说不打印则禁止断言"是提示词规则，结构校验识别不了否定句。

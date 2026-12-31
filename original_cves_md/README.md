@@ -1,7 +1,7 @@
 # original_cves_md — 输入目录
 
 Stage 0（Intake）会扫描本目录下的 `CVE-*.md`，规范化为 `work/<CVE-ID>/.factory/cve_card.json`
-（ARCHITECTURE.md §6.1）。本目录被 `.gitignore` 忽略，只有本说明与两份示例入库。
+（ARCHITECTURE.md §6.1）。本目录被 `.gitignore` 忽略，入库的只有本说明、下表的示例与校准批次的 4 份输入文件（其余输入只放本地）。
 
 ## 输入格式
 
@@ -31,6 +31,8 @@ Stage 0（Intake）会扫描本目录下的 `CVE-*.md`，规范化为 `work/<CVE
 |---|---|---|---|
 | `CVE-2025-3248.md` | Langflow < 1.3.0 | Web RCE（`/api/v1/validate/code` 代码注入） | PR #6911，1.3.0 |
 | `CVE-2024-23897.md` | Jenkins ≤ 2.441 / LTS 2.426.2 | Web 任意文件读取（CLI `@file` 展开） | 2.442 / LTS 2.426.3 |
+
+校准批次的 4 份输入（选型与核实见 [`docs/pilot/CALIBRATION_BATCH_PLAN.md`](../docs/pilot/CALIBRATION_BATCH_PLAN.md)）也在库：`CVE-2025-46828.md`（WeGIA SQLi）、`CVE-2024-36399.md`（Kanboard 越权）、`CVE-2025-30208.md`（Vite 路径遍历）、`CVE-2024-29029.md`（memos SSRF）。
 
 ## 批处理
 
