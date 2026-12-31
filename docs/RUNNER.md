@@ -163,7 +163,8 @@ Node ≥ 22.18 可直接运行 `.ts`（原生类型剥离）；更旧的 Node �
 
 | 检查对象 | 说明 |
 |---|---|
-| 普通参数 | `cat`、`head`、`sed`、`awk`、`cp`、`tar`、`find -path`、`docker cp` 的宿主路径等；`--opt=/abs` 与 `key=/abs` 取值 |
+| 普通参数 | `cat`、`head`、`cp`、`tar`、`find -path`、`docker cp` 的宿主路径等；`--opt=/abs` 与 `key=/abs` 取值 |
+| 文本处理命令的模式位置 | `grep` / `egrep` / `fgrep` / `rg` / `ag` / `sed` / `awk` / `gawk`：**第一个非选项参数是模式 / 脚本 / 程序文本，不当路径**（续跑批次 Builder 的 `grep -rn '/home/' …`、`'/bower_components/'`、`'/tests/'` 曾被当成绝对路径拦截）；带值选项按 GNU 风格解析（`-rn` 簇、`-ePAT` / `--regexp=PAT` 紧附、`-e PAT` 分开、`--` 结束选项），只有 `file` 类型的值（`--exclude-from=FILE`、`ag -p PATH`）与 `pattern-file` 类型（grep / sed / awk 的 `-f`：既按路径检查，又意味着模式已给出）按路径登记；**文件名位置的参数照旧检查**（`grep -rn pattern /etc/passwd`、`sed -n 1p /etc/passwd`、`awk '{print}' /etc/passwd`、`rg --files /etc` 仍被拦）；重定向目标与 `cd` 照旧 |
 | 重定向目标 | `>`、`>>`、`<`、`2>`、`&>`（含 `>file` 粘连写法）；`2>&1` 这类文件描述符复制不算路径 |
 | `tee` / `sponge` 的目标 | 规则 1' / 2' / 3' 同样适用 |
 | `cd` / `pushd` | 目标本身受检，并作为后续相对路径的基准（`cd .factory/design && cat design.json` 能被识别） |

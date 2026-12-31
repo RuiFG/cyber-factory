@@ -329,14 +329,45 @@ class GateOutcome:
         v = self.result.get("checks") if self.result else None
         return [c for c in v if isinstance(c, dict)] if isinstance(v, list) else []
 
-    def summary(self, max_items: int = 8) -> str:
-        """给 agent 的反馈摘要：失败 / 无法判定的检查项与详情。"""
+    def failed_checks(self) -> list[dict[str, Any]]:
+        """未通过的子项（``name`` / ``owner`` / ``target`` / ``detail`` / ``status``），供编排器按 owner 分别路由反馈。
+
+        优先读结果 JSON 的 ``failed_owners``（门禁写出）；旧结果没有该字段时从 ``checks`` 推导。
+        ``target`` 是文件路径（按 ``ownership.json`` 与静态规则解析创建者），``owner`` 是 agent 名（直接映射）。
+        """
+        v = self.result.get("failed_owners") if self.result else None
+        if isinstance(v, list) and v:
+            return [dict(c) for c in v if isinstance(c, dict)]
+        out: list[dict[str, Any]] = []
+        for c in self.checks:
+            if c.get("ok"):
+                continue
+            status = str(c.get("status") or "fail")
+            if status not in ("fail", "unknown"):
+                continue
+            out.append(
+                {
+                    "name": str(c.get("name", "")),
+                    "owner": str(c.get("owner") or ""),
+                    "target": str(c.get("target") or ""),
+                    "detail": str(c.get("detail") or ""),
+                    "status": status,
+                }
+            )
+        return out
+
+    def summary(self, max_items: int = 8, *, only: set[str] | None = None) -> str:
+        """给 agent 的反馈摘要：失败 / 无法判定的检查项与详情；``only`` 给定时只取这些名字的子项。"""
         items = []
         for c in self.checks:
             if c.get("ok"):
                 continue
+            if only is not None and str(c.get("name", "")) not in only:
+                continue
             items.append(f"- {c.get('name', '?')}: {c.get('detail', '')}")
         if not items:
+            if only is not None and self.checks:
+                return ""
             tail = (self.stderr or self.stdout or "").strip()[-800:]
             if self.exit_code == 2:
                 items.append("- 门禁无法判定（退出码 2）：执行条件不足")

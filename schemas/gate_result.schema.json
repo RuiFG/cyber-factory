@@ -75,7 +75,22 @@
     },
     "owner_hint": {
       "type": "string",
-      "description": "供反馈路由使用：第一个未通过子项的目标路径，缺省为门禁默认目标"
+      "description": "供反馈路由使用：第一个未通过子项的目标路径，缺省为门禁默认目标（兼容字段，编排器仍读取）"
+    },
+    "failed_owners": {
+      "type": "array",
+      "description": "全部未通过（fail / unknown）子项各自的 owner / target：编排器据此把各 owner 各自负责的失败项分别反馈给对应的 agent，而不是全部交给第一个 owner；通过时为空数组",
+      "items": {
+        "type": "object",
+        "required": ["name", "owner", "target", "detail", "status"],
+        "properties": {
+          "name": { "type": "string" },
+          "owner": { "type": "string", "description": "子项负责的 agent 名，如 generator / builder；为空表示未声明" },
+          "target": { "type": "string", "description": "子项对应的目标路径，编排器按 ownership.json 与静态规则解析创建者；为空时直接用 owner" },
+          "detail": { "type": "string" },
+          "status": { "type": "string", "enum": ["fail", "unknown"] }
+        }
+      }
     },
     "raw_log": {
       "type": "string",

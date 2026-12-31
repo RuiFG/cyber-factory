@@ -491,10 +491,15 @@ class AsyncOrchestrator:
         return list(stage.gates)
 
     async def _drive(self, ctx: TaskContext) -> None:
-        self._resume_skipped_for_host_prereq(ctx)
-        self._resume_failed_for_retry(ctx)
-        if self._skip_for_batch_cost(ctx):
-            return
+        if self.dry_run:
+            # --dry-run 不改写任何状态：续跑恢复（skipped → Stage 4 / failed → 失败阶段 / 清空 retries）只在正式 --resume 时发生，
+            # 这里仅把"将会把 X 恢复到阶段 Y"打进日志供预览（续跑报告 §6 #7：此前 dry-run 也会改写 state.json）
+            self._log_resume_preview(ctx)
+        else:
+            self._resume_skipped_for_host_prereq(ctx)
+            self._resume_failed_for_retry(ctx)
+            if self._skip_for_batch_cost(ctx):
+                return
         while not ctx.state.state.is_terminal:
             stage = self._next_stage(ctx)
             if stage is None:
@@ -569,6 +574,37 @@ class AsyncOrchestrator:
             await self._agent_stage(ctx, stage, self._stage_gates(ctx, stage))
 
     # ================================================================== 续跑：failed → 失败阶段（--retry-failed）
+    def _log_resume_preview(self, ctx: TaskContext) -> None:
+        """``--dry-run --resume``：只说明正式续跑会怎么恢复，不改写任何状态。"""
+        state = ctx.state
+        if not ctx.resume:
+            return
+        term = state.termination
+        if state.state is TaskState.SKIPPED and term is not None and term.reason == "host_prereq":
+            ctx.log.info(
+                "dry-run：题目处于 %s；正式 --resume 时将恢复为 %s 并从 %s 重跑 check_host_prereq（--dry-run 不改写状态）",
+                term.describe(), STAGE_BY_NUMBER[4].from_state.value, STAGE_BY_NUMBER[4].label,
+            )
+            return
+        if term is not None and term.kind == "failed":
+            if not ctx.retry_failed:
+                ctx.log.info("dry-run：题目处于 %s；不带 --retry-failed，正式 --resume 也不会续跑（--dry-run 不改写状态）", term.describe())
+                return
+            stage = next((s for s in STAGES if s.number > 0 and s.to_state.value == term.stage), None)
+            if stage is None:
+                ctx.log.info("dry-run：题目处于 %s；failed 的阶段 %r 没有对应的 StageDef，正式续跑也无法恢复", term.describe(), term.stage)
+                return
+            ctx.log.info(
+                "dry-run：题目处于 %s；正式 --resume --retry-failed 时将恢复为 %s、从 %s 重新驱动并清空 retries / protocol_errors（当前 retries=%s）（--dry-run 不改写状态）",
+                term.describe(), stage.from_state.value, stage.label, json.dumps(state.retries),
+            )
+            return
+        if ctx.retry_failed and not state.state.is_terminal and (state.retries or state.protocol_errors):
+            ctx.log.info(
+                "dry-run：题目处于 %s；正式 --resume --retry-failed 时将清空 retries / protocol_errors（当前 retries=%s, protocol_errors=%s）（--dry-run 不改写状态）",
+                state.state.value, json.dumps(state.retries), json.dumps(state.protocol_errors),
+            )
+
     def _resume_failed_for_retry(self, ctx: TaskContext) -> bool:
         """``--resume --retry-failed``：把 ``failed(stage, reason)`` 的题恢复到失败阶段重跑。
 
@@ -1218,21 +1254,81 @@ class AsyncOrchestrator:
         ctx.log.warning("%s 结果块格式错误（第 %d/%d 次，不计入门禁重试）", agent.value, n, limit)
         return False
 
-    async def _gate_feedback(self, ctx: TaskContext, stage: StageDef, agent: AgentType, failed: list[GateOutcome]) -> str:
-        """门禁失败：按 ``owner_hint`` + ``ownership.json`` 决定去向。
+    def _owner_for_check(self, ctx: TaskContext, check: dict[str, Any], fallback: AgentType) -> AgentType:
+        """一个失败子项的负责 agent。
 
-        由其它 agent 创建的文件先路由给创建者（计入反馈深度），创建者 ``continue`` 后把"已修复"与
-        本 agent 负责的失败项一起返回。终止时返回空串。
+        优先用子项自带的 ``owner``（门禁作者显式声明的 agent 名，如 ``static:target_app_static_dirs`` → generator：
+        Generator 在 Stage 3 产出 ``environment/target-app/``）；没有或无法映射时把 ``target``（文件路径）按
+        ownership.json 与静态规则解析（注意静态规则 ``environment/`` → builder 会把整个 target-app 归给 Builder，
+        所以不能反过来让路径优先）；都没有则沿用门禁级 ``owner_hint`` 的解析结果（与旧结果兼容）。
+        """
+        name = str(check.get("owner") or "")
+        if name:
+            try:
+                return AgentType(name)
+            except ValueError:
+                pass
+        target = str(check.get("target") or "")
+        if target:
+            owner = ctx.feedback.resolve_owner(target, ctx.ownership)
+            if owner is not None:
+                return owner
+        return fallback
+
+    def _group_failed_checks_by_owner(
+        self, ctx: TaskContext, outcome: GateOutcome, default: AgentType
+    ) -> list[tuple[AgentType, list[dict[str, Any]]]]:
+        """把一个门禁的未通过子项按负责 agent 分组（保持子项顺序）；结果 JSON 没有子项信息时返回空列表。"""
+        checks = outcome.failed_checks()
+        if not checks:
+            return []
+        fallback = self._owner_for_outcome(ctx, outcome, default)
+        groups: dict[AgentType, list[dict[str, Any]]] = {}
+        for c in checks:
+            groups.setdefault(self._owner_for_check(ctx, c, fallback), []).append(c)
+        return list(groups.items())
+
+    @staticmethod
+    def _checks_text(checks: list[dict[str, Any]], max_items: int = 8) -> str:
+        lines = [f"- {c.get('name', '?')}: {c.get('detail', '')}" for c in checks]
+        return "\n".join(lines[:max_items])
+
+    async def _gate_feedback(self, ctx: TaskContext, stage: StageDef, agent: AgentType, failed: list[GateOutcome]) -> str:
+        """门禁失败：按 ``failed_owners``（或兼容的 ``owner_hint``）+ ``ownership.json`` 决定去向。
+
+        一个门禁里未通过的子项可能分属不同的 agent（如 ``check_zero_leak`` 的静态目录子项归 generator、
+        镜像文件系统子项归 builder）：按子项各自的 ``target`` / ``owner`` 解析出负责 agent 后分组，每个 agent
+        只收到自己负责的失败项（消息头注明该门禁共几个子项未通过、其余已反馈给谁），分别路由给创建者
+        （计入反馈深度）；结果 JSON 没有子项信息时退回整体的 ``owner_hint``。属于本阶段 agent 的失败项
+        与其它 agent "已修复"的说明一起返回。终止时返回空串。
         """
         own: list[str] = []
         routed: dict[AgentType, list[str]] = {}
         for o in failed:
-            owner = self._owner_for_outcome(ctx, o, agent)
-            msg = ctx.feedback.format_gate_feedback(o.gate, o.summary(), o.result_path)
-            if owner is agent:
-                own.append(msg)
-            else:
-                routed.setdefault(owner, []).append(msg)
+            groups = self._group_failed_checks_by_owner(ctx, o, agent)
+            if not groups:
+                owner = self._owner_for_outcome(ctx, o, agent)
+                msg = ctx.feedback.format_gate_feedback(o.gate, o.summary(), o.result_path)
+                if owner is agent:
+                    own.append(msg)
+                else:
+                    routed.setdefault(owner, []).append(msg)
+                continue
+            total = sum(len(v) for _, v in groups)
+            others = {owner_.value: len(v) for owner_, v in groups}
+            for owner, checks in groups:
+                text = self._checks_text(checks)
+                if len(groups) > 1:
+                    rest = ", ".join(f"{n}（{k} 个）" for k, n in others.items() if k != owner.value)
+                    text = (
+                        f"本门禁共 {total} 个子项未通过，以下 {len(checks)} 个由你负责；其余 {rest} 已分别反馈给对应的 agent。\n"
+                        + text
+                    )
+                msg = ctx.feedback.format_gate_feedback(o.gate, text, o.result_path)
+                if owner is agent:
+                    own.append(msg)
+                else:
+                    routed.setdefault(owner, []).append(msg)
         for owner, msgs in routed.items():
             names = ", ".join(m.splitlines()[0] for m in msgs)
             ctx.log.info("门禁反馈路由 %s → %s", names, owner.value)

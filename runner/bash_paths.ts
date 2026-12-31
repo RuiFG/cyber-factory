@@ -105,6 +105,102 @@ export const LISTING_COMMANDS: ReadonlySet<string> = new Set([
   "findmnt",
 ]);
 
+/**
+ * 带值选项的值是什么：``pattern`` / ``text`` 只是文本（不当作路径）；``file`` 是要读写的文件（按路径规则检查）；
+ * ``pattern-file`` 是模式来源文件（grep / sed / awk 的 ``-f``：既按路径检查，又意味着模式已给出、第一个非选项参数是文件）。
+ * 注意 ``--exclude-from`` / ``--include-from`` 这类只是"值是文件"，不是模式来源。
+ */
+export type PatternToolValue = "pattern" | "text" | "file" | "pattern-file";
+
+export interface PatternToolSpec {
+  /** 短选项（单字母，可在簇里，值可紧附或分开）→ 值的类型。不在表内的短选项视为无值开关。 */
+  short: Readonly<Record<string, PatternToolValue>>;
+  /** 长选项名（不含 ``--``，值可紧附 ``=`` 或分开）→ 值的类型。不在表内的长选项视为无值开关（``--x=v`` 的 v 也不当路径）。 */
+  long: Readonly<Record<string, PatternToolValue>>;
+  /** 出现这些无值长选项时命令没有模式参数（如 ``rg --files``），第一个非选项参数就是路径。 */
+  noPattern?: readonly string[];
+}
+
+/**
+ * 文本处理命令：第一个非选项参数是模式 / 脚本 / 程序文本，不是文件路径（续跑报告 §6 #6：Builder 的
+ * `grep -rn '/home/' …`、`'/bower_components/'`、`'/tests/'` 被当成绝对路径拦截）。给出 `-e` / `-f` 等模式或脚本文件选项后，
+ * 第一个非选项参数就是文件；模式 / 脚本文件选项的值按各自类型处理；其余非选项参数（文件名位置）照旧检查。
+ */
+const tool = (short: Record<string, PatternToolValue>, long: Record<string, PatternToolValue>, noPattern?: string[]): PatternToolSpec => ({ short, long, noPattern });
+
+export const PATTERN_TOOLS: ReadonlyMap<string, PatternToolSpec> = new Map<string, PatternToolSpec>([
+  [
+    "grep",
+    tool(
+      { e: "pattern", f: "pattern-file", m: "text", A: "text", B: "text", C: "text" },
+      {
+        regexp: "pattern",
+        file: "pattern-file",
+        "max-count": "text",
+        "after-context": "text",
+        "before-context": "text",
+        context: "text",
+        include: "text",
+        exclude: "text",
+        "exclude-dir": "text",
+        "exclude-from": "file",
+        "include-from": "file",
+      },
+    ),
+  ],
+  [
+    "egrep",
+    tool({ e: "pattern", f: "pattern-file", m: "text", A: "text", B: "text", C: "text" }, { regexp: "pattern", file: "pattern-file" }),
+  ],
+  [
+    "fgrep",
+    tool({ e: "pattern", f: "pattern-file", m: "text", A: "text", B: "text", C: "text" }, { regexp: "pattern", file: "pattern-file" }),
+  ],
+  [
+    "rg",
+    tool(
+      { e: "pattern", f: "pattern-file", g: "text", t: "text", T: "text", r: "text", m: "text", A: "text", B: "text", C: "text", j: "text" },
+      {
+        regexp: "pattern",
+        file: "pattern-file",
+        glob: "text",
+        iglob: "text",
+        type: "text",
+        "type-not": "text",
+        replace: "text",
+        "max-count": "text",
+        "after-context": "text",
+        "before-context": "text",
+        context: "text",
+        jobs: "text",
+      },
+      ["files"],
+    ),
+  ],
+  [
+    "ag",
+    tool(
+      { e: "pattern", l: "pattern", p: "file" },
+      { regexp: "pattern", "file-search-pattern": "pattern", "path-to-ignore": "file" },
+    ),
+  ],
+  [
+    "sed",
+    tool(
+      { e: "pattern", f: "pattern-file" },
+      { expression: "pattern", file: "pattern-file" },
+    ),
+  ],
+  [
+    "awk",
+    tool({ f: "pattern-file", v: "text" }, { file: "pattern-file", source: "pattern", assign: "text" }),
+  ],
+  [
+    "gawk",
+    tool({ f: "pattern-file", v: "text" }, { file: "pattern-file", source: "pattern", assign: "text" }),
+  ],
+]);
+
 /** 绝对路径写法里不该出现的字符（出现即视为正则 / 表达式而不是路径）。 */
 const ABSOLUTE_UNLIKELY = /[\^(){}<>|;"'`$]/;
 /** 相对路径写法里不该出现的字符。 */
@@ -325,6 +421,13 @@ export function extractPathCandidates(command: string, taskDir: string, options:
       return;
     }
 
+    // 文本处理命令（grep / rg / sed / awk …）：模式 / 脚本位置的参数不当路径，文件名位置照旧检查
+    const tool = PATTERN_TOOLS.get(cmd);
+    if (tool) {
+      emitPatternToolArgs(args, tool, seg, exempt, codeWord, emit);
+      return;
+    }
+
     // 参数与重定向目标
     const textOnly = TEXT_ONLY_COMMANDS.has(cmd);
     const listing = LISTING_COMMANDS.has(cmd);
@@ -367,4 +470,92 @@ export function extractPathCandidates(command: string, taskDir: string, options:
 
   for (const seg of splitBashSegments(stripHeredocBodies(command))) visit(seg, false, 0);
   return out;
+}
+
+/**
+ * 文本处理命令的参数：按 GNU 风格解析选项（短选项簇 ``-rn``、紧附加值 ``-ePAT`` / ``--regexp=PAT``、分开的值 ``-e PAT``、``--`` 结束选项），
+ * 第一个非选项参数是模式 / 脚本（不登记为路径候选），除非已经用 ``-e`` / ``-f`` 等给出了模式或脚本文件、或命令本身没有模式参数
+ * （``rg --files``）；带值选项的值只有 ``file`` 类型才登记；其余非选项参数（文件名位置）照旧登记；重定向目标照旧检查。
+ */
+function emitPatternToolArgs(
+  args: readonly string[],
+  tool: PatternToolSpec,
+  seg: BashSegment,
+  exempt: boolean,
+  codeWord: string | undefined,
+  emit: (raw: string, source: CandidateSource, seg: BashSegment, exempt: boolean, listingAbs?: boolean) => Classified | null,
+): void {
+  let endOpts = false;
+  let sawPatternOpt = false;
+  let noPattern = false;
+  let leadingConsumed = false;
+  let pendingRedirect = false;
+  const takeValue = (kind: PatternToolValue | undefined, value: string | undefined): void => {
+    if (kind === undefined || value === undefined) return;
+    if (kind === "file" || kind === "pattern-file") emit(value, "arg", seg, exempt);
+    if (kind === "pattern" || kind === "pattern-file") sawPatternOpt = true;
+  };
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i];
+    if (arg === codeWord) {
+      pendingRedirect = false;
+      continue;
+    }
+    const m = REDIRECT.exec(arg);
+    if (m) {
+      const rest = m[2];
+      if (m[1] === "<" && rest.startsWith("<")) continue;
+      if (rest) {
+        if (!rest.startsWith("&")) emit(rest, "redirect", seg, exempt);
+      } else {
+        pendingRedirect = true;
+      }
+      continue;
+    }
+    if (pendingRedirect) {
+      pendingRedirect = false;
+      if (!arg.startsWith("&")) emit(arg, "redirect", seg, exempt);
+      continue;
+    }
+    if (endOpts) {
+      // -- 之后不再有选项，但第一个非选项参数仍是模式（grep -- -foo file）
+      if (!leadingConsumed) {
+        leadingConsumed = true;
+        if (!sawPatternOpt && !noPattern) continue;
+      }
+      emit(arg, "arg", seg, exempt);
+      continue;
+    }
+    if (arg === "--") {
+      endOpts = true;
+      continue;
+    }
+    if (arg.startsWith("--")) {
+      const eq = arg.indexOf("=");
+      const name = eq >= 0 ? arg.slice(2, eq) : arg.slice(2);
+      const kind = tool.long[name];
+      if (tool.noPattern?.includes(name)) noPattern = true;
+      if (kind === undefined) continue; // 未知长选项：无值开关（--x=v 的 v 也不当路径）
+      if (eq >= 0) takeValue(kind, arg.slice(eq + 1));
+      else takeValue(kind, args[++i]);
+      continue;
+    }
+    if (arg.length > 1 && arg.startsWith("-")) {
+      for (let j = 1; j < arg.length; j++) {
+        const kind = tool.short[arg[j]];
+        if (kind === undefined) continue; // 簇里的无值开关
+        const attached = arg.slice(j + 1);
+        if (attached) takeValue(kind, attached);
+        else takeValue(kind, args[++i]);
+        break;
+      }
+      continue;
+    }
+    // 非选项参数
+    if (!leadingConsumed) {
+      leadingConsumed = true;
+      if (!sawPatternOpt && !noPattern) continue; // 模式 / 脚本 / 程序文本，不是路径
+    }
+    emit(arg, "arg", seg, exempt);
+  }
 }

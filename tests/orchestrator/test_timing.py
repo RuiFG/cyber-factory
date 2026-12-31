@@ -23,7 +23,7 @@ from tests.orchestrator.conftest import (
 
 pytestmark = pytest.mark.asyncio
 
-SLOW_ANALYZER_SEC = 0.6
+SLOW_ANALYZER_SEC = 1.0  # A 题 Analyzer 的模拟耗时：同时是 B 题排队时长的下界；断言用相对值而不是绝对阈值，避免负载下抖动
 
 
 def _slow_analyzer_for(cve_dir_name: str):
@@ -43,7 +43,11 @@ def _slow_analyzer_for(cve_dir_name: str):
 
 
 async def test_queued_time_is_separate_from_stage_execution_time(config, cve_md):
-    """排队 100 s / 执行 10 s 的缩小版：B 题排队 ≥ 0.6 s，Stage 1 实际只用几十毫秒；排队不计入任何阶段的用时。"""
+    """排队 100 s / 执行 10 s 的缩小版：B 题排队 ≥ 1.0 s，自己整段执行远小于此；排队不计入任何阶段的用时。
+
+    阈值全部相对于 ``SLOW_ANALYZER_SEC``（而不是写死的绝对秒数）：假流水线的 7 个阶段有真实文件 I/O，
+    全量并行跑测试时 B 的执行时长可到 0.3–0.5 s，绝对阈值 0.3 会抖动。
+    """
     config.data["orchestrator"]["max_concurrent_tasks"] = 1
     other = write_cve(config, "CVE-2025-0002")
     orch = make_orchestrator(config)
@@ -52,19 +56,19 @@ async def test_queued_time_is_separate_from_stage_execution_time(config, cve_md)
     a, b = results  # 顺序执行：A 先拿到槽位，B 排队
     assert a.ok and b.ok
 
-    # B 在信号量外等了 A 整段运行（≥ 0.6 s），自己执行远小于此
+    # B 在信号量外至少等了 A 的 Analyzer 那么久；B 自己的整段执行比这段排队还短（排队占主导）
     assert b.queued_sec >= SLOW_ANALYZER_SEC - 0.05, b.queued_sec
-    assert b.duration_sec < 0.3, b.duration_sec
+    assert b.duration_sec < SLOW_ANALYZER_SEC, b.duration_sec
     # A 没有排队
     assert a.queued_sec < 0.05
 
-    # 阶段用时从实际进入 _run_stage 开始计：B 的 Stage 1 只有几十毫秒，而不是"批次起点 → researched"的 ≥ 0.6 s
+    # 阶段用时从实际进入 _run_stage 开始计：B 的 Stage 1 远小于排队时长，而不是"批次起点 → researched"的 ≥ 1 s
     b_stage1 = b.timing["stages"]["researched"]["exec_sec"]
-    assert b_stage1 < 0.3 and b_stage1 == pytest.approx(load_state(b.task_dir)["timing"]["stages"]["researched"]["exec_sec"])
+    assert b_stage1 < SLOW_ANALYZER_SEC / 2 and b_stage1 == pytest.approx(load_state(b.task_dir)["timing"]["stages"]["researched"]["exec_sec"])
     a_stage1 = a.timing["stages"]["researched"]["exec_sec"]
     assert a_stage1 >= SLOW_ANALYZER_SEC - 0.05  # A 自己的 Analyzer 确实慢，这段算执行
     # 各阶段 exec_sec 之和 ≈ 执行总时长（不含排队）
-    assert sum(s["exec_sec"] for s in b.timing["stages"].values()) == pytest.approx(b.duration_sec, abs=0.2)
+    assert sum(s["exec_sec"] for s in b.timing["stages"].values()) == pytest.approx(b.duration_sec, abs=0.5)
     # queued_sec 单独记录在 state.json，且与执行时长无关
     saved = load_state(b.task_dir)
     assert saved["timing"]["queued_sec"] == pytest.approx(b.queued_sec)
@@ -85,9 +89,9 @@ async def test_wrong_way_history_minus_batch_start_includes_queue(config, cve_md
     _a, b = await orch.run([cve_md, other])
     researched_at = next(h.at for h in b.state.history if h.to_state == "researched")
     naive_way = (datetime.fromisoformat(researched_at) - batch_start).total_seconds()
-    # 错误口径 ≥ 0.6 s（含排队），正确口径只有几十毫秒
+    # 错误口径 ≥ 1 s（含排队），正确口径远小于此
     assert naive_way >= SLOW_ANALYZER_SEC - 1.0
-    assert b.timing["stages"]["researched"]["exec_sec"] < 0.3
+    assert b.timing["stages"]["researched"]["exec_sec"] < SLOW_ANALYZER_SEC / 2
 
 
 async def test_stage_timing_accumulates_across_resume(config, cve_md):
@@ -144,13 +148,18 @@ async def test_report_lists_queued_and_exec_separately_with_stage_table(config, 
     cells = [c.strip() for c in row_b.split("|")[1:-1]]
     queued_cell = float(cells[cols.index("排队(s)")])
     exec_cell = float(cells[cols.index("执行(s)")])
-    assert queued_cell >= 1 and exec_cell == 0  # B 排队 ≥ 0.6 s 取整为 1，执行几十毫秒取整为 0
+    # 原始值：B 排队 ≥ 1 s、Stage 1 实际执行远小于此（分离性质本身由上一个用例验证，这里只确认报告如实反映）
+    b = results[1]
+    assert b.queued_sec >= SLOW_ANALYZER_SEC - 0.05 and b.timing["stages"]["researched"]["exec_sec"] < SLOW_ANALYZER_SEC / 2
+    # 格式化后的单元格可解析且不把两者弄反
+    assert queued_cell >= 1 and exec_cell <= queued_cell, (queued_cell, exec_cell)
     # 阶段用时表：排队(min) 一列 + S1…S7，排队不计入任何阶段
     stage_header = next(line for line in lines if line.startswith("| CVE | 排队(min) | S1 |"))
     scols = [c.strip() for c in stage_header.split("|")[1:-1]]
     stage_row_b = next(line for line in lines if line.startswith("| CVE-2025-0002 | ") and line.count("|") == len(scols) + 1 and "`" not in line)
     scells = [c.strip() for c in stage_row_b.split("|")[1:-1]]
-    assert scells[scols.index("排队(min)")] == "0.0"  # 0.6 s → 0.0 min
-    assert scells[scols.index("S1")].startswith("0.0（1）")  # Stage 1 实际执行几十毫秒
+    assert 0 <= float(scells[scols.index("排队(min)")]) < 0.1  # 1 s → 0.02 min，保留 1 位小数为 0.0（真实排队是分钟级）
+    s1_minutes, s1_runs = scells[scols.index("S1")].rstrip("）").split("（")
+    assert 0 <= float(s1_minutes) < 0.1 and s1_runs == "1"  # Stage 1 实际执行远小于 1 s，只进入 1 次
     assert "## 阶段用时（分钟，不含排队）" in text
     assert all(r.ok for r in results)
